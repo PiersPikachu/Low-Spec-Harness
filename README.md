@@ -111,7 +111,7 @@ is distributed exactly as the target alone would sample it. It pays off when the
 one pass costs about the same for 1 or 9 tokens.
 
 * Config > *Speculative draft*: `auto` (default) picks, for a dense target that streams from the SSD and is not
-  GPU-resident, the smallest dense vault with the same vocabulary and end tokens, at most 1/8 of the target's size,
+  GPU-resident, the smallest dense vault with the same vocabulary and end tokens, at most 1/4 of the target's size (measured: 0.6B draft, 4B target on a USB disk, x1.76),
   that fits in free VRAM; `none`; or a vault name / path (then on the CPU if it does not fit in VRAM). *Draft tokens
   per round (k)*: 8. Draft vaults outside the model folders can be listed in `data/drafts.txt`. The draft is opened
   before the target, so a split target gets the VRAM that is left.

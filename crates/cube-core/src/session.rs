@@ -654,7 +654,7 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
 }
 
 /// The speculative draft (Config 'draft'): `none` / `off`; a vault name or path; `auto` (default): when the target is
-/// dense and streams weights from the SSD, a dense vault with the same vocabulary and end tokens, at most 1/8 of the
+/// dense and streams weights from the SSD, a dense vault with the same vocabulary and end tokens, at most 1/4 of the
 /// target's size, that fits in free VRAM (the smallest such). On the GPU when it fits (with 600 MB to spare), else (named
 /// drafts only) on the CPU, all of it pinned.
 pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target: &Vault, o: &Options, streams: bool) -> Result<Option<(Box<dyn Backend>, String)>> {
@@ -699,7 +699,7 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
             }
             if let Ok(v) = Vault::open(&d) {
                 let s = size(&v);
-                if fits(&v) && s * 8 <= tsize && on_gpu(&v) {
+                if fits(&v) && s * 4 <= tsize && on_gpu(&v) {
                     c.push((s, d, v));
                 }
             }
