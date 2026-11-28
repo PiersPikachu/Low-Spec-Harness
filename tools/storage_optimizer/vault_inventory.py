@@ -61,13 +61,11 @@ def info(cube, v):
 def summarize(d):
     t = d.get('tensors') or []
     keep = {k: d.get(k) for k in ('format', 'arch', 'codec', 'hidden', 'inter', 'layers', 'heads', 'kv_heads',
-                                  'head_dim', 'vocab', 'lossy', 'experts', 'top_k', 'n_experts', 'experts_per_tok')
+                                  'head_dim', 'vocab', 'lossy', 'tie_embeddings', 'embed_stream', 'lm_head_stream', 'moe')
             if k in d}
     keep['source_repo'] = (d.get('source') or {}).get('repo')
     keep['tensors'] = len(t)
     keep['params'] = sum(int(x.get('numel') or 0) for x in t) or None
-    moe_keys = [k for k in d if 'expert' in k.lower()]
-    keep['moe_keys'] = moe_keys
     return keep
 
 
