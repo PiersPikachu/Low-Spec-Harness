@@ -28,6 +28,8 @@ pub enum Confirm {
     Approve(String),
     Discard(String),
     DeleteSkill(String),
+    /// Optimizer tab: a step that writes cube files
+    Optimizer(cube_core::optimizer::Action),
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +69,7 @@ pub struct Installed {
 
 #[derive(Default)]
 pub struct State {
+    pub opt: crate::optimizer_tab::OptState,
     pub prompt: Option<Prompt>,
     pub view: Option<(String, String)>,
     // artifacts
@@ -2039,6 +2042,7 @@ pub fn skills(a: &mut App, ctx: &egui::Context) {
 // ====================================================================== dialogs and jobs
 pub fn on_job(a: &mut App, j: Job) {
     match j {
+        Job::Opt(x) => crate::optimizer_tab::on_job(a, x),
         Job::Log(Tab::Models, s) => hub_log(a, &s),
         Job::Log(Tab::Config, s) => {
             a.t.sx_log.push_str(s.trim_end());
@@ -2075,6 +2079,7 @@ pub fn on_job(a: &mut App, j: Job) {
 
 fn do_confirm(a: &mut App, c: Confirm) {
     match c {
+        Confirm::Optimizer(x) => crate::optimizer_tab::confirmed(a, x),
         Confirm::DeleteChat(id) => {
             cube_core::convs::delete(&a.p.conversations(), &id);
             a.conv = None;

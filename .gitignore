@@ -3,3 +3,11 @@
 /data/
 *_log.txt
 __pycache__/
+
+# storage optimizer: state written next to the scripts when they run by hand (the app uses data\optimizer)
+tools/storage_optimizer/backup/
+tools/storage_optimizer/_e2e/
+tools/storage_optimizer/*.jsonl
+tools/storage_optimizer/*_report.json
+tools/storage_optimizer/optimizer_plan.json
+tools/storage_optimizer/*_log.txt

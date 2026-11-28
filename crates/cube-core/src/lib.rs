@@ -4,6 +4,7 @@
 pub mod convs;
 pub mod hub;
 pub mod hw;
+pub mod optimizer;
 pub mod session;
 pub mod paths;
 pub mod reply;

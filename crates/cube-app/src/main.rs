@@ -1,6 +1,7 @@
 //! Cube Harness — the window (egui). Tabs: Messages, Artifacts, Models, Model folders, Config, Plugins, Skills.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod optimizer_tab;
 mod tabs;
 mod worker;
 
@@ -29,10 +30,13 @@ pub enum Tab {
     Config,
     Plugins,
     Skills,
+    Optimizer,
 }
 
 /// Messages from background jobs (hub search, install, tune, folder measure/move) to the window.
 pub enum Job {
+    /// Optimizer tab: log lines, status, done
+    Opt(optimizer_tab::OptJob),
     Log(Tab, String),
     Found(Vec<cube_core::hub::Found>, cube_core::hub::Hw),
     Assessed(cube_core::hub::Assessment),
@@ -599,6 +603,7 @@ impl eframe::App for App {
                     (Tab::Config, "Config"),
                     (Tab::Plugins, "Plugins"),
                     (Tab::Skills, "Skills"),
+                    (Tab::Optimizer, "Optimizer"),
                 ] {
                     if ui.selectable_label(self.tab == t, RichText::new(format!("  {n}  ")).size(14.0)).clicked() {
                         self.tab = t;
@@ -623,10 +628,11 @@ impl eframe::App for App {
             Tab::Config => tabs::config(self, ctx),
             Tab::Plugins => tabs::plugins(self, ctx),
             Tab::Skills => tabs::skills(self, ctx),
+            Tab::Optimizer => optimizer_tab::optimizer(self, ctx),
         }
         tabs::dialogs(self, ctx);
         tabs::approval_dialog(self, ctx);
-        if self.busy || self.t.hub_busy || self.t.st_busy || self.t.art_job.is_some() || self.approval.lock().unwrap().is_some() {
+        if self.busy || self.t.hub_busy || self.t.st_busy || self.t.opt.busy || self.t.opt.status_busy || self.t.art_job.is_some() || self.approval.lock().unwrap().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
