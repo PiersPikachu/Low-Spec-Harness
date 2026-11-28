@@ -335,7 +335,11 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             // accepted for compatibility with nvme_engine_u; no effect here
             "--cached" | "--gpu" => {}
             "--gpu-layers" => { i += 1; }
-            "--io-threads" | "--io-chunk" | "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
+            "--io-threads" => { o.io_threads = val(i)?.parse::<usize>()?.max(1); i += 1; }
+            "--io-chunk" => { o.io_chunk_mb = val(i)?.parse::<usize>()?.max(1); i += 1; }
+            "--io-buffered" => o.io_mode = cube_engine::model::IoMode::Buffered,
+            "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
+            "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
             "--cpu-head" | "--dev-head-cpu" => {}
             "--prefetch" => {
                 o.prefetch = 2;
@@ -609,7 +613,7 @@ fn bench(a: &[String]) -> Result<()> {
     if let Some(d) = attach_dev_experts(a, &mut e)? {
         println!("expert tier: {d}");
     }
-    println!("BENCH {:?} layers={} threads={threads} open_s={:.2} pinned_MB={:.0} resident_MB={:.0}", e.m.arch, e.m.layers, t0.elapsed().as_secs_f64(), e.pinned_bytes() as f64 / 1e6, e.opt.resident_mb);
+    println!("BENCH {:?} layers={} threads={threads} open_s={:.2} pinned_MB={:.0} resident_MB={:.0} io={}", e.m.arch, e.m.layers, t0.elapsed().as_secs_f64(), e.pinned_bytes() as f64 / 1e6, e.opt.resident_mb, e.io_describe().replace(' ', "_"));
     let prompt: Vec<u32> = (0..np as u32).map(|i| 100 + i * 7).collect();
     let tp = Instant::now();
     let b = e.opt.batch;

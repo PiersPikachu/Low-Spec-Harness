@@ -26,11 +26,26 @@ pub struct Options {
     pub threads: usize,
     /// MoE decode: read the top `prefetch` experts per token predicted for the next layer while this layer computes (0 = off)
     pub prefetch: usize,
+    /// threads per streamed read (each reads every `io_threads`-th piece)
+    pub io_threads: usize,
+    /// piece size of streamed reads (MB)
+    pub io_chunk_mb: usize,
+    /// how layer streams are read: Auto = unbuffered (direct) when the per-token streamed bytes do not fit the RAM the
+    /// OS file cache could use, buffered otherwise; expert streams are always buffered (small, random, cache-friendly)
+    pub io_mode: IoMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IoMode {
+    #[default]
+    Auto,
+    Direct,
+    Buffered,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0 }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_mode: IoMode::Auto }
     }
 }
 
@@ -125,10 +140,13 @@ impl Engine {
             });
         }
         let kv_bytes: f64 = kv.iter().map(|l| 2.0 * (l.cap * kvd) as f64 * if opt.kv16 { 2.0 } else { 4.0 }).sum();
-        let store = StreamStore::new(&vault, &m, opt.resident_mb * 1e6, kv_bytes)?;
+        // pinned streams are read direct (they live in our RAM: a cached copy would be a second one)
+        let io = crate::store::Io::for_vault(&vault, &opt, opt.io_mode != IoMode::Buffered)?;
+        let mut store = StreamStore::new(&vault, &m, opt.resident_mb * 1e6, kv_bytes, io.clone())?;
+        store.choose_streaming(&m, opt.io_mode);
         let experts = if let Some(mo) = &m.moe {
             let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
-            Some(ExpertCache::new(&vault, mo, m.layers, budget))
+            Some(ExpertCache::new(&vault, mo, m.layers, budget, io.buffered_only()))
         } else {
             None
         };
@@ -159,6 +177,10 @@ impl Engine {
 
     pub fn has_ring(&self) -> bool {
         self.has_ring
+    }
+    /// how streams are read (direct or buffered, threads x piece size)
+    pub fn io_describe(&self) -> String {
+        self.store.io().describe()
     }
     pub fn pinned_bytes(&self) -> u64 {
         self.store.pinned_bytes()
@@ -1040,7 +1062,7 @@ impl Embed {
     }
 }
 
-pub type Blob = Arc<Vec<u8>>;
+pub type Blob = Arc<crate::abuf::AlignedBuf>;
 
 /// How a generation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

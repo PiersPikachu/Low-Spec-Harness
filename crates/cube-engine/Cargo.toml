@@ -8,3 +8,4 @@ license.workspace = true
 cube-vault = { path = "../cube-vault" }
 anyhow.workspace = true
 rayon.workspace = true
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }

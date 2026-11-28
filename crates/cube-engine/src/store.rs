@@ -1,5 +1,6 @@
 //! Weight residency: pinned streams, a one-ahead prefetch of the next streamed stream, and the MoE expert cache.
 
+use crate::abuf::{AlignedBuf, ALIGN};
 use crate::model::{Blob, Timing};
 use anyhow::{Context, Result};
 use cube_vault::meta::{ModelMeta, Moe};
@@ -30,49 +31,127 @@ pub fn pread(f: &File, mut off: u64, mut buf: &mut [u8]) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Read a padded stream: large ones in 8 MB pieces on up to `io_threads` plain threads (never on the compute pool).
-pub fn read_entry(f: &File, e: &StreamEntry, io_threads: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    read_entry_into(f, e, io_threads, &mut buf)?;
-    Ok(buf)
+/// How streams are read from the data file: unbuffered ("direct": FILE_FLAG_NO_BUFFERING / O_DIRECT) when the OS
+/// allows it, in `chunk`-byte pieces spread over `threads` plain threads (never the compute pool). Direct reads skip
+/// the OS file cache: a streamed model is larger than the cache can usefully hold, and the cache's extra copy halved
+/// the read speed (measured 1,354 MB/s buffered vs 3,370 MB/s direct, 2 threads, on an NVMe, 2026-11-28).
+/// Streams are 4096-aligned and padded (vault format), and buffers are [`AlignedBuf`]s, so every direct read is
+/// aligned; a stream that is not, or a direct read that fails, is read through the buffered handle instead.
+#[derive(Clone)]
+pub struct Io {
+    buffered: Arc<File>,
+    direct: Option<Arc<File>>,
+    pub threads: usize,
+    pub chunk: usize,
 }
 
-/// [`read_entry`] into a reused buffer (no page faults once it has grown to the largest stream).
-pub fn read_entry_into(f: &File, e: &StreamEntry, io_threads: usize, buf: &mut Vec<u8>) -> Result<()> {
-    let n = e.padded as usize;
-    buf.resize(n, 0);
-    const CH: usize = 8 << 20;
-    if n <= CH || io_threads <= 1 {
-        pread(f, e.off, buf)?;
+impl Io {
+    pub fn open(path: &std::path::Path, threads: usize, chunk_mb: usize, direct: bool) -> Result<Io> {
+        let buffered = Arc::new(File::open(path).with_context(|| format!("cannot open {}", path.display()))?);
+        let direct = if direct { open_direct(path).ok().map(Arc::new) } else { None };
+        let chunk = (chunk_mb.max(1) << 20).next_multiple_of(ALIGN);
+        Ok(Io { buffered, direct, threads: threads.max(1), chunk })
+    }
+    /// From engine options; `direct` asks for the unbuffered handle (used when the OS allows it).
+    pub fn for_vault(v: &Vault, o: &crate::Options, direct: bool) -> Result<Io> {
+        Io::open(&v.data_path(), o.io_threads, o.io_chunk_mb, direct)
+    }
+    /// The same reader without the unbuffered handle.
+    pub fn buffered_only(&self) -> Io {
+        Io { direct: None, ..self.clone() }
+    }
+    pub fn is_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+    pub fn describe(&self) -> String {
+        format!("{} reads, {} threads x {} MB", if self.is_direct() { "direct" } else { "buffered" }, self.threads, self.chunk >> 20)
+    }
+
+    /// A whole (padded) stream into a fresh buffer.
+    pub fn read(&self, e: &StreamEntry, threads: usize) -> Result<AlignedBuf> {
+        let mut b = AlignedBuf::new();
+        self.read_into(e, threads, &mut b)?;
+        Ok(b)
+    }
+
+    /// A whole (padded) stream into `buf` (reused: no page faults once it has grown to the largest stream), on up to
+    /// `threads` threads.
+    pub fn read_into(&self, e: &StreamEntry, threads: usize, buf: &mut AlignedBuf) -> Result<()> {
+        let n = e.padded as usize;
+        buf.resize(n);
+        let aligned = e.off % ALIGN as u64 == 0 && n % ALIGN == 0;
+        if let (Some(d), true) = (self.direct.as_deref(), aligned) {
+            if read_pieces(d, e.off, buf, self.chunk, threads).is_ok() {
+                return Ok(());
+            }
+        }
+        read_pieces(&self.buffered, e.off, buf, self.chunk, threads).with_context(|| format!("stream read at {} ({} bytes)", e.off, n))
+    }
+}
+
+/// `buf.len()` bytes at `off`, in `chunk` pieces; piece i goes to thread i % threads (the pattern io_probe measured).
+fn read_pieces(f: &File, off: u64, buf: &mut [u8], chunk: usize, threads: usize) -> std::io::Result<()> {
+    let n = buf.len();
+    let threads = threads.max(1).min(n.div_ceil(chunk).max(1));
+    if threads == 1 {
+        for (i, c) in buf.chunks_mut(chunk).enumerate() {
+            pread(f, off + (i * chunk) as u64, c)?;
+        }
         return Ok(());
     }
-    let per = n.div_ceil(io_threads).div_ceil(CH) * CH;
-    std::thread::scope(|sc| -> Result<()> {
-        let hs: Vec<_> = buf.chunks_mut(per).enumerate().map(|(i, c)| sc.spawn(move || pread(f, e.off + (i * per) as u64, c))).collect();
+    let mut lanes: Vec<Vec<(u64, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
+    for (i, c) in buf.chunks_mut(chunk).enumerate() {
+        lanes[i % threads].push((off + (i * chunk) as u64, c));
+    }
+    std::thread::scope(|sc| -> std::io::Result<()> {
+        let hs: Vec<_> = lanes
+            .into_iter()
+            .map(|lane| {
+                sc.spawn(move || -> std::io::Result<()> {
+                    for (o, c) in lane {
+                        pread(f, o, c)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
         for h in hs {
-            h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??;
+            h.join().map_err(|_| std::io::Error::other("read thread panicked"))??;
         }
         Ok(())
-    })?;
-    Ok(())
+    })
+}
+
+#[cfg(windows)]
+fn open_direct(p: &std::path::Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000 /* FILE_FLAG_NO_BUFFERING */).open(p)
+}
+#[cfg(target_os = "linux")]
+fn open_direct(p: &std::path::Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(0o40000 /* O_DIRECT */).open(p)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn open_direct(_p: &std::path::Path) -> std::io::Result<File> {
+    Err(std::io::Error::other("direct reads not supported here"))
 }
 
 pub struct StreamStore {
-    file: Arc<File>,
+    io: Io,
     entries: Vec<StreamEntry>,
     pinned: HashMap<usize, Blob>,
     pinned_bytes: u64,
-    pending: Option<(usize, JoinHandle<Result<(Vec<u8>, f64)>>)>,
+    pending: Option<(usize, JoinHandle<Result<(AlignedBuf, f64)>>)>,
     /// the last streamed blob handed out; reclaimed for reuse once the caller drops it
     inflight: Vec<Blob>,
-    spare: Vec<Vec<u8>>,
+    spare: Vec<AlignedBuf>,
 }
 
 impl StreamStore {
     /// Pin streams within `budget` bytes: lm_head first, then layers in van der Corput order (any prefix of the order
     /// is spread evenly through the network), as the C engine does.
-    pub fn new(v: &Vault, m: &ModelMeta, budget: f64, _kv_bytes: f64) -> Result<StreamStore> {
-        let file = Arc::new(File::open(v.data_path()).with_context(|| format!("cannot open {}", v.data_path().display()))?);
+    pub fn new(v: &Vault, m: &ModelMeta, budget: f64, _kv_bytes: f64, io: Io) -> Result<StreamStore> {
         let entries: Vec<StreamEntry> = (0..v.n_streams()).map(|i| *v.stream(i)).collect();
         let mut order = vec![m.lm_head_stream];
         let mut nb = 1;
@@ -98,15 +177,42 @@ impl StreamStore {
                 if (used + e.padded) as f64 > budget {
                     continue;
                 }
-                pinned.insert(s, Arc::new(read_entry(&file, &e, 2)?));
+                pinned.insert(s, Arc::new(io.read(&e, io.threads)?));
                 used += e.padded;
             }
         }
-        Ok(StreamStore { file, entries, pinned, pinned_bytes: used, pending: None, inflight: Vec::new(), spare: Vec::new() })
+        Ok(StreamStore { io, entries, pinned, pinned_bytes: used, pending: None, inflight: Vec::new(), spare: Vec::new() })
     }
 
     pub fn pinned_bytes(&self) -> u64 {
         self.pinned_bytes
+    }
+    /// how this store reads streams
+    pub fn io(&self) -> &Io {
+        &self.io
+    }
+
+    /// After pinning: stream direct or buffered. Auto streams direct when the bytes a token reads from disk (layers +
+    /// lm_head not pinned) exceed the RAM the OS file cache could use (available RAM - 1 GB): then the cache cannot hold
+    /// them between tokens and only adds a copy; otherwise buffered reads keep the cache's hits.
+    pub fn choose_streaming(&mut self, m: &ModelMeta, mode: crate::model::IoMode) {
+        use crate::model::IoMode;
+        let mut dense: Vec<usize> = (0..m.layers).collect();
+        dense.push(m.lm_head_stream);
+        dense.dedup();
+        let unpinned: u64 = dense.iter().filter(|s| !self.pinned.contains_key(s)).map(|&s| self.entries[s].padded).sum();
+        let direct = match mode {
+            IoMode::Direct => true,
+            IoMode::Buffered => false,
+            IoMode::Auto => {
+                let mut sys = sysinfo::System::new();
+                sys.refresh_memory();
+                unpinned as f64 > sys.available_memory() as f64 - 1e9
+            }
+        };
+        if !direct {
+            self.io = self.io.buffered_only();
+        }
     }
     pub fn unpin(&mut self, s: usize) {
         if let Some(b) = self.pinned.remove(&s) {
@@ -147,7 +253,7 @@ impl StreamStore {
                 None => {
                     let t = Instant::now();
                     let mut b = self.spare.pop().unwrap_or_default();
-                    read_entry_into(&self.file, &self.entries[s], 2, &mut b)?;
+                    self.io.read_into(&self.entries[s], self.io.threads, &mut b)?;
                     (b, t.elapsed().as_secs_f64() * 1e3)
                 }
             };
@@ -157,14 +263,14 @@ impl StreamStore {
         };
         if self.pending.is_none() {
             if let Some(nx) = next.filter(|n| !self.pinned.contains_key(n)) {
-                let f = self.file.clone();
+                let io = self.io.clone();
                 let e = self.entries[nx];
                 let mut b = self.spare.pop().unwrap_or_default();
                 self.pending = Some((
                     nx,
                     std::thread::spawn(move || {
                         let t = Instant::now();
-                        read_entry_into(&f, &e, 2, &mut b)?;
+                        io.read_into(&e, io.threads, &mut b)?;
                         Ok((b, t.elapsed().as_secs_f64() * 1e3))
                     }),
                 ));
@@ -192,7 +298,7 @@ pub struct ExpertCache {
     /// experts evicted from RAM move here; a hit here is computed on the device
     pub dev: Option<Box<dyn ExpertDevice>>,
     pub dev_hits: u64,
-    file: Arc<File>,
+    io: Io,
     s0: usize,
     ne: usize,
     entries: Vec<StreamEntry>,
@@ -203,7 +309,7 @@ pub struct ExpertCache {
     pub misses: u64,
     pub read_ms: f64,
     /// next-layer prefetches in flight: key -> reader thread
-    pending: HashMap<usize, std::thread::JoinHandle<Result<Vec<u8>>>>,
+    pending: HashMap<usize, std::thread::JoinHandle<Result<AlignedBuf>>>,
     /// prefetches started / used by the layer they were predicted for
     pub pf_issued: u64,
     pub pf_used: u64,
@@ -211,7 +317,7 @@ pub struct ExpertCache {
 }
 
 impl ExpertCache {
-    pub fn new(v: &Vault, mo: &Moe, layers: usize, budget: f64) -> ExpertCache {
+    pub fn new(v: &Vault, mo: &Moe, layers: usize, budget: f64, io: Io) -> ExpertCache {
         let nx = layers * mo.experts;
         let entries: Vec<StreamEntry> = (0..nx).map(|i| *v.stream(mo.expert_stream0 + i)).collect();
         let xsz = entries.iter().map(|e| e.padded).max().unwrap_or(1).max(1);
@@ -219,7 +325,7 @@ impl ExpertCache {
         ExpertCache {
             dev: None,
             dev_hits: 0,
-            file: Arc::new(File::open(v.data_path()).expect("vault.bin")),
+            io,
             s0: mo.expert_stream0,
             ne: mo.experts,
             entries,
@@ -248,9 +354,9 @@ impl ExpertCache {
             if self.map.contains_key(&k) || self.pending.contains_key(&k) || self.dev.as_ref().map_or(false, |d| d.contains(k)) {
                 continue;
             }
-            let f = self.file.clone();
+            let io = self.io.clone();
             let ent = self.entries[k];
-            match std::thread::Builder::new().name("expert-prefetch".into()).spawn(move || read_entry(&f, &ent, 1)) {
+            match std::thread::Builder::new().name("expert-prefetch".into()).spawn(move || io.read(&ent, 1)) {
                 Ok(h) => {
                     self.pending.insert(k, h);
                     self.pf_issued += 1;
@@ -299,13 +405,13 @@ impl ExpertCache {
             }
         }
         let t0 = Instant::now();
-        let f = &self.file;
+        let io = &self.io;
         let ents = &self.entries;
         // misses in parallel on plain threads (blocking reads must not occupy the compute pool)
-        let got: Vec<(usize, Vec<u8>)> = std::thread::scope(|sc| -> Result<Vec<(usize, Vec<u8>)>> {
+        let got: Vec<(usize, AlignedBuf)> = std::thread::scope(|sc| -> Result<Vec<(usize, AlignedBuf)>> {
             let mut out = Vec::with_capacity(miss.len());
             for grp in miss.chunks(8) {
-                let hs: Vec<_> = grp.iter().map(|&k| sc.spawn(move || read_entry(f, &ents[k], 1).map(|b| (k, b)))).collect();
+                let hs: Vec<_> = grp.iter().map(|&k| sc.spawn(move || io.read(&ents[k], 1).map(|b| (k, b)))).collect();
                 for h in hs {
                     out.push(h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??);
                 }
@@ -380,5 +486,40 @@ impl ExpertCache {
             self.map.insert(k, (b, stamp - 1));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod io_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn file_with(len: usize) -> (std::path::PathBuf, Vec<u8>) {
+        let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let p = std::env::temp_dir().join(format!("cube_io_test_{}_{len}.bin", std::process::id()));
+        std::fs::File::create(&p).unwrap().write_all(&data).unwrap();
+        (p, data)
+    }
+
+    #[test]
+    fn direct_and_buffered_reads_return_the_file_bytes() {
+        let (p, data) = file_with(6 << 20);
+        let aligned = StreamEntry { off: 4096, padded: (3 << 20) + 8192, ..Default::default() };
+        let unaligned = StreamEntry { off: 100, padded: 5000, ..Default::default() };
+        for (threads, chunk_mb, direct) in [(4, 1, true), (8, 1, true), (1, 1, true), (3, 2, false)] {
+            let io = Io::open(&p, threads, chunk_mb, direct).unwrap();
+            if direct && cfg!(target_os = "linux") {
+                assert!(io.is_direct(), "O_DIRECT should open on this filesystem");
+            }
+            let mut b = AlignedBuf::new();
+            for e in [aligned, unaligned, aligned] {
+                io.read_into(&e, threads, &mut b).unwrap();
+                let (o, n) = (e.off as usize, e.padded as usize);
+                assert_eq!(b.len(), n);
+                assert!(b[..] == data[o..o + n], "threads={threads} chunk={chunk_mb} direct={direct} off={o}");
+            }
+            assert_eq!(&io.read(&unaligned, 2).unwrap()[..], &data[100..5100]);
+        }
+        let _ = std::fs::remove_file(&p);
     }
 }

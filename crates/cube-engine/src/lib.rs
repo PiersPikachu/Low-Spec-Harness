@@ -1,5 +1,6 @@
 //! The CPU inference engine: runs a cube vault (dense, Qwen3-MoE, gpt-oss) streaming its weights from disk.
 
+pub mod abuf;
 pub mod backend;
 pub mod kernels;
 pub mod model;
