@@ -16,6 +16,7 @@ echo [%time%] rebuilding the ORIGINAL cubes (pre-step) into %E2E%\cubes
 if errorlevel 1 (echo FIXTURE FAILED & >> "%LOG%" echo ROUND TRIP FAIL: fixture could not be built & goto :eof)
 REM state for this test only AFTER the fixture is built from the real manifest
 set "CUBE_TRANSLATE_STATE=%E2E%\state"
+set "CUBE_OPT_STATE=%E2E%\state"
 "%PY%" -c "import hashlib,glob,json;json.dump({p:hashlib.sha256(open(p,'rb').read()).hexdigest() for p in glob.glob(r'%E2E%\cubes\*.skill')},open(r'%E2E%\orig.json','w'))"
 > "%LOG%" echo e2e translate test %date% %time%
 

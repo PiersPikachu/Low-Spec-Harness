@@ -7,7 +7,7 @@ this machine's current layout, so the existing .bat files keep working unchanged
   CUBE_OPT_HERMES_SKILLS  Hermes skills folder (cube-context-store, cube-cognitive, ...)
   CUBE_OPT_ROOTS          folders to scan, separated by os.pathsep (';' on Windows)
   CUBE_OPT_CUBES          the bundled Hermes cubes folder (tests rebuild its originals)
-  CUBE_OPT_STATE          backups, manifest, plan, logs (CUBE_TRANSLATE_STATE still honoured)
+  CUBE_OPT_STATE          backups, manifest, plan, logs (CUBE_TRANSLATE_STATE, a test redirect, wins)
 
 Exit codes for every command: 0 ok, 1 a gate failed, 2 refused by policy, 3 error.
 """
@@ -28,7 +28,9 @@ HERMES_SKILLS = _p('CUBE_OPT_HERMES_SKILLS', os.path.join(_AI, 'Hermes', 'skills
 HERMES_CCS_DIR = os.path.join(HERMES_SKILLS, 'cube-context-store', 'scripts')
 IV_PATH = os.path.join(HERMES_SKILLS, 'cube-cognitive', 'cube-integrity-verifier', 'scripts', 'integrity_verifier.py')
 CUBES_DIR = _p('CUBE_OPT_CUBES', os.path.join(_AI, 'Hermes', 'cube_knowledge_base', 'cubes'))
-STATE = _p('CUBE_OPT_STATE', os.environ.get('CUBE_TRANSLATE_STATE') or HERE)
+# A test's own redirect wins: e2e_translate_test.bat sets CUBE_TRANSLATE_STATE while the Optimizer tab
+# has CUBE_OPT_STATE set; the other order let tab-run tests write into the real manifest (fixed 5f).
+STATE = _p('CUBE_TRANSLATE_STATE', os.environ.get('CUBE_OPT_STATE') or HERE)
 ROOTS = [os.path.abspath(x) for x in os.environ.get('CUBE_OPT_ROOTS', '').split(os.pathsep) if x.strip()] \
     or [os.path.join(_AI, 'Hermes'), os.path.join(_AI, 'JEPA')]
 

@@ -11,11 +11,11 @@ measurements with `measure_math.bat` (read-only; writes `measure_math_report.jso
 
 | Quantity | Effect of the optimizer | Measured |
 |---|---|---|
-| Disk bytes (43 Hermes cubes) | **78.4x smaller** | 4,449,303 B -> 56,780 B |
+| Disk bytes (43 Hermes cubes) | **78.3x smaller** | 4,449,303 B -> 56,797 B |
 | Text the model reads | **Identical** | 43/43 equal, every layer hash valid |
 | Tokens, prefill and decode speed | **No change** | same text, so the same tokens |
-| Time to load one cube in Hermes | **14% slower** (warm), **2.1x** (first load) | 2.58 ms -> 2.95 / 5.38 ms |
-| Peak RAM of the first load | **186x higher** (fixable, see 5.2) | 355 KB -> 66,195 KB |
+| Time to load one cube in Hermes | **15% slower** (warm), **2.1x** (first load) | 2.45 ms -> 2.81 / 5.13 ms |
+| Peak RAM of the first load | **2.6x higher** (was 186x; fixed in 5e, see 5.2) | 355 KB -> 915 KB |
 | VRAM | **No effect** | Hermes cubes never reach the GPU |
 
 The optimizer is a storage tool. It does not make the model faster and it does not lower
@@ -91,9 +91,9 @@ redundancy found in sections 1-2. Bytes are for the 43 bundled cubes.
 | S0 | `ccs_v1`, as Hermes writes it | 4,449,303 | none |
 | S1 | `ccs_v1_min`: minified, duplicate snapshots dropped | 1,417,917 *(documented)* | whitespace + duplicates |
 | S4 | `text_cube_compact` v3 + lineage skeleton | per file | layers stored as canonical UTF-8 bytes, entropy coded |
-| S5 | folder bundle `_bundle.cvb` + one stub per path | 56,780 | one shared entropy-coded stream |
+| S5 | folder bundle `_bundle.cvb` + one stub per path | 56,797 | one shared entropy-coded stream |
 
-Ratios: S0 -> S1 **3.14x**, S1 -> S5 **25.0x**, S0 -> S5 **78.4x** (S5 = 1.28% of S0).
+Ratios: S0 -> S1 **3.14x**, S1 -> S5 **25.0x**, S0 -> S5 **78.3x** (S5 = 1.28% of S0).
 
 **Whitespace.** Hermes writes `indent=2`, one number per line. Minifying the 44 original
 files alone: 4,476,997 -> 2,221,175 B. Indentation was **50.4%** of the bytes.
@@ -124,7 +124,7 @@ Total: 164,358 bytes.
   containers (32 B each). The rest is the shared dictionary: text repeated *across*
   files is coded once.
 
-**Bundle anatomy.** `_bundle.cvb` = 44,995 B: 12-byte magic + length, a 7,711-byte JSON
+**Bundle anatomy.** `_bundle.cvb` = 45,012 B: 12-byte magic + length, a 7,728-byte JSON
 index (about 180 B per member, mostly hashes), and a 37,272-byte xz payload holding
 texts + skeletons. Each stub is about 274 B; 43 stubs = 11,785 B. The skeletons add about
 8,692 B after compression: mostly SHA-256 values, which are random and incompressible.
@@ -156,10 +156,10 @@ layered state rebuilt (`load_skill` + `decompress_all`):
 
 | | S0 file | S5 first load (cold) | S5 next loads (warm) |
 |---|---|---|---|
-| median time | 2.58 ms | 5.38 ms | 2.95 ms |
-| median peak Python heap | 355 KB | 66,195 KB | 288 KB |
+| median time | 2.45 ms | 5.13 ms | 2.81 ms |
+| median peak Python heap | 355 KB | 915 KB (66,195 KB before 5e) | 288 KB |
 
-Total for 43 loads: 98.7 ms (S0) vs 120.3 ms (S5: one cold load, then warm), **+22%**.
+Total for 43 loads: 96.8 ms (S0) vs 111.5 ms (S5: one cold load, then warm), **+15%**.
 
 ### 5.1 Time
 
@@ -171,7 +171,7 @@ Total for 43 loads: 98.7 ms (S0) vs 120.3 ms (S5: one cold load, then warm), **+
   rebuild is slightly slower.
 - The trade is deliberate: every S5 load re-proves integrity.
 
-### 5.2 RAM: the xz dictionary (fixable)
+### 5.2 RAM: the xz dictionary (fixed in 5e)
 
 xz decoder memory is set by the encoder's **dictionary size**, not by the data. The bundle
 is written with preset 9 (64 MiB dictionary), so the first decode allocates about 65 MB to
@@ -183,12 +183,15 @@ live bundle:
 
 | Dictionary | Payload bytes | Decoder peak heap | Decode time |
 |---|---|---|---|
-| 64 MiB (preset 9, now) | 37,272 | 66,083 KB | 2.07 ms |
-| 256 KiB (sized) | 37,272 | 803 KB | 1.94 ms |
+| 64 MiB (preset 9, before 5e) | 37,272 | 66,083 KB | 2.07 ms |
+| 256 KiB (sized, live since 5e) | 37,272 | 803 KB | 1.94 ms |
 
 Same bytes on disk, **82x less decoder RAM**. The reader is unchanged: it is still a
-standard xz stream. **Not applied yet.** It needs a one-line change in `cube_bundle.py`
-plus a rebundle through the gates.
+standard xz stream. **Applied 2026-11-28 (Phase 5e)**: `cube_bundle.py` writes the sized
+dictionary (header field `xz_dict`), a gate makes liblzma decode every new bundle within
+`xz_dict + 1 MiB`, and the live folder was rebundled through all 43 gates with every stub
+byte-identical. Measured after: first-load peak heap **66,195 KB -> 915 KB** (72x less), payload
+still 37,272 B; the bundle grew 17 B (44,995 -> 45,012) for the new header field.
 
 ## 6. Why token speed cannot change
 

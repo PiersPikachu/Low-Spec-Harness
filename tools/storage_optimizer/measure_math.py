@@ -142,7 +142,7 @@ def main():
         pk_now, dt_now = dec_peak(payload)
         pk_small, dt_small = dec_peak(small)
         xz_dict = {'stream_len': len(stream),
-                   'now': {'dict_bytes': 64 << 20, 'payload_bytes': len(payload),
+                   'now': {'dict_bytes': header.get('xz_dict', 64 << 20), 'payload_bytes': len(payload),
                            'decode_peak_kb': round(pk_now / 1024, 1), 'decode_ms': round(dt_now * 1e3, 2)},
                    'sized': {'dict_bytes': dict_small, 'payload_bytes': len(small),
                              'decode_peak_kb': round(pk_small / 1024, 1), 'decode_ms': round(dt_small * 1e3, 2)}}
