@@ -1,0 +1,269 @@
+# Storage optimizer: the mathematics
+
+How the optimizer shrinks cube files, why every step is exact, what reading them costs,
+and where token speed, RAM and VRAM really come from.
+
+Every number here was measured on this machine on 2026-11-28 unless marked
+*documented* (taken from `STEP_SPEC.md`, measured in an earlier phase). Reproduce the
+measurements with `measure_math.bat` (read-only; writes `measure_math_report.json`).
+
+## The short answer
+
+| Quantity | Effect of the optimizer | Measured |
+|---|---|---|
+| Disk bytes (43 Hermes cubes) | **78.4x smaller** | 4,449,303 B -> 56,780 B |
+| Text the model reads | **Identical** | 43/43 equal, every layer hash valid |
+| Tokens, prefill and decode speed | **No change** | same text, so the same tokens |
+| Time to load one cube in Hermes | **14% slower** (warm), **2.1x** (first load) | 2.58 ms -> 2.95 / 5.38 ms |
+| Peak RAM of the first load | **186x higher** (fixable, see 5.2) | 355 KB -> 66,195 KB |
+| VRAM | **No effect** | Hermes cubes never reach the GPU |
+
+The optimizer is a storage tool. It does not make the model faster and it does not lower
+RAM or VRAM. In this project token speed, RAM and VRAM are set by the weight vaults that
+cube-harness-rs streams. Section 7 gives that math, and the levers a vault planner
+(Phase 6, not built) can pull.
+
+---
+
+## 1. What a cube file holds
+
+A `cube_context_store` file (the `ccs_v1` format Hermes writes) stores a text as a list of
+Unicode code points `v_0 .. v_{n-1}`, each `0 <= v_i < B_0`, with `B_0 = 1,114,112 = 0x110000`
+(every possible code point). It then **packs** the list in layers. Layer `k+1` groups 4
+cells of layer `k` into one integer:
+
+    c = a*B^3 + b*B^2 + c'*B + d,    B = B_k
+
+The layer is zero-padded to a multiple of 4 first. The file stores the current layer plus
+**snapshots**, full copies of earlier layers, with their length and hash.
+
+Measured in the 43 original files:
+
+- 37 files are packed to depth 3; 6 are depth 0 (no packing).
+- Bases: `(1114112, 1114112^4, 1114112^16)`, checked exactly.
+- 148 snapshots in the 37 packed files (4 each), covering only 2 distinct depths (0 and 1).
+  The other 2 per file are duplicate `batch_*` copies.
+- The largest code point actually used is **64,260**.
+
+## 2. Packing is a bijection, not compression
+
+**Claim.** For integers `0 <= a, b, c, d < B`, the map
+`(a, b, c, d) -> a*B^3 + b*B^2 + c*B + d` is a bijection onto `[0, B^4)`.
+
+**Proof.** Every integer in `[0, B^4)` has exactly one 4-digit base-`B` representation
+(division algorithm, applied 3 times). The map writes those digits, so it is one-to-one
+and onto. QED.
+
+**Consequence 1: no information is removed.** Four cells carry `4*log2(B)` bits and one
+packed cell carries `log2(B^4) = 4*log2(B)` bits. Stacking does not change this: with
+`B_{k+1} = B_k^4`, a depth-`k` cell is `4^k` code points in base `B_0^(4^k)`, still
+`log2(B_0) = 20.087` bits per code point.
+
+**Consequence 2: in decimal JSON it costs more, not less.** A depth-`k` cell has up to
+`4^k * log10(B_0) = 4^k * 6.047` digits, so about 6 digits per code point at any depth.
+At depth 0 most values are small (ASCII text) and print in 2-3 digits. Measured on the 37
+packed files:
+
+| Layer | Cells | JSON bytes | Bytes per code point |
+|---|---|---|---|
+| depth 0 | 87,864 | 310,282 | 3.53 |
+| depth 1 | 21,979 | 474,717 | 5.40 |
+
+Packing one level made the same text **1.53x larger** as JSON. (21,979 cells = 87,864/4
+plus 52 padding cells across 37 files, at most 3 per file.)
+
+**Consequence 3: every layer is a function of depth 0.** Layer `k` = pack applied `k` times
+to depth 0 with the stored bases. Any snapshot can be recomputed exactly, so storing it
+is pure redundancy. Re-packing step by step and packing from scratch give the same cells
+(verified in Phase 3), which is what lets a reader rebuild every layer on demand.
+
+**Consequence 4: the base is oversized.** Code points need `log2(64,261) = 15.97` bits;
+the base spends `log2(1,114,112) = 20.09`. That is 4.1 wasted bits per code point before
+any entropy coding.
+
+## 3. The step ladder
+
+The optimizer moves a file down a ladder of formats. Each rung removes one kind of
+redundancy found in sections 1-2. Bytes are for the 43 bundled cubes.
+
+| Rung | Form | Bytes | Redundancy removed |
+|---|---|---|---|
+| S0 | `ccs_v1`, as Hermes writes it | 4,449,303 | none |
+| S1 | `ccs_v1_min`: minified, duplicate snapshots dropped | 1,417,917 *(documented)* | whitespace + duplicates |
+| S4 | `text_cube_compact` v3 + lineage skeleton | per file | layers stored as canonical UTF-8 bytes, entropy coded |
+| S5 | folder bundle `_bundle.cvb` + one stub per path | 56,780 | one shared entropy-coded stream |
+
+Ratios: S0 -> S1 **3.14x**, S1 -> S5 **25.0x**, S0 -> S5 **78.4x** (S5 = 1.28% of S0).
+
+**Whitespace.** Hermes writes `indent=2`, one number per line. Minifying the 44 original
+files alone: 4,476,997 -> 2,221,175 B. Indentation was **50.4%** of the bytes.
+
+**Derivable data (S1, S4, S5).** By consequence 3, only depth 0 plus the bases, lengths
+and hashes is needed. S1 keeps the format Hermes reads and drops duplicate snapshots. S4
+and S5 store depth 0 once, as **canonical bytes**: the UTF-8 of the code points.
+
+**Canonical hash.** `H = sha256(utf8_surrogatepass(v_0 .. v_{n-1}))`. It depends only on
+the text, so it is the same at every rung. It is the invariant every step must keep.
+
+### 3.1 Why the S5 bundle wins (entropy)
+
+The 43 texts are 110,751 canonical bytes. The S5 stream also carries 53,607 bytes of
+lineage skeletons (bases, lengths, every layer hash: what the exact inverse needs).
+Total: 164,358 bytes.
+
+| Coding of the 110,751 text bytes | Bytes | Bits per byte |
+|---|---|---|
+| raw | 110,751 | 8.000 |
+| order-0 entropy bound, `H_0 = 5.164` bits/byte | 71,488 | 5.164 |
+| xz, one stream per file (sum of 43) | 48,780 | 3.524 |
+| xz, one shared stream | 28,580 | 2.064 |
+
+- **Beating order-0.** xz (LZMA2) codes repeated strings by reference, so it reaches 40%
+  of the order-0 bound. An order-0 coder cannot go below `H_0`.
+- **Sharing one stream saves 41.4%** (20,200 B). Only 1,376 B of that is the 43 xz
+  containers (32 B each). The rest is the shared dictionary: text repeated *across*
+  files is coded once.
+
+**Bundle anatomy.** `_bundle.cvb` = 44,995 B: 12-byte magic + length, a 7,711-byte JSON
+index (about 180 B per member, mostly hashes), and a 37,272-byte xz payload holding
+texts + skeletons. Each stub is about 274 B; 43 stubs = 11,785 B. The skeletons add about
+8,692 B after compression: mostly SHA-256 values, which are random and incompressible.
+
+## 4. Why every step is exact (the gates)
+
+A step writes nothing unless all of these hold:
+
+1. **Canonical hash unchanged:** `H(target) = H(source)`.
+2. **The real reader reads it:** Hermes `CubeContextStore` (S1, S4, S5) or the cube text
+   encoder rebuilds the text and every layer hash checks.
+3. **Exact inverse:** the inverse edge rebuilds the source file byte for byte
+   (`sha256` equal). This uses the dropped-snapshot positions and the source JSON
+   serializer saved in the target, so revert is exact, not merely equivalent.
+4. **Atomic write:** backup, write to a temp file, fsync, `os.replace`, re-read and
+   verify, then one manifest line.
+
+Gate 1 alone could pass a wrong file only on a SHA-256 collision: probability `2^-256` for
+a given pair, and no SHA-256 collision has ever been found. Gates 2 and 3 do not rely on
+that: they compare the decoded data itself.
+
+If a step is refused (no gain, or no reader for the target), the tool exits 2. If a gate
+fails, it exits 1 and the file is left untouched.
+
+## 5. The cost of reading
+
+Measured over the same 43 cubes, through the installed Hermes module, with the full
+layered state rebuilt (`load_skill` + `decompress_all`):
+
+| | S0 file | S5 first load (cold) | S5 next loads (warm) |
+|---|---|---|---|
+| median time | 2.58 ms | 5.38 ms | 2.95 ms |
+| median peak Python heap | 355 KB | 66,195 KB | 288 KB |
+
+Total for 43 loads: 98.7 ms (S0) vs 120.3 ms (S5: one cold load, then warm), **+22%**.
+
+### 5.1 Time
+
+- S0 reads every layer from JSON.
+- S5 decodes the bundle once per process (2.56 ms), then for each member rebuilds layers
+  from depth 0 with big-integer packing and checks every layer's SHA-256.
+- Cost per load: `O(n * D)` big-int operations for `n` code points at depth `D`, against a
+  JSON parse of `O(file bytes)`. At these sizes (about 2.5 KB of text per file) the
+  rebuild is slightly slower.
+- The trade is deliberate: every S5 load re-proves integrity.
+
+### 5.2 RAM: the xz dictionary (fixable)
+
+xz decoder memory is set by the encoder's **dictionary size**, not by the data. The bundle
+is written with preset 9 (64 MiB dictionary), so the first decode allocates about 65 MB to
+decode a 164 KB stream.
+
+A dictionary larger than the stream gains nothing: LZMA2 cannot reference more data than
+exists. Sized to the stream, `dict = 2^ceil(log2(164,358)) = 262,144`, measured on the
+live bundle:
+
+| Dictionary | Payload bytes | Decoder peak heap | Decode time |
+|---|---|---|---|
+| 64 MiB (preset 9, now) | 37,272 | 66,083 KB | 2.07 ms |
+| 256 KiB (sized) | 37,272 | 803 KB | 1.94 ms |
+
+Same bytes on disk, **82x less decoder RAM**. The reader is unchanged: it is still a
+standard xz stream. **Not applied yet.** It needs a one-line change in `cube_bundle.py`
+plus a rebundle through the gates.
+
+## 6. Why token speed cannot change
+
+A tokenizer maps text to tokens: `tokens = T(text)`. The text Hermes hands the model is
+identical at S0 and S5 (43/43 in the section 5 run), so the token sequence is identical. Prefill
+cost grows with context length, which is unchanged. Decode cost per token depends on the
+model, not on how the context was stored.
+
+The only way storage affects tokens is correctness: the original Hermes reader trimmed
+text with the wrong snapshot length after `batch_*` duplicates (fixed in Phase 4). That
+changes *which* text the model sees, not how fast it runs.
+
+Hermes runs on the CPU in Python. No cube byte touches the GPU, so VRAM is unaffected.
+
+## 7. Where token speed, RAM and VRAM actually come from: the weight vaults
+
+cube-harness-rs streams weights NVMe/HDD -> RAM -> GPU. These are its numbers and
+formulas; the storage optimizer does not change them today.
+
+### 7.1 The I/O floor
+
+For a dense model streamed from disk, every token needs every weight once:
+
+    t_token >= max(T_io, T_compute),     T_io = (S - R) / BW
+
+`S` = vault stream bytes, `R` = bytes pinned in RAM, `BW` = drive read bandwidth.
+
+`vault_hermes14b_huff` is 19,682,621,373 B (measured) on the D: USB HDD, which reads at
+110-156 MB/s (*documented*; C: NVMe about 2.8 GB/s). With nothing pinned (`R = 0`):
+
+| Drive speed | `T_io` floor |
+|---|---|
+| 156 MB/s | 126.2 s/token |
+| 110 MB/s | 178.9 s/token |
+
+The observed rate (*documented*) is about 2 min/token, matching the 156 MB/s end. Each GB
+pinned in RAM saves `1e9 / BW` = **6.4-9.1 s/token** on that drive.
+
+### 7.2 Lossless weight compression is already at its floor
+
+Measured on Qwen3-0.6B bf16 (182.8 M weights, *documented*): huff4/rans4 code
+**10.609 bits/weight**; the best context model found reaches 10.530.
+
+- Headroom = (10.609 - 10.530) / 10.609 = **0.74%**, before the model's own table and
+  decode cost.
+- On the 14B that is at most `0.0074 * T_io` = 0.95-1.34 s/token.
+- So the optimizer adds **no lossless weight step**.
+
+What the codec already gives (harness, not optimizer):
+
+- The RAM store pins the vault's compressed stream bytes.
+- GPU kernels keep huff4/rans4 blobs in VRAM and decode inside every matvec.
+- Against bf16 that is `16 / 10.609` = **1.51x more weights per GB of RAM and of VRAM**,
+  and 1.51x fewer bytes streamed per token.
+
+### 7.3 Levers a vault planner can compute (Phase 6, not built)
+
+| Lever | Math | On this machine |
+|---|---|---|
+| Placement: move a vault to the faster drive | `T_io` scales by `BW_old / BW_new` | USB -> NVMe (2.8 GB/s): 17.9-25.5x lower floor. Only vaults that fit in C:'s ~6 GB free (e.g. Qwen3-0.6B, 815,531,263 B: floor 7.4 s -> 0.29 s per token at `R = 0`) |
+| Pinned RAM | `dT_io = -dR / BW` | 6.4-9.1 s/token per GB on USB, 0.36 s per GB on NVMe |
+| Codec per drive | bytes about equal (huff4 vs rans4), decode cost differs | pick the faster decoder where I/O is not the bottleneck |
+| MoE cache | `T_io = (1 - h) * S_active / BW`; compressed cache holds 1.51x the experts | a higher hit rate `h` for the same RAM |
+| Lossy (quantization) | fewer bits per weight | opt-in only, gated on quality, never on hash parity |
+
+Every vault step must pass the 5-gate vault contract in `STEP_SPEC.md` (decode check,
+re-encode parity, source verify, serve-protocol parity, GPU check). None of these steps is
+built; the tab's Vaults section is reserved for them.
+
+## 8. Reproducing
+
+- `measure_math.bat` (or `python measure_math.py`) runs read-only and rebuilds the
+  original cubes from the manifest backups in a temp folder.
+- It needs `CUBE_OPT_STATE` pointing at the folder that holds `translate_manifest.jsonl`.
+  The Optimizer tab sets it; outside the tab, set it yourself.
+- Output: `measure_math_report.json` in the state folder.
+- Vault sizes: file sizes in `D:\models`, measured. Drive speeds and the 2 min/token rate
+  are *documented* from earlier harness runs, not re-measured here.
