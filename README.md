@@ -101,11 +101,18 @@ unless you edit them). Turn the tool on in the Plugins tab; the skill is added a
 * Context: older web results keep only their header and matched passages (`TOOL_DETAILS` marker in the harness).
 * With the web tool on, a reply may make at least 12 tool calls.
 
+## Weight patches
+
+A `.wpat` file (the C engine's format: `WPAT`, count, then per patch layer, matrix 0-6 = q k v o gate up down,
+out dim, in dim, u[out], w[in]) changes matrices without touching the vault: each patch makes `W - u w^T`
+(dot product in f64, as in C). Config > *Weight patch file*, or `cube serve|bench|gpu-check ... --patch FILE.wpat`;
+CPU and GPU engines, split mode too. Expert matrices (MoE) are not patchable. `cube patch-test-file <vault> <out>`
+writes a random test patch; `patch_check.bat <vault>` checks that the GPU engine applies it like the CPU engine.
+
 ## Not ported yet
 
 * Speculative decoding with a draft model (`spec.py`).
 * Next-layer expert prediction / prefetch; the VRAM expert tier for Qwen3-MoE (gpt-oss has it).
-* Rank-1 weight patches (`--patch`).
 * Single-file v8 vaults (manifest and weights in one file): specified, not implemented.
 
 ## Fixed relative to the Python harness
