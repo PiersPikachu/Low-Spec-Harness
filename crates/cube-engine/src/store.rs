@@ -113,6 +113,9 @@ impl StreamStore {
             self.pinned_bytes -= b.len() as u64;
         }
     }
+    pub fn pinned_blob(&self, s: usize) -> Option<Blob> {
+        self.pinned.get(&s).cloned()
+    }
     pub fn is_pinned(&self, s: usize) -> bool {
         self.pinned.contains_key(&s)
     }
@@ -199,6 +202,12 @@ pub struct ExpertCache {
     pub hits: u64,
     pub misses: u64,
     pub read_ms: f64,
+    /// next-layer prefetches in flight: key -> reader thread
+    pending: HashMap<usize, std::thread::JoinHandle<Result<Vec<u8>>>>,
+    /// prefetches started / used by the layer they were predicted for
+    pub pf_issued: u64,
+    pub pf_used: u64,
+    queued: Option<(usize, Vec<usize>)>,
 }
 
 impl ExpertCache {
@@ -220,6 +229,34 @@ impl ExpertCache {
             hits: 0,
             misses: 0,
             read_ms: 0.0,
+            pending: HashMap::new(),
+            pf_issued: 0,
+            pf_used: 0,
+            queued: None,
+        }
+    }
+
+    /// Read the experts `ids` of layer `l` in the background, starting when the next `get_many` has read its own misses
+    /// (so the disk serves this layer first), unless held already (RAM, device or in flight).
+    pub fn prefetch(&mut self, l: usize, ids: &[usize]) {
+        self.queued = Some((l, ids.to_vec()));
+    }
+
+    fn start_prefetch(&mut self, l: usize, ids: &[usize]) {
+        for &e in ids {
+            let k = l * self.ne + e;
+            if self.map.contains_key(&k) || self.pending.contains_key(&k) || self.dev.as_ref().map_or(false, |d| d.contains(k)) {
+                continue;
+            }
+            let f = self.file.clone();
+            let ent = self.entries[k];
+            match std::thread::Builder::new().name("expert-prefetch".into()).spawn(move || read_entry(&f, &ent, 1)) {
+                Ok(h) => {
+                    self.pending.insert(k, h);
+                    self.pf_issued += 1;
+                }
+                Err(_) => return,
+            }
         }
     }
     /// `bytes` more RAM for the cache
@@ -251,9 +288,11 @@ impl ExpertCache {
         }
         let ndev = keys.iter().filter(|k| on_dev(k, self)).count();
         self.dev_hits += ndev as u64;
-        let miss: Vec<usize> = keys.iter().copied().filter(|k| !self.map.contains_key(k) && !on_dev(k, self)).collect();
-        self.hits += (keys.len() - miss.len()) as u64;
-        self.misses += miss.len() as u64;
+        let miss_all: Vec<usize> = keys.iter().copied().filter(|k| !self.map.contains_key(k) && !on_dev(k, self)).collect();
+        self.hits += (keys.len() - miss_all.len()) as u64;
+        self.misses += miss_all.len() as u64;
+        // in flight from the previous layer's prediction: joined below instead of read again
+        let miss: Vec<usize> = miss_all.iter().copied().filter(|k| !self.pending.contains_key(k)).collect();
         for k in &keys {
             if let Some(x) = self.map.get_mut(k) {
                 x.1 = stamp;
@@ -276,10 +315,33 @@ impl ExpertCache {
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         self.read_ms += ms;
         t.read_ms += ms;
+        if let Some((pl, ids)) = self.queued.take() {
+            self.start_prefetch(pl, &ids);
+        }
         let mut fresh: HashMap<usize, Blob> = HashMap::new();
         for (k, b) in got {
             t.bytes_read += b.len() as u64;
             fresh.insert(k, Arc::new(b));
+        }
+        // this layer's prefetches: used ones join the fresh reads, mispredicted ones go into RAM after them (oldest)
+        let mine: Vec<usize> = self.pending.keys().copied().filter(|k| k / self.ne == l).collect();
+        let mut extra: Vec<(usize, Blob)> = Vec::new();
+        if !mine.is_empty() {
+            let tw = Instant::now();
+            for k in mine {
+                let h = self.pending.remove(&k).unwrap();
+                let b = Arc::new(h.join().map_err(|_| anyhow::anyhow!("prefetch thread panicked"))??);
+                t.bytes_read += b.len() as u64;
+                if keys.contains(&k) {
+                    self.pf_used += 1;
+                    fresh.insert(k, b);
+                } else {
+                    extra.push((k, b));
+                }
+            }
+            let w = tw.elapsed().as_secs_f64() * 1e3;
+            self.read_ms += w;
+            t.read_ms += w;
         }
         let out: Vec<Option<Blob>> = keys.iter().map(|k| self.map.get(k).map(|x| x.0.clone()).or_else(|| fresh.get(k).cloned())).collect();
         for (k, b) in fresh {
@@ -304,6 +366,18 @@ impl ExpertCache {
                 }
             }
             self.map.insert(k, (b, stamp));
+        }
+        for (k, b) in extra {
+            if self.map.len() >= self.cap {
+                let victim = self.map.iter().filter(|(_, v)| v.1 < stamp).min_by_key(|(_, v)| v.1).map(|(k, _)| *k);
+                let Some(vk) = victim else { break };
+                if let Some((vb, _)) = self.map.remove(&vk) {
+                    if let Some(d) = self.dev.as_mut() {
+                        d.insert(vk, &vb)?;
+                    }
+                }
+            }
+            self.map.insert(k, (b, stamp - 1));
         }
         Ok(out)
     }

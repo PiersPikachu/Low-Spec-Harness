@@ -164,6 +164,44 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+/// Decode table bytes (16 KB at most: rans4 4096 x u32, huffman4 4096 x u16).
+const TAB_MAX: u64 = 16384;
+
+/// One compressed matrix (sub-blob `b`, at device address `dev`): its device layout (`tab` left 0) and decode table bytes.
+fn mat_layout(b: &[u8], dev: u64, codec: Codec) -> Result<(DMat, Vec<u8>)> {
+    let rows = u32_at(b, 0) as usize;
+    let cols = u32_at(b, 4) as usize;
+    Ok(match codec {
+        Codec::Huff4 => {
+            let no4 = 4 * rows + 1;
+            let p_off = 264usize;
+            let p_es = p_off + 4 * no4;
+            let es_len = u32_at(b, p_off + 4 * (no4 - 1)) as usize;
+            let p_sm = p_es + es_len + 8;
+            let mut len = [0u8; 256];
+            len.copy_from_slice(&b[8..264]);
+            let lut = cube_vault::huff4::build_lut(&len);
+            (DMat { es: dev + p_es as u64, off: dev + p_off as u64, sm: dev + p_sm as u64, tab: 0, rows: rows as i32, cols: cols as i32, r: 0 }, lut.iter().flat_map(|x| x.to_le_bytes()).collect())
+        }
+        Codec::Rans4 => {
+            let r = b[9] as usize;
+            ensure!(b[8] == 12 && r >= 1, "unsupported rans4 parameters (the GPU engine needs M = 2^12)");
+            let nblk = rows.div_ceil(r);
+            let p_off = 524usize;
+            let p_cs = p_off + 4 * (4 * nblk + 1);
+            let cs_len = u32_at(b, p_off + 4 * (4 * nblk)) as usize;
+            let p_sm = p_cs + cs_len + 8;
+            let mut freq = [0u32; 256];
+            for s in 0..256 {
+                freq[s] = u16::from_le_bytes([b[12 + 2 * s], b[13 + 2 * s]]) as u32;
+            }
+            ensure!(freq.iter().sum::<u32>() == 4096, "bad rans4 frequency table");
+            let t = cube_engine::kernels::rans_tab(&freq);
+            (DMat { es: dev + p_cs as u64, off: dev + p_off as u64, sm: dev + p_sm as u64, tab: 0, rows: rows as i32, cols: cols as i32, r: r as i32 }, t.iter().flat_map(|x| x.to_le_bytes()).collect())
+        }
+    })
+}
+
 /// Upload one stream (layer / embedding / lm_head) and describe its matrices.
 fn upload_stream(mem: &mut Mem, v: &Vault, si: usize, codec: Codec) -> Result<Vec<DMat>> {
     let host = v.read_stream(si)?;
@@ -172,39 +210,9 @@ fn upload_stream(mem: &mut Mem, v: &Vault, si: usize, codec: Codec) -> Result<Ve
     let mut out = Vec::new();
     for (i, b) in subs.iter().enumerate() {
         let o = stream::sub_offset(&host, i);
-        let rows = u32_at(b, 0) as usize;
-        let cols = u32_at(b, 4) as usize;
-        match codec {
-            Codec::Huff4 => {
-                let no4 = 4 * rows + 1;
-                let p_off = 264usize;
-                let p_es = p_off + 4 * no4;
-                let es_len = u32_at(b, p_off + 4 * (no4 - 1)) as usize;
-                let p_sm = p_es + es_len + 8;
-                let mut len = [0u8; 256];
-                len.copy_from_slice(&b[8..264]);
-                let lut = cube_vault::huff4::build_lut(&len);
-                let tab = mem.upload(&lut)?;
-                out.push(DMat { es: base + o + p_es as u64, off: base + o + p_off as u64, sm: base + o + p_sm as u64, tab, rows: rows as i32, cols: cols as i32, r: 0 });
-            }
-            Codec::Rans4 => {
-                let r = b[9] as usize;
-                ensure!(b[8] == 12 && r >= 1, "stream {si}: unsupported rans4 parameters (the GPU engine needs M = 2^12)");
-                let nblk = rows.div_ceil(r);
-                let p_off = 524usize;
-                let p_cs = p_off + 4 * (4 * nblk + 1);
-                let cs_len = u32_at(b, p_off + 4 * (4 * nblk)) as usize;
-                let p_sm = p_cs + cs_len + 8;
-                let mut freq = [0u32; 256];
-                for s in 0..256 {
-                    freq[s] = u16::from_le_bytes([b[12 + 2 * s], b[13 + 2 * s]]) as u32;
-                }
-                ensure!(freq.iter().sum::<u32>() == 4096, "stream {si}: bad rans4 frequency table");
-                let t = cube_engine::kernels::rans_tab(&freq);
-                let tab = mem.upload(&t)?;
-                out.push(DMat { es: base + o + p_cs as u64, off: base + o + p_off as u64, sm: base + o + p_sm as u64, tab, rows: rows as i32, cols: cols as i32, r: r as i32 });
-            }
-        }
+        let (mut d, tab) = mat_layout(b, base + o, codec).with_context(|| format!("stream {si}"))?;
+        d.tab = mem.upload(&tab)?;
+        out.push(d);
     }
     Ok(out)
 }
@@ -771,6 +779,150 @@ impl cube_engine::store::ExpertDevice for GpuExperts {
     }
 }
 
+// ---------------------------------------------------------------- Qwen3-MoE experts in VRAM
+
+/// Qwen3-MoE experts (gate, up, down: huffman4 / rans4 bf16 as in the vault) held in VRAM and computed there with the dense
+/// engine's kernels; the tier under the RAM cache. Slot: the expert stream, then its three decode tables.
+pub struct GpuQwenExperts {
+    gpu: Arc<Gpu>,
+    k: Arc<Kernels>,
+    mem: Mem,
+    codec: Codec,
+    pool: u64,
+    stride: u64,
+    tabs_at: u64,
+    slots: Vec<Option<usize>>,
+    mats: Vec<[DMat; 3]>,
+    map: std::collections::HashMap<usize, (usize, u64)>,
+    protected: Vec<usize>,
+    clock: u64,
+    hid: usize,
+    inter: usize,
+    xb: u64,
+    gb: u64,
+    ub: u64,
+    db: u64,
+}
+
+unsafe impl Send for GpuQwenExperts {}
+
+impl GpuQwenExperts {
+    pub fn open(v: &Vault, budget: u64) -> Result<GpuQwenExperts> {
+        let g = gpu().context("no CUDA device")?;
+        g.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let k = kernels(&g)?;
+        let m = v.meta();
+        ensure!(m.arch == Arch::QwenMoe, "GpuQwenExperts is for Qwen3-MoE vaults");
+        let mo = m.moe.as_ref().context("no MoE metadata")?;
+        let nx = m.layers * mo.experts;
+        let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(0);
+        let tabs_at = (xsz + 255) & !255;
+        let stride = tabs_at + 3 * TAB_MAX;
+        let work = (4 * NBMAX * (2 * m.hidden + 2 * mo.inter)) as u64;
+        ensure!(budget > work + stride, "not enough VRAM for even one expert");
+        let n = (((budget - work) / stride) as usize).min(nx);
+        let mut mem = Mem { ptrs: Vec::new(), bytes: 0 };
+        let pool = mem.alloc((n as u64 * stride) as usize)?;
+        let xb = mem.alloc(4 * NBMAX * m.hidden)?;
+        let gb = mem.alloc(4 * NBMAX * mo.inter)?;
+        let ub = mem.alloc(4 * NBMAX * mo.inter)?;
+        let db = mem.alloc(4 * NBMAX * m.hidden)?;
+        let z = DMat { es: 0, off: 0, sm: 0, tab: 0, rows: 0, cols: 0, r: 0 };
+        Ok(GpuQwenExperts {
+            gpu: g,
+            k,
+            mem,
+            codec: m.codec,
+            pool,
+            stride,
+            tabs_at,
+            slots: vec![None; n],
+            mats: vec![[z; 3]; n],
+            map: std::collections::HashMap::new(),
+            protected: Vec::new(),
+            clock: 0,
+            hid: m.hidden,
+            inter: mo.inter,
+            xb,
+            gb,
+            ub,
+            db,
+        })
+    }
+
+    pub fn describe_short(&self) -> String {
+        format!("{} experts, {:.1} GB", self.slots.len(), self.mem.bytes as f64 / 1e9)
+    }
+}
+
+impl cube_engine::store::ExpertDevice for GpuQwenExperts {
+    fn contains(&self, key: usize) -> bool {
+        self.map.contains_key(&key)
+    }
+    fn protect(&mut self, keys: &[usize]) {
+        self.clock += 1;
+        for k in keys {
+            if let Some(x) = self.map.get_mut(k) {
+                x.1 = self.clock;
+            }
+        }
+        self.protected = keys.to_vec();
+    }
+    fn insert(&mut self, key: usize, blob: &[u8]) -> Result<bool> {
+        if self.map.contains_key(&key) || blob.len() as u64 > self.tabs_at || self.slots.is_empty() {
+            return Ok(false);
+        }
+        let subs = cube_vault::stream::sub_blobs(blob)?;
+        ensure!(subs.len() == 3, "a Qwen3-MoE expert stream has 3 matrices, this one {}", subs.len());
+        let slot = match self.slots.iter().position(|s| s.is_none()) {
+            Some(i) => i,
+            None => {
+                let victim = self.map.iter().filter(|(k, _)| !self.protected.contains(k)).min_by_key(|(_, v)| v.1).map(|(k, v)| (*k, v.0));
+                let Some((vk, vs)) = victim else { return Ok(false) };
+                self.map.remove(&vk);
+                self.slots[vs] = None;
+                vs
+            }
+        };
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let base = self.pool + slot as u64 * self.stride;
+        unsafe { cu::memcpy_htod_sync(base, blob) }.map_err(|e| anyhow!("{e:?}"))?;
+        for (i, b) in subs.iter().enumerate() {
+            let (mut d, tab) = mat_layout(b, base + cube_vault::stream::sub_offset(blob, i), self.codec)?;
+            d.tab = base + self.tabs_at + i as u64 * TAB_MAX;
+            unsafe { cu::memcpy_htod_sync(d.tab, &tab[..]) }.map_err(|e| anyhow!("{e:?}"))?;
+            self.mats[slot][i] = d;
+        }
+        self.slots[slot] = Some(key);
+        self.map.insert(key, (slot, self.clock));
+        Ok(true)
+    }
+    fn run(&mut self, key: usize, xs: &[f32], m: usize, out: &mut [f32]) -> Result<()> {
+        let (slot, _) = *self.map.get(&key).context("expert not in VRAM")?;
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let [gm, um, dm] = self.mats[slot];
+        let (hid, inter) = (self.hid, self.inter);
+        let mut t = 0;
+        while t < m {
+            let n = (m - t).min(NBMAX);
+            unsafe { cu::memcpy_htod_sync(self.xb, &xs[t * hid..(t + n) * hid]) }.map_err(|e| anyhow!("{e:?}"))?;
+            mvb_k(&self.k, &gm, self.xb, self.gb, 0, false, n)?;
+            mvb_k(&self.k, &um, self.xb, self.ub, 0, false, n)?;
+            launch_k(&self.k, "silu_mul", ((n * inter) as u32).div_ceil(256), 256, args![self.gb, self.ub, (n * inter) as i32])?;
+            mvb_k(&self.k, &dm, self.gb, self.db, 0, false, n)?;
+            unsafe { cu::memcpy_dtoh_sync(&mut out[t * hid..(t + n) * hid], self.db) }.map_err(|e| anyhow!("{e:?}"))?;
+            t += n;
+        }
+        Ok(())
+    }
+    fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+    fn describe(&self) -> String {
+        format!("{} expert slots in VRAM ({:.0} MB) on {}", self.slots.len(), self.mem.bytes as f64 / 1e6, self.gpu.name)
+    }
+}
+
 // ---------------------------------------------------------------- output layer in VRAM
 
 /// The output layer (lm_head, compressed as in the vault) in VRAM: logits for CPU-side hidden states.
@@ -827,7 +979,7 @@ impl cube_engine::backend::HeadDevice for GpuHead {
     }
 }
 
-/// gpt-oss on the GPU next to the CPU engine: the output layer (unless `head` is false), then as many expert slots as
+/// gpt-oss / Qwen3-MoE on the GPU next to the CPU engine: the output layer (unless `head` is false), then as many expert slots as
 /// fit in what is left of free VRAM minus `reserve`. Returns a description.
 pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, budget: Option<u64>) -> Result<String> {
     let g = gpu().context("no CUDA device")?;
@@ -845,8 +997,15 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
         }
     }
     let free = vram().map_or(0u64, |v| v.0 as u64);
-    let d = GpuExperts::open(&e.vault, budget.unwrap_or(free.saturating_sub(reserve)))?;
-    parts.push(d.describe_short());
-    e.attach_expert_device(Box::new(d));
+    let b = budget.unwrap_or(free.saturating_sub(reserve));
+    if e.m.arch == Arch::QwenMoe {
+        let d = GpuQwenExperts::open(&e.vault, b)?;
+        parts.push(d.describe_short());
+        e.attach_expert_device(Box::new(d));
+    } else {
+        let d = GpuExperts::open(&e.vault, b)?;
+        parts.push(d.describe_short());
+        e.attach_expert_device(Box::new(d));
+    }
     Ok(format!("{} in VRAM on {}", parts.join(" + "), g.name))
 }

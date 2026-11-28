@@ -24,11 +24,13 @@ pub struct Options {
     /// positions a sliding-window ring keeps beyond the window (allows rolling back this far)
     pub kv_margin: usize,
     pub threads: usize,
+    /// MoE decode: read the top `prefetch` experts per token predicted for the next layer while this layer computes (0 = off)
+    pub prefetch: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0 }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0 }
     }
 }
 
@@ -441,6 +443,12 @@ impl Engine {
         for t in 0..n {
             kernels::rmsnorm(&mut xn[t * hid..(t + 1) * hid], &h[t * hid..(t + 1) * hid], lnp, eps);
         }
+        if self.opt.prefetch > 0 && m.moe.is_some() && n <= 4 && l + 1 < m.layers {
+            let ids = self.predict_next(l, h, n);
+            if let Some(ec) = self.experts.as_mut() {
+                ec.prefetch(l + 1, &ids);
+            }
+        }
         match m.arch {
             Arch::Gptoss => self.gptoss_moe(l, subs[4], &rl, &xn, h, n),
             Arch::QwenMoe => self.qwen_moe(l, subs[4], &xn, h, n),
@@ -511,6 +519,48 @@ impl Engine {
         out
     }
 
+    /// Predict layer l+1's experts from the residual after layer l's attention (layer l+1's post-attention norm and router;
+    /// gpt-oss measured 82-84% of used experts): the top `prefetch` per token, to read while this layer computes.
+    /// Only timing changes: the bytes are the vault's. Needs layer l+1 pinned (its router).
+    fn predict_next(&self, l: usize, h: &[f32], n: usize) -> Vec<usize> {
+        let m = &self.m;
+        let Some(blob) = self.store.pinned_blob(l + 1) else { return vec![] };
+        let Ok(subs) = stream::sub_blobs(&blob) else { return vec![] };
+        let Some(router) = subs.get(4) else { return vec![] };
+        let mo = m.moe.as_ref().unwrap();
+        let (hid, ne) = (m.hidden, mo.experts);
+        let rl1 = self.vault.layer_resident(l + 1);
+        let lnp = &rl1[m.layer_resident.ln_post..][..hid];
+        let mut xp = vec![0f32; n * hid];
+        for t in 0..n {
+            kernels::rmsnorm(&mut xp[t * hid..(t + 1) * hid], &h[t * hid..(t + 1) * hid], lnp, m.rms_eps as f32);
+        }
+        let mut z = vec![0f32; n * ne];
+        let Ok(mat) = self.mat(router) else { return vec![] };
+        mat.mv(&xp, &mut z, n);
+        let rb = m.layer_resident.router_bias.map(|o| &rl1[o..o + ne]);
+        let mut ids: Vec<usize> = Vec::new();
+        for t in 0..n {
+            let zt = &mut z[t * ne..(t + 1) * ne];
+            if let Some(rb) = rb {
+                for e in 0..ne {
+                    zt[e] += rb[e];
+                }
+            }
+            for e in Self::topk(zt, self.opt.prefetch.min(mo.top_k)) {
+                if !ids.contains(&e) {
+                    ids.push(e);
+                }
+            }
+        }
+        ids
+    }
+
+    /// (prefetches started, used by the layer they were predicted for)
+    pub fn prefetch_stats(&self) -> Option<(u64, u64)> {
+        self.experts.as_ref().map(|e| (e.pf_issued, e.pf_used))
+    }
+
     fn qwen_moe(&mut self, l: usize, router: &[u8], xn: &[f32], h: &mut [f32], n: usize) -> Result<()> {
         let m = self.m.clone();
         let mo = m.moe.as_ref().unwrap();
@@ -551,32 +601,25 @@ impl Engine {
         }
         let plan = Self::plan(&sel, &wt, ne);
         let ids: Vec<usize> = plan.iter().map(|p| p.0).collect();
-        let blobs: Vec<Blob> = self.experts.as_mut().unwrap().get_many(&self.vault, l, &ids, &mut self.timing)?.into_iter().map(|b| b.expect("Qwen MoE experts have no device tier")).collect();
-        let codec = m.codec;
-        fn mk(codec: Codec, b: &[u8]) -> Result<Mat<'_>> {
-            Ok(match codec {
-                Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(b)?),
-                Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(b)?),
-            })
-        }
+        let blobs = self.experts.as_mut().unwrap().get_many(&self.vault, l, &ids, &mut self.timing)?;
         let mut o = vec![0f32; n * hid];
         let mut dall: Vec<Vec<f32>> = Vec::with_capacity(plan.len());
-        for ((_, rows, _), blob) in plan.iter().zip(&blobs) {
-            let subs = stream::sub_blobs(blob)?;
+        for ((e, rows, _), blob) in plan.iter().zip(&blobs) {
             let mm = rows.len();
             let mut xs = vec![0f32; mm * hid];
             for (i, &r) in rows.iter().enumerate() {
                 xs[i * hid..(i + 1) * hid].copy_from_slice(&xn[r * hid..(r + 1) * hid]);
             }
-            let (mut g, mut u) = (vec![0f32; mm * inter], vec![0f32; mm * inter]);
-            mk(codec, subs[0])?.mv(&xs, &mut g, mm);
-            mk(codec, subs[1])?.mv(&xs, &mut u, mm);
-            for i in 0..mm * inter {
-                let x = g[i];
-                g[i] = x / (1.0f32 + (-x).exp()) * u[i];
-            }
             let mut d = vec![0f32; mm * hid];
-            mk(codec, subs[2])?.mv(&g, &mut d, mm);
+            match blob {
+                Some(b) => qwen_expert(m.codec, b, &xs, mm, hid, inter, &mut d)?,
+                None => {
+                    // held in VRAM: computed on the GPU
+                    let ec = self.experts.as_mut().unwrap();
+                    let key = ec.key(l, *e);
+                    ec.dev.as_mut().unwrap().run(key, &xs, mm, &mut d)?;
+                }
+            }
             dall.push(d);
         }
         for ((_, rows, ws), d) in plan.iter().zip(&dall) {
@@ -666,6 +709,27 @@ impl Engine {
     }
 }
 
+/// One Qwen3-MoE expert on the CPU: `d` (m x hid) = down(silu(gate(xs)) * up(xs)).
+pub fn qwen_expert(codec: Codec, blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usize, d: &mut [f32]) -> Result<()> {
+    fn mk(codec: Codec, b: &[u8]) -> Result<Mat<'_>> {
+        Ok(match codec {
+            Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(b)?),
+            Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(b)?),
+        })
+    }
+    let subs = stream::sub_blobs(blob)?;
+    let (mut g, mut u) = (vec![0f32; mm * inter], vec![0f32; mm * inter]);
+    mk(codec, subs[0])?.mv(xs, &mut g, mm);
+    mk(codec, subs[1])?.mv(xs, &mut u, mm);
+    for i in 0..mm * inter {
+        let x = g[i];
+        g[i] = x / (1.0f32 + (-x).exp()) * u[i];
+    }
+    debug_assert_eq!(d.len(), mm * hid);
+    mk(codec, subs[2])?.mv(&g, d, mm);
+    Ok(())
+}
+
 /// One gpt-oss expert on the CPU: `out` (m x hid) = down(clamped SwiGLU(gate_up(xs) + b_gu)) + b_down.
 #[allow(clippy::too_many_arguments)]
 pub fn gptoss_expert(blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usize, lim: f32, al: f32, d: &mut [f32]) -> Result<()> {
@@ -712,13 +776,18 @@ pub struct HostExperts {
     inter: usize,
     lim: f32,
     al: f32,
+    /// Some(codec): Qwen3-MoE experts; None: gpt-oss
+    qwen: Option<Codec>,
 }
 
 impl HostExperts {
     pub fn new(m: &ModelMeta, cap: usize) -> Result<HostExperts> {
         let mo = m.moe.as_ref().context("no MoE metadata")?;
-        let go = m.gptoss.as_ref().context("no gpt-oss metadata")?;
-        Ok(HostExperts { map: Default::default(), cap, protected: vec![], clock: 0, hid: m.hidden, inter: mo.inter, lim: go.swiglu_limit as f32, al: go.swiglu_alpha as f32 })
+        let (lim, al, qwen) = match &m.gptoss {
+            Some(go) => (go.swiglu_limit as f32, go.swiglu_alpha as f32, None),
+            None => (0.0, 0.0, Some(m.codec)),
+        };
+        Ok(HostExperts { map: Default::default(), cap, protected: vec![], clock: 0, hid: m.hidden, inter: mo.inter, lim, al, qwen })
     }
 }
 
@@ -748,7 +817,10 @@ impl crate::store::ExpertDevice for HostExperts {
     }
     fn run(&mut self, key: usize, xs: &[f32], m: usize, out: &mut [f32]) -> Result<()> {
         let b = &self.map.get(&key).context("expert not held")?.0;
-        gptoss_expert(b, xs, m, self.hid, self.inter, self.lim, self.al, out)
+        match self.qwen {
+            Some(c) => qwen_expert(c, b, xs, m, self.hid, self.inter, out),
+            None => gptoss_expert(b, xs, m, self.hid, self.inter, self.lim, self.al, out),
+        }
     }
     fn capacity(&self) -> usize {
         self.cap

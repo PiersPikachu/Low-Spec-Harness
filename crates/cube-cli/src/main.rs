@@ -337,7 +337,13 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--gpu-layers" => { i += 1; }
             "--io-threads" | "--io-chunk" | "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
             "--cpu-head" | "--dev-head-cpu" => {}
-            "--prefetch" => { if a.get(i + 1).map_or(false, |x| x.starts_with(|c: char| c.is_ascii_digit())) { i += 1; } }
+            "--prefetch" => {
+                o.prefetch = 2;
+                if let Some(n) = a.get(i + 1).filter(|x| x.starts_with(|c: char| c.is_ascii_digit())) {
+                    o.prefetch = n.parse()?;
+                    i += 1;
+                }
+            }
             "--prompt" | "--tokens" => { extra.push((a[i].clone(), val(i)?.clone())); i += 1; }
             x => bail!("unknown option {x}"),
         }
@@ -359,7 +365,7 @@ fn attach_dev_experts(a: &[String], e: &mut cube_engine::Engine) -> Result<Optio
         let h = cube_engine::model::HostHead::new(&e.vault)?;
         e.attach_head(Box::new(h));
     }
-    if e.m.arch != cube_vault::meta::Arch::Gptoss {
+    if e.m.moe.is_none() {
         return Ok(None);
     }
     let num = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).and_then(|x| x.parse::<u64>().ok());
@@ -549,9 +555,9 @@ fn serve(a: &[String]) -> Result<()> {
     let mut o = o;
     auto_ram(&v, &mut o);
     let (gpu_all, gpu_layers) = (a.iter().any(|x| x == "--gpu"), a.iter().position(|x| x == "--gpu-layers").and_then(|i| a.get(i + 1)).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0));
-    let gptoss = v.meta().arch == cube_vault::meta::Arch::Gptoss;
+    let moe = v.meta().moe.is_some();
     let pt = cli_patches(a, v.meta())?;
-    let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if gpu_all && !gptoss {
+    let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if gpu_all && !moe {
         let mut g = cube_gpu::GpuDense::open(&v, o.ctx, None)?;
         if let Some(p) = &pt {
             g.attach_patches(p)?;
@@ -629,6 +635,9 @@ fn bench(a: &[String]) -> Result<()> {
         np as f64 * 1e3 / pms, nt as f64 * 1e3 / tot, tot / nt as f64, ms[ms.len() / 2], 100.0 * w / tot, if r > 0.0 { by as f64 / 1e3 / r } else { 0.0 }, 100.0 * at / tot, by as f64 / 1e6 / nt as f64);
     println!("D comp_ms_tok={:.1} lm_ms_tok={:.1} wait_ms_tok={:.1} second_half_tok_s={late_tok_s:.3}", cm / nt as f64, lm / nt as f64, w / nt as f64);
     if let Some(l) = tiers_line(&e) { println!("{l}"); }
+    if let Some((pi, pu)) = e.prefetch_stats().filter(|_| e.opt.prefetch > 0) {
+        println!("P prefetch={} issued={pi} used={pu} ({:.0}% of prefetches used)", e.opt.prefetch, 100.0 * pu as f64 / pi.max(1) as f64);
+    }
     Ok(())
 }
 
@@ -726,7 +735,7 @@ fn gpu_check(a: &[String]) -> Result<()> {
         }
         ((d2 / n2.max(1e-30)).sqrt(), mx, cube_engine::sample::argmax(x) == cube_engine::sample::argmax(y))
     };
-    if m.arch == cube_vault::meta::Arch::Gptoss {
+    if m.moe.is_some() {
         return gpu_check_experts(a, vdir, &prompt, o, ntok, cpu, &cmp);
     }
     let free = cube_gpu::vram().map_or(0, |v| v.0 as u64);

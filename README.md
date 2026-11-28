@@ -116,7 +116,7 @@ one pass costs about the same for 1 or 9 tokens.
   per round (k)*: 8. Draft vaults outside the model folders can be listed in `data/drafts.txt`. The draft is opened
   before the target, so a split target gets the VRAM that is left.
 * The reply stats line shows tokens per target pass and drafts kept.
-* `cube spec <target> <draft>` (`spec_check.bat`): the target alone vs with the draft, same prompt: identical greedy
+* `cube spec <target> <draft>` (`spec_check.bat <target> <draft> [tokens]`): the target alone vs with the draft, same prompt: identical greedy
   output (else it fails), speed, tokens per pass. `--dist N --temp T`: N sampled runs each way, total variation
   distance per position against the sampling noise and against the draft alone (a control the test must tell apart).
 * Checked here (CPU): greedy identical with 100% and 0% of drafts kept (Qwen3-0.6B), 100%, 73%, 25%, 2% and 0%
@@ -130,6 +130,21 @@ out dim, in dim, u[out], w[in]) changes matrices without touching the vault: eac
 (dot product in f64, as in C). Config > *Weight patch file*, or `cube serve|bench|gpu-check ... --patch FILE.wpat`;
 CPU and GPU engines, split mode too. Expert matrices (MoE) are not patchable. `cube patch-test-file <vault> <out>`
 writes a random test patch; `patch_check.bat <vault>` checks that the GPU engine applies it like the CPU engine.
+
+## MoE: VRAM expert tier and next-layer prefetch
+
+* Qwen3-MoE now has the VRAM tier gpt-oss has: experts evicted from the RAM cache move to VRAM (compressed, as in the
+  vault, with their decode tables) and run there on the dense engine's huffman4 / rans4 kernels; the output layer
+  goes to VRAM too. On by default when a CUDA device is present (both MoE kinds), `cube serve <moe vault> --gpu`.
+* Prefetch: after layer l's attention, layer l+1's post-attention norm and router are applied to the residual (the C
+  engine's predictor; 82-84% of used experts on gpt-oss); the top N predicted experts per token that are in neither tier
+  are read in the background, starting once layer l's own misses are read, and picked up by layer l+1. Decode only
+  (<= 4 tokens), needs layer l+1 pinned. Config > *MoE: next-layer experts to prefetch per token*: -1 = auto (2 for
+  gpt-oss, as tuned with the C engine; off for Qwen3-MoE until measured), 0 = off. `cube serve|bench --prefetch [N]`;
+  bench prints issued / used.
+* Checked here: Qwen3-MoE with a stand-in device tier (`--dev-experts-cpu`, same code path, CPU maths): serve logits
+  and greedy tokens identical to RAM-only; prefetch on vs off identical (tiny gpt-oss and Qwen3-MoE, 40-57 prefetches
+  issued); parity with nvme_engine_u --prefetch 2 (both). The VRAM kernels run on your GPU only: `moe_check.bat`.
 
 ## Single-file vaults
 
@@ -145,7 +160,6 @@ as `x.cv8.tuned.json`). `cube convert --folder <x.cv8> <dir>` turns it back. `cu
 
 ## Not ported yet
 
-* Next-layer expert prediction / prefetch; the VRAM expert tier for Qwen3-MoE (gpt-oss has it).
 
 ## Fixed relative to the Python harness
 

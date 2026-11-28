@@ -81,6 +81,9 @@ impl Session {
         o.threads = cfg.i64("threads").max(0) as usize;
         if m.moe.is_some() {
             o.batch = 128;
+            // next-layer expert prefetch: -1 / unset = auto (2 for gpt-oss, as measured with the C engine; off for Qwen3-MoE)
+            let pf = cfg.get("moe_prefetch").as_i64().unwrap_or(-1);
+            o.prefetch = if pf >= 0 { pf as usize } else if m.arch == cube_vault::meta::Arch::Gptoss { 2 } else { 0 };
         }
         let total_mb: f64 = (0..vault.n_streams()).map(|i| vault.stream(i).padded as f64).sum::<f64>() / 1e6;
         let how = if m.moe.is_some() {
@@ -623,7 +626,8 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     }
     anyhow::ensure!(mode != "gpu" || gpu.is_some(), "mode 'gpu': no CUDA device found");
     let gptoss = vault.meta().arch == cube_vault::meta::Arch::Gptoss;
-    if gpu.is_some() && gptoss {
+    let moe = vault.meta().moe.is_some();
+    if gpu.is_some() && moe {
         // the output layer, then experts evicted from the RAM cache, in VRAM: computed there instead of on the CPU / re-read from disk
         let mut e = Engine::open(vault, o)?;
         if let Some(p) = &pt {
@@ -640,7 +644,8 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
             }
         }
     }
-    anyhow::ensure!(mode != "gpu" || dense || gptoss, "mode 'gpu': the GPU engine runs dense and gpt-oss models only");
+    anyhow::ensure!(mode != "gpu" || dense || moe, "mode 'gpu': no CUDA device found");
+    let _ = gptoss;
     let mut e = Engine::open(vault, o)?;
     if let Some(p) = &pt {
         e.attach_patches(p.clone());

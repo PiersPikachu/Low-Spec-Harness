@@ -1335,7 +1335,7 @@ pub fn folders(a: &mut App, ctx: &egui::Context) {
 }
 
 // ====================================================================== Config
-const FIELDS: [(&str, &str, &str); 22] = [
+const FIELDS: [(&str, &str, &str); 23] = [
     ("vault", "Model vault", "vault"),
     ("mode", "Execution mode (auto, cpu, gpu, split)", "mode"),
     ("gpu_layers", "GPU layers in split mode (0 = as many as fit)", "int"),
@@ -1355,6 +1355,7 @@ const FIELDS: [(&str, &str, &str); 22] = [
     ("python", "Python for .py plugins (blank = find it)", "str"),
     ("draft", "Speculative draft (auto, none, or a vault name)", "str"),
     ("k", "Draft tokens per round (k)", "int"),
+    ("moe_prefetch", "MoE: next-layer experts to prefetch per token (-1 = auto, 0 = off)", "int"),
     ("patch", "Weight patch file (.wpat rank-1 patches, blank = none)", "str"),
     ("artifact_run_by_model", "Model may run artifact code (off, ask, auto)", "runmode"),
     ("artifact_sandbox", "Run artifact code in the WSL sandbox (cube-sandbox)", "bool"),
