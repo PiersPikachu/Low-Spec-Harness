@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod optimizer_tab;
+mod vault_move;
 mod tabs;
 mod worker;
 
@@ -632,7 +633,7 @@ impl eframe::App for App {
         }
         tabs::dialogs(self, ctx);
         tabs::approval_dialog(self, ctx);
-        if self.busy || self.t.hub_busy || self.t.st_busy || self.t.opt.busy || self.t.opt.status_busy || self.t.art_job.is_some() || self.approval.lock().unwrap().is_some() {
+        if self.busy || self.t.hub_busy || self.t.st_busy || self.t.opt.busy || self.t.opt.status_busy || self.t.vm.busy() || self.t.art_job.is_some() || self.approval.lock().unwrap().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }

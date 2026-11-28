@@ -30,6 +30,8 @@ pub enum Confirm {
     DeleteSkill(String),
     /// Optimizer tab: a step that writes cube files
     Optimizer(cube_core::optimizer::Action),
+    /// Models tab: the covered red button (vault move, elevated)
+    VaultMove,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +72,7 @@ pub struct Installed {
 #[derive(Default)]
 pub struct State {
     pub opt: crate::optimizer_tab::OptState,
+    pub vm: crate::vault_move::VmState,
     pub prompt: Option<Prompt>,
     pub view: Option<(String, String)>,
     // artifacts
@@ -990,6 +993,7 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new(&a.t.hub_log).monospace().small());
         });
     });
+    crate::vault_move::corner(a, ctx); // bottom-left of the central area: the covered red button
     egui::CentralPanel::default().show(ctx, |ui| {
         let h = ui.available_height();
         let rows: Vec<cube_core::hub::Found> = a.t.hub_res.iter().filter(|m| !a.t.hub_fit || a.t.hub_assessed.get(&m.repo).map_or(true, |x| x.verdict.starts_with("runs well"))).cloned().collect();
@@ -2080,6 +2084,7 @@ pub fn on_job(a: &mut App, j: Job) {
 fn do_confirm(a: &mut App, c: Confirm) {
     match c {
         Confirm::Optimizer(x) => crate::optimizer_tab::confirmed(a, x),
+        Confirm::VaultMove => crate::vault_move::confirmed(a),
         Confirm::DeleteChat(id) => {
             cube_core::convs::delete(&a.p.conversations(), &id);
             a.conv = None;
