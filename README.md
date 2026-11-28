@@ -101,6 +101,27 @@ unless you edit them). Turn the tool on in the Plugins tab; the skill is added a
 * Context: older web results keep only their header and matched passages (`TOOL_DETAILS` marker in the harness).
 * With the web tool on, a reply may make at least 12 tool calls.
 
+## Speculative decoding
+
+A small model with the same vocabulary (the draft) proposes k tokens; the target checks them all in one weight pass and
+keeps the longest prefix it agrees with plus one token of its own. Greedy: the output is the target's own greedy output,
+token for token. Sampling: speculative sampling (accept with min(1, p/q), else draw from max(0, p - q)), so every token
+is distributed exactly as the target alone would sample it. It pays off when the target streams weights from the SSD:
+one pass costs about the same for 1 or 9 tokens.
+
+* Config > *Speculative draft*: `auto` (default) picks, for a dense target that streams from the SSD and is not
+  GPU-resident, the smallest dense vault with the same vocabulary and end tokens, at most 1/8 of the target's size,
+  that fits in free VRAM; `none`; or a vault name / path (then on the CPU if it does not fit in VRAM). *Draft tokens
+  per round (k)*: 8. Draft vaults outside the model folders can be listed in `data/drafts.txt`. The draft is opened
+  before the target, so a split target gets the VRAM that is left.
+* The reply stats line shows tokens per target pass and drafts kept.
+* `cube spec <target> <draft>` (`spec_check.bat`): the target alone vs with the draft, same prompt: identical greedy
+  output (else it fails), speed, tokens per pass. `--dist N --temp T`: N sampled runs each way, total variation
+  distance per position against the sampling noise and against the draft alone (a control the test must tell apart).
+* Checked here (CPU): greedy identical with 100% and 0% of drafts kept (Qwen3-0.6B), 100%, 73%, 25%, 2% and 0%
+  (tiny gpt-oss, draft weakened by random patches, 200 tokens); the app's reply loop (2 turns, KV reuse) identical; sampled at temp 1 with 22% kept, 1600 runs: TV to the target 0.12-0.23 = noise 0.11-0.22, the draft
+  alone 0.52-0.60.
+
 ## Weight patches
 
 A `.wpat` file (the C engine's format: `WPAT`, count, then per patch layer, matrix 0-6 = q k v o gate up down,
@@ -111,7 +132,6 @@ writes a random test patch; `patch_check.bat <vault>` checks that the GPU engine
 
 ## Not ported yet
 
-* Speculative decoding with a draft model (`spec.py`).
 * Next-layer expert prediction / prefetch; the VRAM expert tier for Qwen3-MoE (gpt-oss has it).
 * Single-file v8 vaults (manifest and weights in one file): specified, not implemented.
 

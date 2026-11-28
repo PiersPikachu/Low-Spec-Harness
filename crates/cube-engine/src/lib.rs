@@ -7,6 +7,7 @@ pub mod patch;
 pub mod sample;
 pub mod serve;
 pub mod simd;
+pub mod spec;
 pub mod store;
 
 pub use backend::{Backend, LayerPrefix};

@@ -1335,7 +1335,7 @@ pub fn folders(a: &mut App, ctx: &egui::Context) {
 }
 
 // ====================================================================== Config
-const FIELDS: [(&str, &str, &str); 20] = [
+const FIELDS: [(&str, &str, &str); 22] = [
     ("vault", "Model vault", "vault"),
     ("mode", "Execution mode (auto, cpu, gpu, split)", "mode"),
     ("gpu_layers", "GPU layers in split mode (0 = as many as fit)", "int"),
@@ -1353,6 +1353,8 @@ const FIELDS: [(&str, &str, &str); 20] = [
     ("resident_mb", "RAM for pinned weights, MB (0 = automatic)", "int"),
     ("threads", "Compute threads (0 = all but 2)", "int"),
     ("python", "Python for .py plugins (blank = find it)", "str"),
+    ("draft", "Speculative draft (auto, none, or a vault name)", "str"),
+    ("k", "Draft tokens per round (k)", "int"),
     ("patch", "Weight patch file (.wpat rank-1 patches, blank = none)", "str"),
     ("artifact_run_by_model", "Model may run artifact code (off, ask, auto)", "runmode"),
     ("artifact_sandbox", "Run artifact code in the WSL sandbox (cube-sandbox)", "bool"),

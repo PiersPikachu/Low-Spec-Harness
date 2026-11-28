@@ -16,13 +16,18 @@ const USAGE: &str = "usage:
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
   cube chat-bench <vault> [--mode auto|cpu] [--rounds N] [--max-new N] [--threads N] [--cpu-head]
                                         real chat replies in one session, as the app runs them: tok/s per reply, expert tier hits
   cube tune <vault>                     what the Models tab's Tune does: measure candidate settings, write <vault>/tuned.json
+  cube spec <target> <draft> [--k 8] [--tokens N] [--ctx N] [--temp T --top-p P --top-k K --seed S] [--text TEXT]
+            [--draft-cpu] [--patch F] [--draft-patch F] [--dist N]
+                                        speculative decoding vs the target alone: same tokens (greedy), speed, tokens per pass;
+                                        --dist N: N sampled runs each way, distance between the token distributions
+  cube patch-test-file <vault> <out.wpat> [scale]   random rank-1 patches on layers 0-1 (engine checks)
   cube mem                              free RAM, this process, the largest processes
   cube recommend <vault>                the settings the app picks for this vault on this machine now (context sized to RAM)";
 
@@ -93,12 +98,13 @@ fn run() -> Result<()> {
             // a random rank-1 patch on every matrix of layers 0 and 1 (for checking that engines apply patches alike)
             let v = Vault::open(a.get(2).context(USAGE)?)?;
             let m = v.meta();
+            let scale: f32 = a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1.0);
             let mut st = 0x9E3779B97F4A7C15u64;
             let mut rnd = || {
                 st ^= st << 13;
                 st ^= st >> 7;
                 st ^= st << 17;
-                ((st >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32 * 0.2
+                ((st >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32 * 0.2 * scale
             };
             let ks = if m.arch == cube_vault::meta::Arch::Dense { 7 } else { 4 };
             let mut list = Vec::new();
@@ -113,6 +119,7 @@ fn run() -> Result<()> {
             println!("wrote {out}");
             Ok(())
         }
+        Some("spec") => spec(&a),
         Some("mem") => {
             println!("{}", cube_core::hw::mem_report());
             Ok(())
@@ -354,6 +361,144 @@ fn cli_patches(a: &[String], m: &cube_vault::meta::ModelMeta) -> Result<Option<s
     }
 }
 
+fn spec(a: &[String]) -> Result<()> {
+    use cube_engine::Backend;
+    let (tv, dv) = (a.get(2).context(USAGE)?, a.get(3).context(USAGE)?);
+    let flag = |k: &str| a.iter().any(|x| x == k);
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let num = |k: &str, d: f64| opt(k).and_then(|x| x.parse::<f64>().ok()).unwrap_or(d);
+    let (k, ntok, ctx) = (num("--k", 8.0) as usize, num("--tokens", 48.0) as usize, num("--ctx", 1024.0) as usize);
+    let (temp, topp, topk, seed) = (num("--temp", 0.0) as f32, num("--top-p", 0.8) as f32, num("--top-k", 20.0) as i32, num("--seed", 1.0) as u64);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2).max(1);
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
+    let v = Vault::open(tv)?;
+    let tok = cube_core::template::Tok::from_vault(&v).ok();
+    let mut o = cube_engine::Options { ctx, resident_mb: -1.0, threads, ..Default::default() };
+    auto_ram(&v, &mut o);
+    let mut t = cube_engine::Engine::open(v, o.clone())?;
+    if let Some(p) = cli_patches(a, &t.m.clone())? {
+        t.attach_patches(p);
+    }
+    let dvault = Vault::open(dv)?;
+    let dpatch = match opt("--draft-patch") {
+        Some(f) => Some(std::sync::Arc::new(cube_engine::patch::Patches::load(std::path::Path::new(&f), dvault.meta())?)),
+        None => None,
+    };
+    let mut d: Box<dyn Backend> = match cube_gpu::gpu().filter(|_| !flag("--draft-cpu")) {
+        Some(g) => {
+            let mut x = cube_gpu::GpuDense::open(&dvault, ctx, None)?;
+            if let Some(p) = &dpatch {
+                x.attach_patches(p)?;
+            }
+            println!("draft on {}", g.name);
+            Box::new(x)
+        }
+        None => {
+            let mut x = cube_engine::Engine::open(dvault, cube_engine::Options { ctx, resident_mb: 1e9, threads, ..Default::default() })?;
+            if let Some(p) = dpatch {
+                x.attach_patches(p);
+            }
+            println!("draft on the CPU");
+            Box::new(x)
+        }
+    };
+    let eos: Vec<u32> = t.m.eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
+    let prompt: Vec<u32> = match (&tok, opt("--text")) {
+        (Some(tk), text) if tk.chat_template.is_some() => tk.apply(&serde_json::json!([{"role": "user", "content": text.unwrap_or_else(|| "In one sentence, what is lossless compression?".into())}]), None, &serde_json::Map::new())?,
+        _ => (0..24u32).map(|i| (1000 + 7919 * i) % t.m.vocab as u32).collect(),
+    };
+    let show = |o: &[u32]| tok.as_ref().map_or_else(|| format!("{o:?}"), |tk| format!("{:?}", tk.decode(o, false)));
+    println!("prompt {} tokens, k={k}, temp={temp}", prompt.len());
+    if let Some(n) = opt("--dist").and_then(|x| x.parse::<usize>().ok()) {
+        return spec_dist(&mut t, d.as_mut(), k, &prompt, n, temp, topp, topk, &eos);
+    }
+    let tm = Instant::now();
+    let (r, _, rs) = cube_engine::backend::generate(&mut t, &prompt, ntok, temp, topp, topk, seed, &eos, &mut |_| false)?;
+    let plain_s = tm.elapsed().as_secs_f64();
+    println!("PLAIN {} tokens, {:.2} tok/s decode, {plain_s:.1} s total\n  {}", r.len(), rs.tok_s, show(&r));
+    t.reset();
+    d.reset();
+    let tm = Instant::now();
+    let (sp, _, st, ss) = cube_engine::spec::generate(&mut t, d.as_mut(), k, &prompt, ntok, temp, topp, topk, seed, &eos, &mut |_| false)?;
+    let spec_s = tm.elapsed().as_secs_f64();
+    println!("SPEC  {} tokens, {:.2} tok/s decode, {spec_s:.1} s total\n  {}", sp.len(), st.tok_s, show(&sp));
+    println!("{}", ss.line(k, sp.len()));
+    println!("speed-up (decode) x{:.2}", st.tok_s / rs.tok_s.max(1e-9));
+    if temp <= 0.0 {
+        match r.iter().zip(&sp).position(|(x, y)| x != y).or((r.len() != sp.len()).then(|| r.len().min(sp.len()))) {
+            None => println!("MATCH: greedy output IDENTICAL to the target alone ({} tokens)", r.len()),
+            Some(i) => bail!("MISMATCH at token {i}: plain {:?} spec {:?}", r.get(i), sp.get(i)),
+        }
+    }
+    Ok(())
+}
+
+/// N sampled 3-token continuations of `prompt` from the target alone and with the draft: per position, the total variation
+/// distance between the two empirical token distributions, next to the distance between two halves of the plain runs (noise).
+#[allow(clippy::too_many_arguments)]
+fn spec_dist(t: &mut dyn cube_engine::Backend, d: &mut dyn cube_engine::Backend, k: usize, prompt: &[u32], n: usize, temp: f32, topp: f32, topk: i32, eos: &[u32]) -> Result<()> {
+    use std::collections::HashMap;
+    anyhow::ensure!(temp > 0.0, "--dist needs --temp > 0");
+    let base = prompt.len() - 1;
+    let pre = |b: &mut dyn cube_engine::Backend| -> Result<()> {
+        b.reset();
+        let bs = b.batch();
+        for ch in prompt[..base].chunks(bs) {
+            b.forward(ch, 0, false)?;
+        }
+        Ok(())
+    };
+    pre(t)?;
+    pre(d)?;
+    let last = &prompt[base..];
+    let len = 4;
+    let (mut plain, mut spec, mut draft): (Vec<Vec<u32>>, Vec<Vec<u32>>, Vec<Vec<u32>>) = (Vec::new(), Vec::new(), Vec::new());
+    let tm = Instant::now();
+    let _ = eos;
+    for i in 0..n {
+        let seed = 1000 + i as u64 * 7919;
+        t.set_pos(base)?;
+        let (o, ..) = cube_engine::backend::generate(t, last, len, temp, topp, topk, seed, &[], &mut |_| false)?;
+        plain.push(o);
+        t.set_pos(base)?;
+        d.set_pos(base)?;
+        let (o, ..) = cube_engine::spec::generate(t, d, k, last, len, temp, topp, topk, seed ^ 0x5555, &[], &mut |_| false)?;
+        spec.push(o);
+        // control: the draft alone (what a broken accept rule that keeps every drafted token would produce)
+        d.set_pos(base)?;
+        let (o, ..) = cube_engine::backend::generate(d, last, len, temp, topp, topk, seed ^ 0x3333, &[], &mut |_| false)?;
+        draft.push(o);
+        if (i + 1) % 100 == 0 {
+            println!("  {} / {n} ({:.0} s)", i + 1, tm.elapsed().as_secs_f64());
+        }
+    }
+    let tvd = |x: &[&Vec<u32>], y: &[&Vec<u32>], p: usize| -> f64 {
+        let mut h: HashMap<u32, (f64, f64)> = HashMap::new();
+        for s in x {
+            h.entry(s[p]).or_default().0 += 1.0 / x.len() as f64;
+        }
+        for s in y {
+            h.entry(s[p]).or_default().1 += 1.0 / y.len() as f64;
+        }
+        0.5 * h.values().map(|(a, b)| (a - b).abs()).sum::<f64>()
+    };
+    let h = n / 2;
+    let (pa, pb): (Vec<&Vec<u32>>, Vec<&Vec<u32>>) = (plain[..h].iter().collect(), plain[h..].iter().collect());
+    let (sa, sb): (Vec<&Vec<u32>>, Vec<&Vec<u32>>) = (spec[..h].iter().collect(), spec[h..].iter().collect());
+    let mut worst: f64 = 0.0;
+    for p in 0..len {
+        let noise = tvd(&pa, &pb, p);
+        let (x1, x2) = (tvd(&pa, &sb, p), tvd(&sa, &pb, p));
+        let distinct = plain.iter().map(|s| s[p]).collect::<std::collections::HashSet<_>>().len();
+        let dr: Vec<&Vec<u32>> = draft[h..].iter().collect();
+        let ctl = tvd(&pa, &dr, p);
+        println!("position {p}: TV(target, spec) {x1:.3} / {x2:.3}   noise TV(target, target) {noise:.3}   control TV(target, draft alone) {ctl:.3}   ({distinct} distinct tokens)");
+        worst = worst.max((x1.max(x2) - noise) / noise.max(0.02));
+    }
+    println!("DIST {}", if worst < 1.0 { "OK: spec within the sampling noise of the target alone" } else { "SUSPECT: spec further from the target than sampling noise" });
+    Ok(())
+}
+
 fn tiers_line(e: &dyn cube_engine::Backend) -> Option<String> {
     e.expert_tiers().map(|(r, d, m, rc, dc)| format!("M ram_hits={r} vram_hits={d} misses={m} ram_slots={rc} vram_slots={dc} hit_pct={:.1}", 100.0 * (r + d) as f64 / (r + d + m).max(1) as f64))
 }
@@ -470,6 +615,9 @@ fn chat(a: &[String]) -> Result<()> {
             "--seed" => { cfg.set("seed", serde_json::json!(v.parse::<u64>()?)); i += 1; }
             "--threads" => { cfg.set("threads", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--system" => { cfg.set("system", serde_json::json!(v)); i += 1; }
+            "--draft" => { cfg.set("draft", serde_json::json!(v)); i += 1; }
+            "--k" => { cfg.set("k", serde_json::json!(v.parse::<i64>()?)); i += 1; }
+            "--patch" => { cfg.set("patch", serde_json::json!(v)); i += 1; }
             x => bail!("unknown option {x}"),
         }
         i += 1;

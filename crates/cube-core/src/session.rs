@@ -42,6 +42,15 @@ pub struct Session {
     pub stop: Arc<AtomicBool>,
     /// compute threads of this session
     pub pool: rayon::ThreadPool,
+    /// speculative decoding: the draft model (Config 'draft') and the last reply's draft statistics
+    pub spec: Spec,
+}
+
+#[derive(Default)]
+pub struct Spec {
+    pub draft: Option<Box<dyn Backend>>,
+    pub k: usize,
+    pub last: Option<cube_engine::spec::SpecStats>,
 }
 
 fn kw_think(think: bool) -> Map<String, J> {
@@ -99,7 +108,18 @@ impl Session {
         let chat_mode = tok.chat_template.is_some();
         let nth = if o.threads > 0 { o.threads } else { crate::hw::threads().saturating_sub(2).max(1) };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(nth).build()?;
-        let (eng, how) = pool.install(|| open_backend(vault, o, cfg, how))?;
+        // the draft first: on the GPU it takes its VRAM before the target sizes its split
+        let streams = m.moe.is_none() && o.resident_mb < total_mb;
+        let draft = pool.install(|| open_draft(p, cfg, &vp, &vault, &o, streams))?;
+        let (eng, mut how) = pool.install(|| open_backend(vault, o, cfg, how))?;
+        let k = cfg.i64("k").clamp(1, 16) as usize;
+        let draft = match draft {
+            Some((d, dhow)) => {
+                how = format!("{how}; speculative decoding, k={k}: {dhow}");
+                Some(d)
+            }
+            _ => None,
+        };
         Ok(Session {
             name: vp.file_name().unwrap().to_string_lossy().into_owned(),
             vault_path: vp,
@@ -113,6 +133,7 @@ impl Session {
             fed: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             pool,
+            spec: Spec { draft, k, last: None },
         })
     }
 
@@ -123,6 +144,9 @@ impl Session {
 
     pub fn reset(&mut self) {
         self.eng.reset();
+        if let Some(d) = self.spec.draft.as_mut() {
+            d.reset();
+        }
         self.fed.clear();
     }
 
@@ -139,8 +163,8 @@ impl Session {
     /// Generate from `ids`, reusing the KV cache up to the longest common prefix with what was fed before.
     #[allow(clippy::too_many_arguments)]
     pub fn generate(&mut self, ids: &[u32], max_new: usize, temp: f32, topp: f32, topk: i32, seed: u64, on_tok: &mut (dyn FnMut(&[u32]) + Send)) -> Result<(Vec<u32>, End, cube_engine::GenStats)> {
-        let (eng, fed, stop, eos, pool) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &self.pool);
-        pool.install(|| gen_with(eng, fed, stop, eos, ids, max_new, temp, topp, topk, seed, on_tok))
+        let (eng, fed, stop, eos, pool, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &self.pool, &mut self.spec);
+        pool.install(|| gen_with(eng, sp, fed, stop, eos, ids, max_new, temp, topp, topk, seed, on_tok))
     }
 
     /// Append trimmed turns verbatim to the artifact memory-<id> and return the note that replaces them.
@@ -303,8 +327,8 @@ impl Session {
                         shown_a = r.answer.clone();
                     }
                 };
-                let (eng, fed, stp, eosv) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos);
-                self.pool.install(|| gen_with(eng, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
+                let (eng, fed, stp, eosv, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &mut self.spec);
+                self.pool.install(|| gen_with(eng, sp, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
             };
             let mut out_all = pre.clone();
             out_all.extend_from_slice(&out);
@@ -343,6 +367,9 @@ impl Session {
                 tools.artifacts.live_end(&t, pth.as_deref(), &a);
             }
             stats = format!("{} tokens in {:.1}s, {:.3} tok/s decode, stop: {}", out_all.len(), t0.elapsed().as_secs_f64(), st.tok_s, reason);
+            if let Some(ss) = &self.spec.last {
+                stats += &format!(", {:.2} tokens per target pass, drafts kept {}/{}", out.len() as f64 / (ss.passes + 1) as f64, ss.kept, ss.drafted);
+            }
             let mut calls: Vec<(String, J)> = if has_tools { r.calls.iter().map(|(n, a)| resolve_tool(&acts, n, a)).collect() } else { Vec::new() };
             let mut chunk: Option<String> = None;
             if cut_at == Some(0) && cut_capped {
@@ -478,6 +505,7 @@ impl Session {
 #[allow(clippy::too_many_arguments)]
 fn gen_with(
     eng: &mut Box<dyn Backend>,
+    sp: &mut Spec,
     fed: &mut Vec<u32>,
     stop: &Arc<AtomicBool>,
     eos: &[u32],
@@ -491,15 +519,22 @@ fn gen_with(
 ) -> Result<(Vec<u32>, End, cube_engine::GenStats)> {
     let mut lcp = fed.iter().zip(ids).take_while(|(a, b)| a == b).count();
     lcp = lcp.min(ids.len().saturating_sub(1));
+    let draft = &mut sp.draft;
+    let reset = |eng: &mut Box<dyn Backend>, draft: &mut Option<Box<dyn Backend>>, fed: &mut Vec<u32>| {
+        eng.reset();
+        if let Some(d) = draft.as_mut() {
+            d.reset();
+        }
+        fed.clear();
+    };
     if lcp > 0 {
-        if eng.set_pos(lcp).is_err() {
-            eng.reset(); // e.g. a sliding-window ring cannot roll back that far
-            fed.clear();
+        // e.g. a sliding-window ring cannot roll back that far
+        if eng.set_pos(lcp).is_err() || draft.as_mut().map_or(false, |d| d.set_pos(lcp).is_err()) {
+            reset(eng, draft, fed);
             lcp = 0;
         }
     } else if !fed.is_empty() {
-        eng.reset();
-        fed.clear();
+        reset(eng, draft, fed);
     }
     let new = &ids[lcp..];
     stop.store(false, Ordering::SeqCst);
@@ -508,11 +543,18 @@ fn gen_with(
         on_tok(o);
         st2.load(Ordering::SeqCst)
     };
-    let (out, end, st) = match cube_engine::backend::generate(eng.as_mut(), new, max_new, temp, topp, topk, seed, eos, &mut cb) {
+    sp.last = None;
+    let r = match draft.as_mut() {
+        Some(d) => cube_engine::spec::generate(eng.as_mut(), d.as_mut(), sp.k, new, max_new, temp, topp, topk, seed, eos, &mut cb).map(|(o, e, st, ss)| {
+            sp.last = Some(ss);
+            (o, e, st)
+        }),
+        None => cube_engine::backend::generate(eng.as_mut(), new, max_new, temp, topp, topk, seed, eos, &mut cb),
+    };
+    let (out, end, st) = match r {
         Ok(x) => x,
         Err(e) => {
-            eng.reset();
-            fed.clear();
+            reset(eng, &mut sp.draft, fed);
             return Err(e);
         }
     };
@@ -604,6 +646,78 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         e.attach_patches(p.clone());
     }
     Ok((Box::new(e), how_cpu.to_string()))
+}
+
+/// The speculative draft (Config 'draft'): `none` / `off`; a vault name or path; `auto` (default): when the target is
+/// dense and streams weights from the SSD, a dense vault with the same vocabulary and end tokens, at most 1/8 of the
+/// target's size, that fits in free VRAM (the smallest such). On the GPU when it fits (with 600 MB to spare), else (named
+/// drafts only) on the CPU, all of it pinned.
+pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target: &Vault, o: &Options, streams: bool) -> Result<Option<(Box<dyn Backend>, String)>> {
+    use cube_vault::meta::Arch;
+    let choice = match cfg.str("draft").trim() {
+        "" => "auto".to_string(),
+        x => x.to_string(),
+    };
+    if matches!(choice.as_str(), "none" | "off") {
+        return Ok(None);
+    }
+    let tm = target.meta();
+    let size = |v: &Vault| (0..v.n_streams()).map(|i| v.stream(i).padded).sum::<u64>();
+    let eos_set = |m: &cube_vault::meta::ModelMeta| {
+        let mut e: Vec<i64> = m.eos.iter().copied().filter(|&x| x >= 0).collect();
+        e.sort();
+        e.dedup();
+        e
+    };
+    let fits = |v: &Vault| -> bool {
+        v.meta().arch == Arch::Dense && v.meta().vocab == tm.vocab && eos_set(v.meta()) == eos_set(tm)
+    };
+    let auto = choice == "auto";
+    let gpu = if cfg.str("mode") == "cpu" && auto { None } else { cube_gpu::gpu() };
+    let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
+    let on_gpu = |v: &Vault| gpu.is_some() && cube_gpu::vram_needed(v, o.ctx, None) + 600_000_000 < free;
+    let dv = if auto {
+        if !streams || tm.arch != Arch::Dense || gpu.is_none() {
+            return Ok(None);
+        }
+        // a target that runs GPU-resident gets the VRAM, not a draft
+        let mode = cfg.str("mode");
+        if mode == "gpu" || (matches!(mode.as_str(), "" | "auto") && cube_gpu::vram_needed(target, o.ctx, None) + 400_000_000 < free) {
+            return Ok(None);
+        }
+        let tsize = size(target);
+        let tp = crate::paths::canon(target_path);
+        let mut c: Vec<(u64, PathBuf, Vault)> = Vec::new();
+        for (_, d) in crate::paths::find_vaults(p, cfg) {
+            if crate::paths::canon(&d) == tp {
+                continue;
+            }
+            if let Ok(v) = Vault::open(&d) {
+                let s = size(&v);
+                if fits(&v) && s * 8 <= tsize && on_gpu(&v) {
+                    c.push((s, d, v));
+                }
+            }
+        }
+        c.sort_by_key(|x| x.0);
+        match c.into_iter().next() {
+            Some((_, _, v)) => v,
+            None => return Ok(None),
+        }
+    } else {
+        let d = crate::paths::resolve_vault(p, cfg, &choice)?;
+        let v = Vault::open(&d).with_context(|| format!("draft {}", d.display()))?;
+        anyhow::ensure!(fits(&v), "draft {} does not match the target (needs a dense model with the same vocabulary and end tokens)", d.display());
+        v
+    };
+    let name = dv.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(g) = gpu.as_ref().filter(|_| on_gpu(&dv)) {
+        let d = cube_gpu::GpuDense::open(&dv, o.ctx, None)?;
+        let mb = d.vram_bytes() as f64 / 1e6;
+        return Ok(Some((Box::new(d), format!("draft {name} on {} ({mb:.0} MB VRAM)", g.name))));
+    }
+    let e = Engine::open(dv, Options { ctx: o.ctx, resident_mb: 1e9, threads: o.threads, ..Default::default() })?;
+    Ok(Some((Box::new(e), format!("draft {name} on the CPU"))))
 }
 
 /// RAM (MB) for pinned weights + the expert cache when the config leaves it automatic: free RAM minus a 1.5 GB reserve
