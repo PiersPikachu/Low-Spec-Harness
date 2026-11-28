@@ -206,17 +206,26 @@ pub fn confirmed(a: &mut App) {
     });
 }
 
-/// `Start-Process -Verb RunAs -Wait` the bat; tail the log while it runs; return the final line.
+/// The PowerShell that starts the bat elevated. Not `Start-Process <bat> -Verb RunAs`: Windows runs that as
+/// `cmd.exe /C "%1" %*` (HKCR\batfile\shell\runas), and with several quoted arguments cmd strips the first and last
+/// quote, so the bat never starts ("The filename, directory name, or volume label syntax is incorrect" - seen
+/// 2026-11-28). Instead cmd.exe itself is elevated with `/d /c ""bat" "a" "b" nopause"`: cmd strips exactly the outer
+/// pair. `elevate` false drops -Verb RunAs (for testing the same line without a UAC prompt).
+pub fn elevated_ps(bat: &str, src: &str, py: &str, elevate: bool) -> String {
+    let q = |s: &str| s.replace('\'', "''");
+    let line = format!("/d /c \"\"{bat}\" \"{src}\" \"{py}\" nopause\"");
+    format!(
+        "try {{ $p = Start-Process -FilePath 'cmd.exe' -ArgumentList '{}'{} -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} \
+         catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }}",
+        q(&line),
+        if elevate { " -Verb RunAs" } else { " -WindowStyle Hidden" }
+    )
+}
+
+/// Run [`elevated_ps`]; tail the log while it runs; return the final line.
 fn launch(bat: &Path, src: &str, py: &str, log: &PathBuf, tx: &std::sync::mpsc::Sender<Job>) -> String {
     use std::process::{Command, Stdio};
-    let q = |s: &str| s.replace('\'', "''");
-    // each argument quoted for cmd: Start-Process joins ArgumentList with spaces
-    let args = format!("'\"{}\"','\"{}\"','nopause'", q(src), q(py));
-    let ps = format!(
-        "try {{ $p = Start-Process -FilePath '{}' -ArgumentList {args} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} \
-         catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }}",
-        q(&bat.display().to_string())
-    );
+    let ps = elevated_ps(&bat.display().to_string(), src, py, true);
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -262,6 +271,9 @@ fn launch(bat: &Path, src: &str, py: &str, log: &PathBuf, tx: &std::sync::mpsc::
     match (status, verdict) {
         (Some(1223), _) => format!("vault move: not started - {}", if err.trim().is_empty() { "the UAC prompt was declined" } else { err.trim() }),
         (_, Some(v)) => format!("vault move finished: {v}"),
+        (c, None) if std::fs::metadata(log).map_or(true, |m| m.len() == 0) => format!(
+            "vault move: the elevated window closed (exit {}) before vault_move.bat wrote anything - the bat did not start",
+            c.map_or("?".into(), |c| c.to_string())),
         (c, None) => format!("vault move: ended (exit {}) without a result - see {}", c.map_or("?".into(), |c| c.to_string()), log.display()),
     }
 }
@@ -271,5 +283,12 @@ mod tests {
     #[test]
     fn default_source_is_the_parked_14b() {
         assert!(super::DEFAULT_SRC.ends_with("vault_hermes14b_huff"));
+    }
+
+    #[test]
+    fn elevated_line_wraps_the_whole_cmd_line_in_one_outer_pair() {
+        let ps = super::elevated_ps(r"C:\h\v.bat", r"D:\m\it's", r"C:\py.exe", true);
+        assert!(ps.contains(r#"-FilePath 'cmd.exe' -ArgumentList '/d /c ""C:\h\v.bat" "D:\m\it''s" "C:\py.exe" nopause"' -Verb RunAs"#), "{ps}");
+        assert!(!super::elevated_ps("a", "b", "c", false).contains("RunAs"));
     }
 }
