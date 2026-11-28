@@ -53,7 +53,7 @@ def main():
         # A gets the same options except the --io-* ones (an engine without them rejects --io-direct / --io-buffered)
         ax, i = [], 0
         while i < len(extra):
-            if extra[i] in ('--io-threads', '--io-chunk'):
+            if extra[i] in ('--io-threads', '--io-chunk', '--io-ahead'):
                 i += 2
                 continue
             if extra[i] not in ('--io-direct', '--io-buffered'):

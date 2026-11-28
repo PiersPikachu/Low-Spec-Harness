@@ -43,6 +43,8 @@ pub struct Io {
     direct: Option<Arc<File>>,
     pub threads: usize,
     pub chunk: usize,
+    /// streams read ahead of the one in use
+    pub ahead: usize,
 }
 
 impl Io {
@@ -50,11 +52,13 @@ impl Io {
         let buffered = Arc::new(File::open(path).with_context(|| format!("cannot open {}", path.display()))?);
         let direct = if direct { open_direct(path).ok().map(Arc::new) } else { None };
         let chunk = (chunk_mb.max(1) << 20).next_multiple_of(ALIGN);
-        Ok(Io { buffered, direct, threads: threads.max(1), chunk })
+        Ok(Io { buffered, direct, threads: threads.max(1), chunk, ahead: 2 })
     }
     /// From engine options; `direct` asks for the unbuffered handle (used when the OS allows it).
     pub fn for_vault(v: &Vault, o: &crate::Options, direct: bool) -> Result<Io> {
-        Io::open(&v.data_path(), o.io_threads, o.io_chunk_mb, direct)
+        let mut io = Io::open(&v.data_path(), o.io_threads, o.io_chunk_mb, direct)?;
+        io.ahead = o.io_ahead.max(1);
+        Ok(io)
     }
     /// The same reader without the unbuffered handle.
     pub fn buffered_only(&self) -> Io {
@@ -64,7 +68,7 @@ impl Io {
         self.direct.is_some()
     }
     pub fn describe(&self) -> String {
-        format!("{} reads, {} threads x {} MB", if self.is_direct() { "direct" } else { "buffered" }, self.threads, self.chunk >> 20)
+        format!("{} reads, {} threads x {} MB, {} ahead", if self.is_direct() { "direct" } else { "buffered" }, self.threads, self.chunk >> 20, self.ahead)
     }
 
     /// A whole (padded) stream into a fresh buffer.
@@ -142,7 +146,8 @@ pub struct StreamStore {
     entries: Vec<StreamEntry>,
     pinned: HashMap<usize, Blob>,
     pinned_bytes: u64,
-    pending: Option<(usize, JoinHandle<Result<(AlignedBuf, f64)>>)>,
+    /// reads in flight, in the order they will be asked for
+    pending: std::collections::VecDeque<(usize, JoinHandle<Result<(AlignedBuf, f64)>>)>,
     /// the last streamed blob handed out; reclaimed for reuse once the caller drops it
     inflight: Vec<Blob>,
     spare: Vec<AlignedBuf>,
@@ -181,7 +186,7 @@ impl StreamStore {
                 used += e.padded;
             }
         }
-        Ok(StreamStore { io, entries, pinned, pinned_bytes: used, pending: None, inflight: Vec::new(), spare: Vec::new() })
+        Ok(StreamStore { io, entries, pinned, pinned_bytes: used, pending: std::collections::VecDeque::new(), inflight: Vec::new(), spare: Vec::new() })
     }
 
     pub fn pinned_bytes(&self) -> u64 {
@@ -226,9 +231,11 @@ impl StreamStore {
         self.pinned.contains_key(&s)
     }
 
-    /// Stream `s`, then start reading `next` (when it is not pinned) in the background.
-    /// Returns the blob, bytes read from disk for it (0 when pinned) and the ms spent reading it.
-    pub fn get(&mut self, s: usize, next: Option<usize>) -> Result<(Blob, u64, f64)> {
+    /// Stream `s`, then keep the next `upcoming` streams (those not pinned) reading in the background, up to
+    /// `io.ahead` reads in flight: with two, the drive starts the stream after next while the next one's last pieces
+    /// finish, instead of idling between streams. Returns the blob, bytes read from disk for it (0 when pinned) and
+    /// the ms spent waiting for or reading it.
+    pub fn get(&mut self, s: usize, upcoming: &[usize]) -> Result<(Blob, u64, f64)> {
         let mut keep = Vec::new();
         for b in self.inflight.drain(..) {
             match Arc::try_unwrap(b) {
@@ -240,14 +247,31 @@ impl StreamStore {
         let (blob, bytes, read_ms) = if let Some(b) = self.pinned.get(&s) {
             (b.clone(), 0, 0.0)
         } else {
-            let got = match self.pending.take() {
-                Some((ps, h)) if ps == s => Some(h.join().map_err(|_| anyhow::anyhow!("prefetch thread panicked"))??),
-                Some((_, h)) => {
-                    let _ = h.join();
-                    None
+            let mut got = None;
+            if self.pending.iter().any(|(p, _)| *p == s) {
+                // reads started before `s` that were not used (a misprediction) are joined and their buffers reused
+                while let Some((ps, h)) = self.pending.pop_front() {
+                    let r = h.join().map_err(|_| anyhow::anyhow!("prefetch thread panicked"))?;
+                    if ps == s {
+                        got = Some(r?);
+                        break;
+                    }
+                    if let Ok((b, _)) = r {
+                        self.spare.push(b);
+                    }
                 }
-                None => None,
-            };
+            } else {
+                // nothing in flight for `s`: drop the reads that are no longer predicted
+                let mut still = std::collections::VecDeque::new();
+                for (ps, h) in self.pending.drain(..) {
+                    if upcoming.contains(&ps) {
+                        still.push_back((ps, h));
+                    } else if let Ok(Ok((b, _))) = h.join() {
+                        self.spare.push(b);
+                    }
+                }
+                self.pending = still;
+            }
             let (buf, ms) = match got {
                 Some(x) => x,
                 None => {
@@ -261,20 +285,24 @@ impl StreamStore {
             self.inflight.push(a.clone());
             (a, self.entries[s].padded, ms)
         };
-        if self.pending.is_none() {
-            if let Some(nx) = next.filter(|n| !self.pinned.contains_key(n)) {
-                let io = self.io.clone();
-                let e = self.entries[nx];
-                let mut b = self.spare.pop().unwrap_or_default();
-                self.pending = Some((
-                    nx,
-                    std::thread::spawn(move || {
-                        let t = Instant::now();
-                        io.read_into(&e, io.threads, &mut b)?;
-                        Ok((b, t.elapsed().as_secs_f64() * 1e3))
-                    }),
-                ));
+        for &nx in upcoming {
+            if self.pending.len() >= self.io.ahead {
+                break;
             }
+            if nx == s || self.pinned.contains_key(&nx) || self.pending.iter().any(|(p, _)| *p == nx) {
+                continue;
+            }
+            let io = self.io.clone();
+            let e = self.entries[nx];
+            let mut b = self.spare.pop().unwrap_or_default();
+            self.pending.push_back((
+                nx,
+                std::thread::spawn(move || {
+                    let t = Instant::now();
+                    io.read_into(&e, io.threads, &mut b)?;
+                    Ok((b, t.elapsed().as_secs_f64() * 1e3))
+                }),
+            ));
         }
         Ok((blob, bytes, read_ms))
     }
@@ -520,6 +548,46 @@ mod io_tests {
             }
             assert_eq!(&io.read(&unaligned, 2).unwrap()[..], &data[100..5100]);
         }
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn read_ahead_follows_hints_recovers_from_mispredictions_and_returns_the_right_bytes() {
+        let n = 64 * 1024;
+        let data: Vec<u8> = (0..4 * n).map(|i| (i / n * 37 + i % 251) as u8).collect();
+        let p = std::env::temp_dir().join(format!("cube_ahead_test_{}.bin", std::process::id()));
+        std::fs::File::create(&p).unwrap().write_all(&data).unwrap();
+        let entries: Vec<StreamEntry> = (0..4).map(|i| StreamEntry { off: (i * n) as u64, padded: n as u64, ..Default::default() }).collect();
+        let mut io = Io::open(&p, 2, 1, true).unwrap();
+        io.ahead = 2;
+        let mut st = StreamStore { io, entries, pinned: HashMap::new(), pinned_bytes: 0, pending: std::collections::VecDeque::new(), inflight: Vec::new(), spare: Vec::new() };
+        let check = |b: &Blob, s: usize| assert!(b[..] == data[s * n..(s + 1) * n], "stream {s}");
+        let pend = |st: &StreamStore| st.pending.iter().map(|x| x.0).collect::<Vec<_>>();
+        let (b, by, _) = st.get(0, &[1, 2]).unwrap(); // nothing in flight: read 0 now, start 1 and 2
+        check(&b, 0);
+        assert_eq!(by, n as u64);
+        assert_eq!(pend(&st), vec![1, 2]);
+        let (b, _, _) = st.get(2, &[3]).unwrap(); // 1 was not used: joined and recycled; 2 from the prefetch
+        check(&b, 2);
+        assert_eq!(pend(&st), vec![3]);
+        let (b, _, _) = st.get(0, &[1]).unwrap(); // 0 not in flight, 3 no longer predicted: dropped; 0 read now
+        check(&b, 0);
+        assert_eq!(pend(&st), vec![1]);
+        let (b, _, _) = st.get(1, &[1, 2, 3]).unwrap(); // from the prefetch; refill skips the stream in use
+        check(&b, 1);
+        assert_eq!(pend(&st), vec![2, 3]);
+        assert!(st.pending.len() <= st.io.ahead);
+        for s in [2, 3] {
+            let (b, _, _) = st.get(s, &[]).unwrap();
+            check(&b, s);
+        }
+        assert!(st.pending.is_empty());
         let _ = std::fs::remove_file(&p);
     }
 }

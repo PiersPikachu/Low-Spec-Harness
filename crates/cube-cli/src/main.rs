@@ -337,6 +337,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--gpu-layers" => { i += 1; }
             "--io-threads" => { o.io_threads = val(i)?.parse::<usize>()?.max(1); i += 1; }
             "--io-chunk" => { o.io_chunk_mb = val(i)?.parse::<usize>()?.max(1); i += 1; }
+            "--io-ahead" => { o.io_ahead = val(i)?.parse::<usize>()?.max(1); i += 1; }
             "--io-buffered" => o.io_mode = cube_engine::model::IoMode::Buffered,
             "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
             "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }

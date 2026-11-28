@@ -30,6 +30,8 @@ pub struct Options {
     pub io_threads: usize,
     /// piece size of streamed reads (MB)
     pub io_chunk_mb: usize,
+    /// layer streams read ahead of the one computing (1 = one-ahead, as before 6e)
+    pub io_ahead: usize,
     /// how layer streams are read: Auto = unbuffered (direct) when the per-token streamed bytes do not fit the RAM the
     /// OS file cache could use, buffered otherwise; expert streams are always buffered (small, random, cache-friendly)
     pub io_mode: IoMode,
@@ -45,7 +47,7 @@ pub enum IoMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_mode: IoMode::Auto }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto }
     }
 }
 
@@ -228,10 +230,26 @@ impl Engine {
         let next_of = |i: usize, st: &StreamStore| -> Option<usize> {
             ((i + 1)..ns).map(sid).find(|&s| !st.is_pinned(s)).or_else(|| (l0..m.layers).find(|&s| !st.is_pinned(s)))
         };
+        // the next `io_ahead` unpinned streams after schedule index i (lm_head has index m.layers)
+        let ahead = self.opt.io_ahead.max(1);
+        let upcoming = |i: usize, st: &StreamStore| -> Vec<usize> {
+            let mut v = Vec::with_capacity(ahead);
+            let mut idx = i;
+            while v.len() < ahead {
+                match next_of(idx, st) {
+                    Some(s) if !v.contains(&s) => {
+                        v.push(s);
+                        idx = if s < m.layers { s } else { m.layers };
+                    }
+                    _ => break,
+                }
+            }
+            v
+        };
         for l in l0..m.layers {
             let t0 = Instant::now();
-            let nx = next_of(l, &self.store);
-            let (blob, bytes, rms) = self.store.get(l, nx)?;
+            let up = upcoming(l, &self.store);
+            let (blob, bytes, rms) = self.store.get(l, &up)?;
             self.timing.wait_ms += t0.elapsed().as_secs_f64() * 1e3;
             self.timing.read_ms += rms;
             self.timing.bytes_read += bytes;
@@ -245,7 +263,7 @@ impl Engine {
         self.dump_hidden = dumps;
         if logits > 0 {
             let t0 = Instant::now();
-            let nx = next_of(ns - 1, &self.store);
+            let up = upcoming(ns - 1, &self.store);
             let fnrm = self.vault.final_norm();
             let eps = m.rms_eps as f32;
             let nl = if logits == 2 { n } else { 1 };
@@ -264,7 +282,7 @@ impl Engine {
                     hd.logits(&xn, 1, &mut self.logits)?;
                 }
             } else {
-                let (blob, bytes, rms) = self.store.get(m.lm_head_stream, nx)?;
+                let (blob, bytes, rms) = self.store.get(m.lm_head_stream, &up)?;
                 self.timing.wait_ms += t0.elapsed().as_secs_f64() * 1e3;
                 self.timing.read_ms += rms;
                 self.timing.bytes_read += bytes;
