@@ -1,7 +1,7 @@
 """test_rebundle.py -- Phase 4c end-to-end on a temp COPY of the bundled cubes folder (installed Hermes).
 Simulates knowledge_ingestion adding 2 cubes, then: planner sees 'rebundle'; rebundle gates; existing
 stubs byte-identical; Hermes (same process, cached old bundle) reads the new bundle; revert exact."""
-import sys, os, json, glob, shutil, tempfile, hashlib
+import sys, os, json, glob, shutil, tempfile, hashlib, lzma, struct
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cube_translate as ct
@@ -37,6 +37,46 @@ cache = {}
 for p in stubs0:
     refs[os.path.basename(p)] = cb.member_v1(p, cache)      # exact v1 of every existing member
 
+
+def plan(roots):
+    recs = []
+    with tempfile.TemporaryDirectory() as t2:
+        for p in so.walk(roots):
+            r = so.plan_file(p, type('A', (), {'compat': 'cte', 'min_gain': 0.10})(), t2)
+            if r:
+                recs.append(r)
+    so.cross_file(recs)
+    return recs, so.collection_pass(recs)
+
+
+print('Phase 5e: an old-format bundle (preset 9, 64 MiB dictionary) must be rebundled with a sized one')
+b, _, _ = cb.build(copy)
+h, p = cb.header_of(b)
+stream = lzma.decompress(p)
+h.pop('xz_dict', None)
+p_old = lzma.compress(stream, format=lzma.FORMAT_XZ, preset=9 | lzma.PRESET_EXTREME)
+h['payload_hash'] = ct.canon_hash(p_old)
+hb = json.dumps(h, separators=(',', ':')).encode()
+open(os.path.join(copy, cb.BUNDLE_NAME), 'wb').write(cb.MAGIC + struct.pack('<I', len(hb)) + hb + p_old)
+limit = cb.xz_dict(len(stream)) + cb.XZ_MEM_SLACK
+check('old-format bundle needs > dict + 1 MiB to decode (liblzma refuses it)',
+      not cb.decodes_within(p_old, stream, limit), f'limit {limit:,} B')
+recs, col = plan([copy])
+check('planner: old-format bundle -> rebundle', 'format changed' in col[copy]['action'], col[copy]['action'])
+bundle, stubs, _ = cb.build(copy)
+h2, p2 = cb.header_of(bundle)
+check('fresh build: xz_dict = stream rounded up to 2^k, decodes within the limit',
+      h2['xz_dict'] == cb.xz_dict(len(stream)) and cb.decodes_within(p2, stream, limit),
+      f"xz_dict {h2['xz_dict']:,} for a {len(stream):,} B stream")
+check('fresh payload no larger than the old one', len(p2) <= len(p_old), f'{len(p_old):,} -> {len(p2):,} B')
+res = cb.gate(copy, bundle, stubs, ct.hermes_ccs)
+unchanged = cb.do_apply(copy, bundle, stubs, res) if all(v[0] for v in res.values()) else -1
+check('format rebundle: 43/43 gates, every stub byte-identical',
+      unchanged == 43 and all(sha(q) == hh for q, hh in stubs0.items()), f'{unchanged} unchanged')
+recs, col = plan([copy])
+check('planner after format rebundle: up to date', col[copy]['action'] == 'up to date', col[copy]['action'])
+bundle0 = sha(os.path.join(copy, cb.BUNDLE_NAME))
+
 print('ingest 2 new cubes exactly like knowledge_ingestion.py (snapshot batch_ + compress, x2)')
 for i in (1, 2):
     s = H(label='knowledge_base')
@@ -71,8 +111,9 @@ unchanged = cb.do_apply(copy, bundle, stubs, res)
 check('existing stubs untouched (byte-identical)', unchanged == 43 and all(sha(p) == h for p, h in stubs0.items()),
       f'{unchanged} unchanged')
 check('new files became stubs', all(cb.is_stub(os.path.join(copy, f'knowledge_new{i}.skill')) for i in (1, 2)))
-check('bundle replaced, old one backed up', sha(os.path.join(copy, cb.BUNDLE_NAME)) != bundle0 and
-      len(glob.glob(os.path.join(ct.BACKUP_DIR, '*', 'cubes___bundle.cvb.*.bak'))) == 1)
+check('bundle replaced, old one backed up (one backup per rebundle: format + ingest)',
+      sha(os.path.join(copy, cb.BUNDLE_NAME)) != bundle0 and
+      len(glob.glob(os.path.join(ct.BACKUP_DIR, '*', 'cubes___bundle.cvb.*.bak'))) == 2)
 
 ok = 0
 for fn, v1 in refs.items():
@@ -94,6 +135,27 @@ so.cross_file(recs)
 col = so.collection_pass(recs)[copy]
 check('planner after rebundle: up to date, 45 members', col['action'] == 'up to date' and col['members'] == 45,
       f"{col['members']} members, {col['action']}")
+
+print('Phase 5e: loose copies of bundled members (like Hermes\\compressed_skills)')
+loose = os.path.join(tmp, 'loose')
+os.makedirs(loose)
+names = sorted(n for n in refs if not n.startswith('knowledge_new'))[:3]
+for n in names[:2]:
+    open(os.path.join(loose, n), 'wb').write(refs[n])                  # byte-identical
+d3 = json.loads(refs[names[2]])
+open(os.path.join(loose, names[2]), 'w', encoding='utf-8').write(json.dumps(d3, separators=(',', ':')))
+recs, cols = plan([copy, loose])
+lr = {os.path.basename(r['path']): r for r in recs if os.path.dirname(r['path']) == loose}
+check('byte-identical copies -> DUPLICATE of the stub',
+      all(lr[n]['status'] == 'DUPLICATE' and lr[n]['of'] == os.path.join(copy, n) for n in names[:2]),
+      str([(n, lr[n]['status']) for n in names]))
+check('re-serialized copy -> DERIVABLE of the stub',
+      lr[names[2]]['status'] == 'DERIVABLE' and lr[names[2]]['of'] == os.path.join(copy, names[2]))
+check('loose folder is not offered as an S5 candidate', loose not in cols, str(cols.get(loose)))
+keep = sum(so.best_under(lr[n], 'cte', 0.10) for n in names)
+gone = sum(so.best_under(lr[n], 'cte', 0.10, deletes=True) for n in names)
+check('totals: lossless keeps the copies, with-deletes counts them as 0', keep > 0 and gone == 0,
+      f'lossless {keep:,} B, with deletes {gone:,} B')
 
 print('revert')
 n = cb.do_revert(copy)

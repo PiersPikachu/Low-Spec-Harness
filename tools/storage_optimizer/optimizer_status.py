@@ -49,9 +49,12 @@ def plan_summary(errors):
         'generated': _mtime(p), 'policy': d.get('policy'), 'min_gain': d.get('min_gain'),
         'files': len(files), 'status_counts': counts, 'step_counts': steps,
         'disk_bytes': sum(r['disk'] for r in files) + bundles,
-        'planned_bytes': sum(r.get('best_bytes') or 0 for r in files
+        # lossless steps only (every file kept); older plans without 'totals' fall back to the old sum
+        'planned_bytes': (d.get('totals') or {}).get('lossless') or
+                         sum(r.get('best_bytes') or 0 for r in files
                              if r['status'] in ('PLAN', 'AT_FLOOR', 'BUNDLED')) + bundles +
                          sum(r['disk'] for r in files if r['status'] == 'QUARANTINE'),
+        'planned_with_deletes_bytes': (d.get('totals') or {}).get('with_deletes'),
         'collection': [dict(folder=k, **{x: c.get(x) for x in ('state', 'members', 'now_bytes', 's5_bytes', 'action')})
                        for k, c in col.items()],
         'quarantine': [{'file': os.path.basename(r['path']), 'path': r['path'], 'reason': r.get('reason', '')}
@@ -85,14 +88,15 @@ def manifest_summary(errors):
 
 
 def tests_summary():
-    for d in (env.STATE, HERE):
-        p = os.path.join(d, 'run_tests_log.txt')
-        if os.path.exists(p):
-            lines = [l.strip() for l in open(p, encoding='utf-8', errors='replace')
-                     if l.startswith(('RESULT', 'ROUND TRIP', 'HERMES ')) or 'FAIL' in l or 'Traceback' in l]
-            return {'log': p, 'ran': _mtime(p), 'lines': lines,
-                    'pass': bool(lines) and not any('FAIL' in l or 'Traceback' in l for l in lines)}
-    return None
+    # run_tests.bat logs next to itself; the state folder may hold an older log -> newest wins
+    logs = [p for p in {os.path.join(d, 'run_tests_log.txt') for d in (env.STATE, HERE)} if os.path.exists(p)]
+    if not logs:
+        return None
+    p = max(logs, key=os.path.getmtime)
+    lines = [l.strip() for l in open(p, encoding='utf-8', errors='replace')
+             if l.startswith(('RESULT', 'ROUND TRIP', 'HERMES ')) or 'FAIL' in l or 'Traceback' in l]
+    return {'log': p, 'ran': _mtime(p), 'lines': lines,
+            'pass': bool(lines) and not any('FAIL' in l or 'Traceback' in l for l in lines)}
 
 
 def status():

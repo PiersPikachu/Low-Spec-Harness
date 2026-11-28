@@ -15,6 +15,9 @@ Hermes reads stubs through the patched CubeContextStore.load_skill.
   python cube_bundle.py <dir> --revert        stubs -> original v1 files; bundle moved to backup
 Rebundle (Phase 4c): a folder that already has a bundle + new cube files gets a new bundle holding
 every member; existing stubs stay byte-identical (they carry no offsets), only new files get stubs.
+Phase 5e: the xz dictionary is sized to the stream (header 'xz_dict'); a gate checks liblzma decodes
+the payload within xz_dict + 1 MiB. A bundle whose fresh build differs (older codec settings) is
+rebundled the same way. Readers are unchanged: it is still one standard xz stream.
 """
 import sys, os, json, struct, lzma, hashlib, shutil, tempfile, argparse, datetime
 
@@ -28,7 +31,28 @@ from cube_translate import sha, canon_hash, recover
 
 MAGIC = b'CUBEBND1'
 BUNDLE_NAME = '_bundle.cvb'
-LZ = dict(format=lzma.FORMAT_XZ, preset=9 | lzma.PRESET_EXTREME)
+XZ_DICT_MAX = 64 << 20          # preset 9's dictionary; never go above it
+XZ_MEM_SLACK = 1 << 20          # decoder state beyond the dictionary (gate limit = dict + this)
+
+
+def xz_dict(n):
+    """Dictionary = the stream rounded up to a power of two (>= 4 KiB, <= 64 MiB).
+    LZMA2 cannot reference more data than the stream holds, so a larger dictionary gains no bytes,
+    but the decoder allocates all of it (preset 9: 64 MiB for a 164 KB stream)."""
+    return min(XZ_DICT_MAX, max(4096, 1 << max(0, n - 1).bit_length()))
+
+
+def xz_compress(stream):
+    return lzma.compress(stream, format=lzma.FORMAT_XZ, filters=[
+        {'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME, 'dict_size': xz_dict(len(stream))}])
+
+
+def decodes_within(payload, stream, limit):
+    """True if liblzma decodes payload to stream under a hard memory limit (bytes)."""
+    try:
+        return lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=limit).decompress(payload) == stream
+    except lzma.LZMAError:
+        return False
 
 
 def original_v1(path):
@@ -99,8 +123,8 @@ def build(folder):
         members[fn].update(skel_off=pos, skel_len=len(sk))
         pos += len(sk)
     stream = b''.join(r for _, r in texts) + b''.join(s for _, s in skels)
-    payload = lzma.compress(stream, **LZ)
-    header = json.dumps({'version': 1, 'codec': 'lzma', 'stream_len': len(stream),
+    payload = xz_compress(stream)
+    header = json.dumps({'version': 1, 'codec': 'lzma', 'xz_dict': xz_dict(len(stream)), 'stream_len': len(stream),
                          'stream_hash': canon_hash(stream), 'payload_hash': canon_hash(payload),
                          'members': members}, separators=(',', ':')).encode()
     bundle = MAGIC + struct.pack('<I', len(header)) + header + payload
@@ -113,13 +137,19 @@ def build(folder):
     return bundle, stubs, skipped
 
 
+def header_of(b):
+    """bundle bytes -> (header dict, xz payload). No decode, no hash checks."""
+    if b[:8] != MAGIC:
+        raise ValueError('not a cube bundle')
+    n = struct.unpack('<I', b[8:12])[0]
+    return json.loads(b[12:12 + n]), b[12 + n:]
+
+
 def read_bundle(path):
     b = open(path, 'rb').read()
     if b[:8] != MAGIC:
         raise ValueError(f'{path}: not a cube bundle')
-    n = struct.unpack('<I', b[8:12])[0]
-    header = json.loads(b[12:12 + n])
-    payload = b[12 + n:]
+    header, payload = header_of(b)
     if canon_hash(payload) != header['payload_hash']:
         raise ValueError('bundle payload hash mismatch')
     stream = lzma.decompress(payload)
@@ -160,6 +190,11 @@ def gate(folder, bundle, stubs, hermes):
     """Per member, in a temp copy: real Hermes stub load == original v1 load, decompress_all lossless,
     exact inverse. -> {member: (ok, note)}"""
     out = {}
+    header, payload = header_of(bundle)
+    limit = header.get('xz_dict', XZ_DICT_MAX) + XZ_MEM_SLACK
+    stream = lzma.decompress(payload)
+    if not decodes_within(payload, stream, limit):             # decoder RAM bound, enforced by liblzma
+        return {p: (False, f'bundle needs more than {limit:,} B to decode') for p in stubs}
     with tempfile.TemporaryDirectory() as tmp:
         sdir, vdir = os.path.join(tmp, 's'), os.path.join(tmp, 'v')
         os.makedirs(sdir)
@@ -273,10 +308,15 @@ def main():
     bundle, stubs, skipped = build(folder)
     new = [q for q in stubs if not is_stub(q)]
     if has_bundle:
+        bpath = os.path.join(folder, BUNDLE_NAME)
         print(f'rebundle: {len(stubs) - len(new)} existing members + {len(new)} new files')
-        if not new:
+        if not new and open(bpath, 'rb').read() == bundle:
             print('nothing to rebundle.')
             return
+        if not new:
+            old = read_bundle(bpath)[0].get('xz_dict')
+            print(f'bundle format changed: a fresh build differs from {BUNDLE_NAME} '
+                  f'(xz dictionary {old or XZ_DICT_MAX:,} -> {header_of(bundle)[0]["xz_dict"]:,} B)')
     before = sum(os.path.getsize(p) for p in stubs) + \
         (os.path.getsize(os.path.join(folder, BUNDLE_NAME)) if has_bundle else 0)
     after = len(bundle) + sum(len(s) for s in stubs.values())

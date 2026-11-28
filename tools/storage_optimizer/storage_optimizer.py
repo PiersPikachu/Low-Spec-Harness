@@ -217,7 +217,8 @@ def plan_file(path, args, tmp):
             v1 = cb.unbundle_v1(path)                  # member + bundle + exact-v1 verified
             raw = recover('cube_context_store', json.loads(v1))[1]
             rec.update(status='BUNDLED', canonical_hash=canon_hash(raw), canonical_bytes=len(raw),
-                       best_bytes=len(raw_file), bundle=os.path.join(os.path.dirname(path), d['bundle']))
+                       best_bytes=len(raw_file), bundle=os.path.join(os.path.dirname(path), d['bundle']),
+                       src_sha=d['src_sha'])               # sha of the exact v1 the bundle rebuilds
         except Exception as e:
             rec.update(status='QUARANTINE', reason=f'stub: {type(e).__name__}: {e}')
         return rec
@@ -258,22 +259,35 @@ def plan_file(path, args, tmp):
     return rec
 
 
-def best_under(rec, policy, min_gain):
-    """Bytes the file would occupy at its best verified rung under a policy."""
-    if rec['status'] == 'BUNDLED':
-        return rec['disk']                               # stub; bundle counted per folder
-    if rec['status'] in ('QUARANTINE', 'DUPLICATE', 'DERIVABLE'):
-        return rec['disk'] if rec['status'] == 'QUARANTINE' else 0
+def best_under(rec, policy, min_gain, deletes=False):
+    """Bytes the file would occupy at its best verified rung under a policy.
+    deletes=False: lossless translation steps only (every file stays). deletes=True: DUPLICATE and
+    DERIVABLE files count as 0 B -- that needs a delete step, which the optimizer does not have."""
+    if rec['status'] in ('BUNDLED', 'QUARANTINE'):
+        return rec['disk']                               # stub (bundle counted per folder) / untouched
+    if rec['status'] in ('DUPLICATE', 'DERIVABLE') and deletes:
+        return 0
     ok = [c['bytes'] for r, c in rec.get('candidates', {}).items()
           if c['ok'] and COMPAT[r] in POLICY[policy] and c.get('gain', 0) >= min_gain]
     return min(ok + [rec['disk']])
 
 
 def cross_file(recs):
-    """Byte-identical duplicates, then same-canonical-content files (derivable)."""
+    """Copies of bundled members, byte-identical duplicates, then same-canonical-content files."""
+    by_src = {r['src_sha']: r['path'] for r in recs if r['status'] == 'BUNDLED' and r.get('src_sha')}
+    by_canon = {r['canonical_hash']: r['path'] for r in recs if r['status'] == 'BUNDLED'}
+    for r in recs:                                       # the bundle already holds these exactly
+        if r['status'] not in ('PLAN', 'AT_FLOOR'):
+            continue
+        if r['file_sha'] in by_src:
+            r.update(status='DUPLICATE', of=by_src[r['file_sha']],
+                     note='byte-identical to a bundled member; the bundle rebuilds it exactly')
+        elif r.get('canonical_hash') in by_canon:
+            r.update(status='DERIVABLE', of=by_canon[r['canonical_hash']],
+                     note='same canonical content as a bundled member')
     first = {}
     for r in recs:
-        if r['file_sha'] in first and r['status'] not in ('QUARANTINE', 'BUNDLED'):
+        if r['file_sha'] in first and r['status'] not in ('QUARANTINE', 'BUNDLED', 'DUPLICATE', 'DERIVABLE'):
             r.update(status='DUPLICATE', of=first[r['file_sha']])
         else:
             first.setdefault(r['file_sha'], r['path'])
@@ -324,9 +338,11 @@ def collection_pass(recs):
             bsize = os.path.getsize(bpath)
             for r in loose:
                 r.update(next_step='rebundle', best_step='rebundle', edge=f"{r['step']} -> bundle_s5")
+            stale = not loose and open(bpath, 'rb').read() != bundle     # older codec settings
+            action = f'{len(loose)} new files -> bundle.bat apply (rebundle)' if loose else \
+                'bundle format changed -> bundle.bat apply (rebundle)' if stale else 'up to date'
             out[folder] = {'state': 'BUNDLED', 'members': len(stubs) + len(loose), 'now_bytes': now + bsize,
-                           's5_bytes': s5, 'bundle_bytes': bsize,
-                           'action': f'{len(loose)} new files -> bundle.bat apply (rebundle)' if loose else 'up to date'}
+                           's5_bytes': s5, 'bundle_bytes': bsize, 'action': action}
         else:
             out[folder] = {'state': 'CANDIDATE', 'members': len(loose), 'now_bytes': now, 's5_bytes': s5,
                            'bundle_bytes': 0, 'action': 'bundle.bat apply "<folder>"'}
@@ -353,22 +369,31 @@ def main():
     cross_file(recs)
     collection = collection_pass(recs)
 
-    print(f'{"status":<10} {"step":<16} {"disk":>9} {"next":<16} {"best":<16} {"best B":>8} {"gain":>6}  file')
+    print(f'{"status":<10} {"step":<16} {"disk":>9} {"next":<16} {"best":<16} {"best B":>8} {"gain":>6}  '
+          f'{"folder":<20} file')
     for r in recs:
         gain = 1 - r['best_bytes'] / r['disk'] if r.get('best_bytes') is not None else 0
+        extra = f'  [{r["reason"]}]' if 'reason' in r else \
+            f'  [= {os.path.basename(os.path.dirname(r["of"]))}\\{os.path.basename(r["of"])}]' if 'of' in r else ''
         print(f'{r["status"]:<10} {r["step"]:<16} {r["disk"]:>9,} {str(r.get("next_step") or "-"):<16} '
               f'{str(r.get("best_step") or "-"):<16} {r.get("best_bytes") or 0:>8,} {gain:>6.1%}  '
-              f'{os.path.basename(r["path"])}' + (f'  [{r["reason"]}]' if 'reason' in r else ''))
+              f'{os.path.basename(os.path.dirname(r["path"]))[:20]:<20} {os.path.basename(r["path"])}{extra}')
 
     bad = [(os.path.basename(r['path']), rung, c['note']) for r in recs
            for rung, c in r.get('candidates', {}).items() if not c['ok']]
     bundles_disk = sum(c['bundle_bytes'] for c in collection.values())
     disk = sum(r['disk'] for r in recs) + bundles_disk
     print('\n=== TOTALS (all scanned files, min_gain=%.0f%%) ===' % (args.min_gain * 100))
-    print(f'  on disk now                 {disk:>11,} B')
+    print(f'  on disk now                       {disk:>11,} B')
+    totals = {}
     for pol in POLICY:
         tot = sum(best_under(r, pol, args.min_gain) for r in recs) + bundles_disk
-        print(f'  best under --compat {pol:<7} {tot:>11,} B   ({disk / max(tot, 1):5.1f}x smaller)')
+        totals[pol] = tot
+        print(f'  lossless steps, --compat {pol:<7} {tot:>11,} B   ({disk / max(tot, 1):5.1f}x smaller)')
+    dele = sum(best_under(r, args.compat, args.min_gain, deletes=True) for r in recs) + bundles_disk
+    n_del = sum(r['status'] in ('DUPLICATE', 'DERIVABLE') for r in recs)
+    print(f'  + delete {n_del} DUPLICATE/DERIVABLE {dele:>11,} B   ({disk / max(dele, 1):5.1f}x smaller)'
+          f'  [needs a delete step; not built]')
     st = {}
     for r in recs:
         st[r['status']] = st.get(r['status'], 0) + 1
@@ -387,7 +412,8 @@ def main():
     out = env.state_path('optimizer_plan.json')
     with open(out, 'w', encoding='utf-8') as f:
         json.dump({'policy': args.compat, 'min_gain': args.min_gain, 'files': recs,
-                   'collection': collection}, f, indent=1)
+                   'collection': collection,
+                   'totals': {'disk': disk, 'lossless': totals[args.compat], 'with_deletes': dele}}, f, indent=1)
     print(f'\nplan -> {out}')
 
 

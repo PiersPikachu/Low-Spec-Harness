@@ -315,13 +315,13 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("S1 minified cubes:");
-        if ui.add_enabled(idle, egui::Button::new("Dry run")).clicked() {
+        if ui.add_enabled(idle, egui::Button::new("S1 dry run")).on_hover_text("Minify + drop duplicate snapshots in every scanned cube (read-only)").clicked() {
             start(a, Action::MigrateDry);
         }
-        if ui.add_enabled(idle, egui::Button::new("Apply ...")).clicked() {
+        if ui.add_enabled(idle, egui::Button::new("S1 apply ...")).clicked() {
             ask(a, Action::MigrateApply);
         }
-        if ui.add_enabled(idle, egui::Button::new("Revert ...")).clicked() {
+        if ui.add_enabled(idle, egui::Button::new("S1 revert ...")).clicked() {
             ask(a, Action::MigrateRevert);
         }
     });
@@ -334,14 +334,14 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
     let target = if a.t.opt.folder.trim().is_empty() { Err("no folder".to_string()) } else { opt::bundle_target_ok(&o, &folder) };
     ui.horizontal_wrapped(|ui| {
         let ok = idle && target.is_ok();
-        if ui.add_enabled(ok, egui::Button::new("Dry run")).clicked() {
+        if ui.add_enabled(ok, egui::Button::new("Bundle dry run")).on_disabled_hover_text("pick 'use' on a folder in the table first").clicked() {
             start(a, Action::BundleDry(folder.clone()));
         }
         let why = if !reads_s5 { "the installed Hermes reader cannot read bundle stubs" } else { "bundle (or rebundle new cubes) after every gate passes" };
-        if ui.add_enabled(ok && reads_s5, egui::Button::new("Apply ...")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
+        if ui.add_enabled(ok && reads_s5, egui::Button::new("Bundle apply ...")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
             ask(a, Action::BundleApply(folder.clone()));
         }
-        if ui.add_enabled(ok, egui::Button::new("Revert ...")).clicked() {
+        if ui.add_enabled(ok, egui::Button::new("Bundle revert ...")).clicked() {
             ask(a, Action::BundleRevert(folder.clone()));
         }
         if let Err(e) = &target {
