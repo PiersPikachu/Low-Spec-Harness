@@ -47,10 +47,12 @@ def sha_file(p):
             h.update(b)
 
 
-def bench(cube, v, tokens, prompt):
-    say(f'bench: {cube} bench "{v}" --prompt {prompt} --tokens {tokens}')
+def bench(cube, v, tokens, prompt, resident='auto'):
+    """resident 'auto' = the app's default (config resident_mb 0 -> automatic budget); a number pins exactly that,
+    so the second run uses the budget the first one got (free RAM changes between runs)."""
+    say(f'bench: {cube} bench "{v}" --prompt {prompt} --tokens {tokens} --resident-mb {resident}')
     t = time.time()
-    r = subprocess.run([cube, 'bench', v, '--prompt', str(prompt), '--tokens', str(tokens)],
+    r = subprocess.run([cube, 'bench', v, '--prompt', str(prompt), '--tokens', str(tokens), '--resident-mb', str(resident)],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     out = r.stdout + r.stderr
     for l in out.splitlines():
@@ -60,7 +62,10 @@ def bench(cube, v, tokens, prompt):
     toks = re.findall(r'^T (\d+)', out, re.M)
     if r.returncode != 0 or not s:
         raise RuntimeError(f'bench failed (exit {r.returncode}): {out.strip()[-400:]}')
-    return {'tok_s': float(s.group(1)), 'tokens': toks, 'wall_s': round(time.time() - t, 1)}
+    res = re.search(r'resident_MB=([\d.]+)', out)
+    pin = re.search(r'pinned_MB=([\d.]+)', out)
+    return {'tok_s': float(s.group(1)), 'tokens': toks, 'wall_s': round(time.time() - t, 1),
+            'resident_mb': float(res.group(1)) if res else None, 'pinned_mb': float(pin.group(1)) if pin else None}
 
 
 def main():
@@ -156,7 +161,7 @@ def main():
             return finish('ERROR', why=f'cube check --decode failed on the staged copy {part} (source untouched)')
         # 5. bench the copy
         say('step 5/5: bench on the target drive')
-        b1 = bench(a.cube, part, a.tokens, a.prompt)
+        b1 = bench(a.cube, part, a.tokens, a.prompt, round(b0['resident_mb']) if b0.get('resident_mb') else 'auto')
         result['bench_dst'] = b1
     except Exception as e:
         return finish('ERROR', why=f'{type(e).__name__}: {e}')
