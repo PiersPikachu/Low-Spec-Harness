@@ -709,8 +709,12 @@ fn gpu_check(a: &[String]) -> Result<()> {
     let vdir = a.get(2).context(USAGE)?;
     let arg = |k: &str, d: usize| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).and_then(|x| x.parse().ok()).unwrap_or(d);
     let (ctx, ntok) = (arg("--ctx", 512), arg("--tokens", 32));
-    let g = cube_gpu::gpu().context("no CUDA device found (NVIDIA driver not loaded)")?;
-    println!("GPU: {} (compute {}.{}), VRAM free {:.2} GB", g.name, g.cc.0, g.cc.1, cube_gpu::vram().map_or(0.0, |v| v.0 as f64 / 1e9));
+    match cube_gpu::gpu() {
+        Some(g) => println!("GPU: {} (compute {}.{}), VRAM free {:.2} GB", g.name, g.cc.0, g.cc.1, cube_gpu::vram().map_or(0.0, |v| v.0 as f64 / 1e9)),
+        // --dev-experts-cpu: the MoE check with the host stand-in tier runs without a GPU
+        None if a.iter().any(|x| x == "--dev-experts-cpu") => println!("no GPU: host stand-in expert tier"),
+        None => bail!("no CUDA device found (NVIDIA driver not loaded)"),
+    }
     let v = Vault::open(vdir)?;
     let m = v.meta().clone();
     let half = arg("--layers", m.layers / 2).max(1);
@@ -807,7 +811,8 @@ fn gpu_check(a: &[String]) -> Result<()> {
 fn gpu_check_experts(a: &[String], vdir: &str, prompt: &[u32], o: cube_engine::Options, ntok: usize, mut cpu: cube_engine::Engine, cmp: &dyn Fn(&[f32], &[f32]) -> (f64, f64, bool)) -> Result<()> {
     use cube_engine::Backend;
     let mut ok = true;
-    let mut t = cube_engine::Engine::open(Vault::open(vdir)?, cube_engine::Options { expert_cache_mb: 1.0, ..o })?;
+    // RAM cache: top_k slots only (a 1-byte budget rounds up to the minimum), so experts are evicted into the device tier
+    let mut t = cube_engine::Engine::open(Vault::open(vdir)?, cube_engine::Options { expert_cache_mb: 1e-6, ..o })?;
     if let Some(p) = cli_patches(a, &t.m.clone())? {
         t.attach_patches(p);
     }
@@ -815,7 +820,7 @@ fn gpu_check_experts(a: &[String], vdir: &str, prompt: &[u32], o: cube_engine::O
         Some(d) => d,
         None => cube_gpu::attach_moe_tiers(&mut t, !a.iter().any(|x| x == "--cpu-head"), 600_000_000, None)?,
     };
-    println!("expert tier: {desc}; RAM cache forced to ~1 MB so evicted experts run from the device tier");
+    println!("expert tier: {desc}; RAM cache forced to top_k slots so evicted experts run from the device tier");
     // pass 1 fills the tiers, pass 2 runs (mostly) from the device tier
     for pass in 1..=2 {
         cpu.reset();
@@ -837,6 +842,10 @@ fn gpu_check_experts(a: &[String], vdir: &str, prompt: &[u32], o: cube_engine::O
     println!("greedy {ntok} tokens: {same} identical before the first difference; CPU {sc:.2} tok/s, tiered {sg:.2} tok/s");
     println!("{}", tiers_line(&t).unwrap_or_default());
     ok &= same >= ntok.min(8);
+    if t.expert_tiers().map_or(0, |x| x.1) == 0 {
+        println!("the device tier computed no expert: this run does not test it");
+        ok = false;
+    }
     println!("GPU CHECK {}", if ok { "PASS" } else { "FAIL" });
     if !ok {
         bail!("device-tier results differ from the CPU engine");
