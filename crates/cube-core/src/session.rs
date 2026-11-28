@@ -534,12 +534,25 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         m => m.to_string(),
     };
     let dense = vault.meta().arch == cube_vault::meta::Arch::Dense;
+    // rank-1 weight patches (Config 'Weight patch file'): every engine that runs layers gets them
+    let pt = match cfg.str("patch").trim() {
+        "" => None,
+        f => Some(std::sync::Arc::new(cube_engine::patch::Patches::load(std::path::Path::new(f), vault.meta())?)),
+    };
+    let how_cpu = match &pt {
+        Some(p) => format!("{how_cpu}; {} rank-1 weight patch(es) from {}", p.list.len(), p.source),
+        None => how_cpu.to_string(),
+    };
+    let how_cpu = how_cpu.as_str();
     let gpu = if mode == "cpu" { None } else { cube_gpu::gpu() };
     let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
     if let Some(g) = gpu.as_ref().filter(|_| dense) {
         let need = cube_gpu::vram_needed(&vault, o.ctx, None);
         if mode == "gpu" || (mode == "auto" && need + 400_000_000 < free) {
-            let d = cube_gpu::GpuDense::open(&vault, o.ctx, None)?;
+            let mut d = cube_gpu::GpuDense::open(&vault, o.ctx, None)?;
+            if let Some(p) = &pt {
+                d.attach_patches(p)?;
+            }
             let how = format!("GPU-resident on {} ({:.0} MB of compressed weights + KV in VRAM)", g.name, d.vram_bytes() as f64 / 1e6);
             return Ok((Box::new(d), how));
         }
@@ -554,8 +567,12 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
                 n = n.min(want);
             }
             if n > 0 {
-                let d = cube_gpu::GpuDense::open(&vault, o.ctx, Some(n))?;
+                let mut d = cube_gpu::GpuDense::open(&vault, o.ctx, Some(n))?;
                 let mut e = Engine::open(vault, o)?;
+                if let Some(p) = &pt {
+                    d.attach_patches(p)?;
+                    e.attach_patches(p.clone());
+                }
                 let nl = e.m.layers;
                 e.attach_prefix(Box::new(d));
                 return Ok((Box::new(e), format!("GPU+CPU split ({n} of {nl} layers on {}, the rest on the CPU)", g.name)));
@@ -567,9 +584,12 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     if gpu.is_some() && gptoss {
         // the output layer, then experts evicted from the RAM cache, in VRAM: computed there instead of on the CPU / re-read from disk
         let mut e = Engine::open(vault, o)?;
+        if let Some(p) = &pt {
+            e.attach_patches(p.clone());
+        }
         match cube_gpu::attach_moe_tiers(&mut e, !cfg.bool("cpu_head"), 600_000_000, None) {
             Ok(what) => {
-                let how = if e.head.is_some() { how_cpu.replace("attention + output pinned", "attention pinned, output layer on the GPU") } else { how_cpu };
+                let how = if e.head.is_some() { how_cpu.replace("attention + output pinned", "attention pinned, output layer on the GPU") } else { how_cpu.to_string() };
                 return Ok((Box::new(e), format!("{how}; RAM + VRAM expert tiers ({what})")));
             }
             Err(err) => {
@@ -579,7 +599,11 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         }
     }
     anyhow::ensure!(mode != "gpu" || dense || gptoss, "mode 'gpu': the GPU engine runs dense and gpt-oss models only");
-    Ok((Box::new(Engine::open(vault, o)?), how_cpu))
+    let mut e = Engine::open(vault, o)?;
+    if let Some(p) = &pt {
+        e.attach_patches(p.clone());
+    }
+    Ok((Box::new(e), how_cpu.to_string()))
 }
 
 /// RAM (MB) for pinned weights + the expert cache when the config leaves it automatic: free RAM minus a 1.5 GB reserve

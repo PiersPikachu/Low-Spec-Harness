@@ -68,8 +68,8 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 15] = [
-    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias",
+const NAMES: [&str; 17] = [
+    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy",
 ];
 
 static KER: OnceLock<std::result::Result<Arc<Kernels>, String>> = OnceLock::new();
@@ -241,6 +241,9 @@ pub struct GpuDense {
     dump: Option<Vec<f32>>,
     abort: Arc<AtomicBool>,
     timing: Timing,
+    /// rank-1 weight patches in VRAM: (layer, matrix, u, w, out_dim, in_dim), and the per-token dot products
+    patches: Vec<(usize, usize, u64, u64, usize, usize)>,
+    pdot: u64,
 }
 
 // all device state is owned by this struct and used from one thread at a time (the session's)
@@ -378,6 +381,8 @@ impl GpuDense {
             dump: None,
             abort: Arc::new(AtomicBool::new(false)),
             timing: Timing::default(),
+            patches: Vec::new(),
+            pdot: 0,
             m,
         })
     }
@@ -398,6 +403,29 @@ impl GpuDense {
         mvb_k(&self.k, w, x, y, bias, acc, n)
     }
 
+    /// Apply rank-1 weight patches (the same file as the CPU engine) in the layers this GPU runs.
+    pub fn attach_patches(&mut self, p: &cube_engine::patch::Patches) -> Result<()> {
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        if self.pdot == 0 && !p.is_empty() {
+            self.pdot = self.mem.alloc(4 * NBMAX)?;
+        }
+        for x in &p.list {
+            let u = self.mem.upload(&x.u)?;
+            let w = self.mem.upload(&x.w)?;
+            self.patches.push((x.l, x.k, u, w, x.u.len(), x.w.len()));
+        }
+        Ok(())
+    }
+
+    /// Y -= u (w . X) for the patches of (l, k); Y may be the residual H (o / down accumulate into it)
+    fn patch(&self, l: usize, k: usize, x: u64, y: u64, n: usize) -> Result<()> {
+        for &(_, _, u, w, od, id) in self.patches.iter().filter(|p| p.0 == l && p.1 == k) {
+            self.launch("patch_dot", n as u32, 256, args![w, x, self.pdot, id as i32])?;
+            self.launch("patch_axpy", ((n * od) as u32).div_ceil(256), 256, args![u, self.pdot, y, od as i32, n as i32])?;
+        }
+        Ok(())
+    }
+
     fn rl(&self, l: usize, o: Option<usize>) -> u64 {
         o.map_or(0, |o| self.res + ((l * self.m.layer_resident.len + o) * 4) as u64)
     }
@@ -415,6 +443,11 @@ impl GpuDense {
         self.mvb(&s[0], self.xn, self.q, self.rl(l, lr.bq), false, n)?;
         self.mvb(&s[1], self.xn, self.kb, self.rl(l, lr.bk), false, n)?;
         self.mvb(&s[2], self.xn, self.vb, self.rl(l, lr.bv), false, n)?;
+        if !self.patches.is_empty() {
+            self.patch(l, 0, self.xn, self.q, n)?;
+            self.patch(l, 1, self.xn, self.kb, n)?;
+            self.patch(l, 2, self.xn, self.vb, n)?;
+        }
         if lr.q_norm.is_some() {
             self.launch("rms", (n * nh) as u32, 128, args![self.q, self.rl(l, lr.q_norm), self.q, hd as i32, eps])?;
         }
@@ -437,11 +470,15 @@ impl GpuDense {
             self.launch("attn", nh as u32, 128, args![self.q + (t * qd * 4) as u64, self.kc + lkv, self.vc + lkv, self.att + (t * qd * 4) as u64, self.scr, nh as i32, nkv as i32, hd as i32, (p + 1) as i32, scale])?;
         }
         self.mvb(&s[3], self.att, self.h, self.rl(l, lr.bo), true, n)?;
+        self.patch(l, 3, self.att, self.h, n)?;
         self.launch("rms", n as u32, 256, args![self.h, self.rl(l, Some(lr.ln_post)), self.xn, hid as i32, eps])?;
         self.mvb(&s[4], self.xn, self.g, self.rl(l, lr.bg), false, n)?;
         self.mvb(&s[5], self.xn, self.u, self.rl(l, lr.bu), false, n)?;
+        self.patch(l, 4, self.xn, self.g, n)?;
+        self.patch(l, 5, self.xn, self.u, n)?;
         self.launch("silu_mul", ((n * inter) as u32).div_ceil(256), 256, args![self.g, self.u, (n * inter) as i32])?;
-        self.mvb(&s[6], self.g, self.h, self.rl(l, lr.bd), true, n)
+        self.mvb(&s[6], self.g, self.h, self.rl(l, lr.bd), true, n)?;
+        self.patch(l, 6, self.g, self.h, n)
     }
 
     fn sync(&self) -> Result<()> {

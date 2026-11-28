@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod kernels;
 pub mod model;
+pub mod patch;
 pub mod sample;
 pub mod serve;
 pub mod simd;

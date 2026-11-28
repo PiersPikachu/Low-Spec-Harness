@@ -185,3 +185,25 @@ extern "C" __global__ void act_gptoss(const float *GU, const float *bgu, float *
     A[i] = (up + 1.0f) * (gt / (1.0f + expf(-al * gt)));
 }
 extern "C" __global__ void add_bias(float *D, const float *b, int m, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < m * n) D[i] += b[i % n]; }
+
+/* ---------- rank-1 weight patches: Y (n x od) -= u (w . x) for X (n x id); one block of 256 per token for the dot */
+extern "C" __global__ void patch_dot(const float *w, const float *X, float *D, int id) {
+    __shared__ double sh[256];
+    const float *x = X + (size_t)blockIdx.x * id;
+    double s = 0;
+    for (int j = threadIdx.x; j < id; j += blockDim.x) s += (double)w[j] * (double)x[j];
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) D[blockIdx.x] = (float)sh[0];
+}
+extern "C" __global__ void patch_axpy(const float *u, const float *D, float *Y, int od, int n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)od * n) {
+        int t = (int)(i / od), r = (int)(i % od);
+        Y[i] -= D[t] * u[r];
+    }
+}

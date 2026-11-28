@@ -14,7 +14,7 @@ const USAGE: &str = "usage:
   cube pack <model_dir> <vault> [--rans4] [--mxf4] [--convert-matrices]
                                         pack a Hugging Face checkpoint (lossless; --convert-matrices rounds F16/F32 to bf16)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
-  cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N]
+  cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
   cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
@@ -87,6 +87,30 @@ fn run() -> Result<()> {
             let cfg = cube_core::paths::Config::load(&p);
             let v = cube_core::paths::canon(std::path::Path::new(a.get(2).context(USAGE)?));
             cube_core::hub::tune(&p, &cfg, &v, 64, &mut |s| println!("{s}"))?;
+            Ok(())
+        }
+        Some("patch-test-file") => {
+            // a random rank-1 patch on every matrix of layers 0 and 1 (for checking that engines apply patches alike)
+            let v = Vault::open(a.get(2).context(USAGE)?)?;
+            let m = v.meta();
+            let mut st = 0x9E3779B97F4A7C15u64;
+            let mut rnd = || {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                ((st >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32 * 0.2
+            };
+            let ks = if m.arch == cube_vault::meta::Arch::Dense { 7 } else { 4 };
+            let mut list = Vec::new();
+            for l in 0..m.layers.min(2) {
+                for k in 0..ks {
+                    let (od, id) = cube_engine::patch::dims(m, k);
+                    list.push(cube_engine::patch::Patch { l, k, u: (0..od).map(|_| rnd()).collect(), w: (0..id).map(|_| rnd()).collect() });
+                }
+            }
+            let out = a.get(3).context(USAGE)?;
+            cube_engine::patch::Patches { list, source: String::new() }.save(std::path::Path::new(out))?;
+            println!("wrote {out}");
             Ok(())
         }
         Some("mem") => {
@@ -266,7 +290,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             // accepted for compatibility with nvme_engine_u; no effect here
             "--cached" | "--gpu" => {}
             "--gpu-layers" => { i += 1; }
-            "--io-threads" | "--io-chunk" | "--log-detail" | "--vram-mb" | "--dev-experts-cpu" => { i += 1; }
+            "--io-threads" | "--io-chunk" | "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
             "--cpu-head" | "--dev-head-cpu" => {}
             "--prefetch" => { if a.get(i + 1).map_or(false, |x| x.starts_with(|c: char| c.is_ascii_digit())) { i += 1; } }
             "--prompt" | "--tokens" => { extra.push((a[i].clone(), val(i)?.clone())); i += 1; }
@@ -318,6 +342,18 @@ fn auto_ram(v: &Vault, o: &mut cube_engine::Options) {
     }
 }
 
+/// `--patch file.wpat`: rank-1 weight patches for this model
+fn cli_patches(a: &[String], m: &cube_vault::meta::ModelMeta) -> Result<Option<std::sync::Arc<cube_engine::patch::Patches>>> {
+    match a.iter().position(|x| x == "--patch").and_then(|i| a.get(i + 1)) {
+        Some(f) => {
+            let p = cube_engine::patch::Patches::load(std::path::Path::new(f), m)?;
+            eprintln!("applying {} rank-1 weight patches from {f}", p.list.len());
+            Ok(Some(std::sync::Arc::new(p)))
+        }
+        None => Ok(None),
+    }
+}
+
 fn tiers_line(e: &dyn cube_engine::Backend) -> Option<String> {
     e.expert_tiers().map(|(r, d, m, rc, dc)| format!("M ram_hits={r} vram_hits={d} misses={m} ram_slots={rc} vram_slots={dc} hit_pct={:.1}", 100.0 * (r + d) as f64 / (r + d + m).max(1) as f64))
 }
@@ -331,15 +367,26 @@ fn serve(a: &[String]) -> Result<()> {
     auto_ram(&v, &mut o);
     let (gpu_all, gpu_layers) = (a.iter().any(|x| x == "--gpu"), a.iter().position(|x| x == "--gpu-layers").and_then(|i| a.get(i + 1)).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0));
     let gptoss = v.meta().arch == cube_vault::meta::Arch::Gptoss;
+    let pt = cli_patches(a, v.meta())?;
     let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if gpu_all && !gptoss {
-        (Box::new(cube_gpu::GpuDense::open(&v, o.ctx, None)?), None)
+        let mut g = cube_gpu::GpuDense::open(&v, o.ctx, None)?;
+        if let Some(p) = &pt {
+            g.attach_patches(p)?;
+        }
+        (Box::new(g), None)
     } else {
         let mut e = cube_engine::Engine::open(v, o)?;
+        if let Some(p) = &pt {
+            e.attach_patches(p.clone());
+        }
         if let Some(d) = attach_dev_experts(a, &mut e)? {
             eprintln!("expert tier: {d}");
         }
         if gpu_layers > 0 {
-            let g = cube_gpu::GpuDense::open(&e.vault, e.opt.ctx, Some(gpu_layers))?;
+            let mut g = cube_gpu::GpuDense::open(&e.vault, e.opt.ctx, Some(gpu_layers))?;
+            if let Some(p) = &pt {
+                g.attach_patches(p)?;
+            }
             e.attach_prefix(Box::new(g));
         }
         let rm = if e.has_ring() { Some(e.opt.kv_margin) } else { None };
@@ -365,7 +412,11 @@ fn bench(a: &[String]) -> Result<()> {
     let v = Vault::open(vdir)?;
     let mut o = o;
     auto_ram(&v, &mut o);
+    let pt = cli_patches(a, v.meta())?;
     let mut e = cube_engine::Engine::open(v, o)?;
+    if let Some(p) = pt {
+        e.attach_patches(p);
+    }
     if let Some(d) = attach_dev_experts(a, &mut e)? {
         println!("expert tier: {d}");
     }
@@ -474,6 +525,10 @@ fn gpu_check(a: &[String]) -> Result<()> {
     let o = cube_engine::Options { ctx, ..Default::default() };
     let t = Instant::now();
     let mut cpu = cube_engine::Engine::open(Vault::open(vdir)?, o.clone())?;
+    let pt = cli_patches(a, &cpu.m.clone())?;
+    if let Some(p) = &pt {
+        cpu.attach_patches(p.clone());
+    }
     let t_open = t.elapsed().as_secs_f64();
     let cmp = |x: &[f32], y: &[f32]| -> (f64, f64, bool) {
         let (mut d2, mut n2, mut mx) = (0f64, 0f64, 0f64);
@@ -500,6 +555,9 @@ fn gpu_check(a: &[String]) -> Result<()> {
     if whole {
         let t = Instant::now();
         let mut gpu = cube_gpu::GpuDense::open(&v, ctx, None)?;
+        if let Some(p) = &pt {
+            gpu.attach_patches(p)?;
+        }
         println!("opened: CPU {t_open:.1}s, GPU {:.1}s ({:.0} MB VRAM)", t.elapsed().as_secs_f64(), gpu.vram_bytes() as f64 / 1e6);
         // 1. prompt logits + per-layer hidden states
         cpu.forward(&prompt, 1, true)?;
@@ -528,7 +586,12 @@ fn gpu_check(a: &[String]) -> Result<()> {
     }
     // 3. split mode
     let mut sp = cube_engine::Engine::open(Vault::open(vdir)?, o)?;
-    sp.attach_prefix(Box::new(cube_gpu::GpuDense::open(&v, ctx, Some(half))?));
+    let mut spg = cube_gpu::GpuDense::open(&v, ctx, Some(half))?;
+    if let Some(p) = &pt {
+        sp.attach_patches(p.clone());
+        spg.attach_patches(p)?;
+    }
+    sp.attach_prefix(Box::new(spg));
     let (os, ss) = gen(&mut sp)?;
     let same2 = oc.iter().zip(&os).take_while(|(a, b)| a == b).count();
     cpu.reset();
@@ -550,6 +613,9 @@ fn gpu_check_experts(a: &[String], vdir: &str, prompt: &[u32], o: cube_engine::O
     use cube_engine::Backend;
     let mut ok = true;
     let mut t = cube_engine::Engine::open(Vault::open(vdir)?, cube_engine::Options { expert_cache_mb: 1.0, ..o })?;
+    if let Some(p) = cli_patches(a, &t.m.clone())? {
+        t.attach_patches(p);
+    }
     let desc = match attach_dev_experts(a, &mut t)? {
         Some(d) => d,
         None => cube_gpu::attach_moe_tiers(&mut t, !a.iter().any(|x| x == "--cpu-head"), 600_000_000, None)?,

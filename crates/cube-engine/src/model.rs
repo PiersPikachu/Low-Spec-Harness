@@ -91,6 +91,8 @@ pub struct Engine {
     pub prefix: Option<Box<dyn crate::backend::LayerPrefix>>,
     /// the output layer runs on another device
     pub head: Option<Box<dyn crate::backend::HeadDevice>>,
+    /// rank-1 weight patches (--patch)
+    pub patches: Option<std::sync::Arc<crate::patch::Patches>>,
 }
 
 impl Engine {
@@ -149,6 +151,7 @@ impl Engine {
             timing: Timing::default(),
             prefix: None,
             head: None,
+            patches: None,
         })
     }
 
@@ -283,9 +286,15 @@ impl Engine {
             kernels::rmsnorm(&mut xn[t * hid..(t + 1) * hid], &h[t * hid..(t + 1) * hid], lni, eps);
         }
         let (mut q, mut k, mut v) = (vec![0f32; n * qd], vec![0f32; n * kvd], vec![0f32; n * kvd]);
+        let pt = self.patches.clone();
         self.mat(subs[0])?.mv(&xn, &mut q, n);
         self.mat(subs[1])?.mv(&xn, &mut k, n);
         self.mat(subs[2])?.mv(&xn, &mut v, n);
+        if let Some(p) = &pt {
+            p.apply(l, 0, &xn, &mut q, n);
+            p.apply(l, 1, &xn, &mut k, n);
+            p.apply(l, 2, &xn, &mut v, n);
+        }
         add_bias(&mut q, n, qd, bq);
         add_bias(&mut k, n, kvd, bk);
         add_bias(&mut v, n, kvd, bv);
@@ -422,6 +431,9 @@ impl Engine {
         self.timing.attn_ms += ta.elapsed().as_secs_f64() * 1e3;
         let mut o = vec![0f32; n * hid];
         self.mat(subs[3])?.mv(&att, &mut o, n);
+        if let Some(p) = &pt {
+            p.apply(l, 3, &att, &mut o, n);
+        }
         add_bias(&mut o, n, hid, bo);
         for i in 0..n * hid {
             h[i] += o[i];
@@ -438,6 +450,10 @@ impl Engine {
                 let (mut g, mut u) = (vec![0f32; n * inter], vec![0f32; n * inter]);
                 self.mat(subs[4])?.mv(&xn, &mut g, n);
                 self.mat(subs[5])?.mv(&xn, &mut u, n);
+                if let Some(p) = &pt {
+                    p.apply(l, 4, &xn, &mut g, n);
+                    p.apply(l, 5, &xn, &mut u, n);
+                }
                 add_bias(&mut g, n, inter, bg);
                 add_bias(&mut u, n, inter, bu);
                 for i in 0..n * inter {
@@ -445,6 +461,9 @@ impl Engine {
                     g[i] = x / (1.0f32 + (-x).exp()) * u[i];
                 }
                 self.mat(subs[6])?.mv(&g, &mut o, n);
+                if let Some(p) = &pt {
+                    p.apply(l, 6, &g, &mut o, n);
+                }
                 add_bias(&mut o, n, hid, bd);
                 for i in 0..n * hid {
                     h[i] += o[i];
@@ -1030,6 +1049,11 @@ impl Engine {
     }
 
     /// Run layers `[0, n)` elsewhere (the GPU) from now on; their pinned streams are released.
+    /// Apply rank-1 weight patches from now on (dense layers' q k v o gate up down).
+    pub fn attach_patches(&mut self, p: std::sync::Arc<crate::patch::Patches>) {
+        self.patches = if p.is_empty() { None } else { Some(p) };
+    }
+
     /// Compute the output layer elsewhere (the GPU) from now on. Its pinned RAM goes to the expert cache (MoE models).
     pub fn attach_head(&mut self, d: Box<dyn crate::backend::HeadDevice>) {
         let s = self.m.lm_head_stream;
