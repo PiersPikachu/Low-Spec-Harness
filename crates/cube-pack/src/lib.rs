@@ -495,7 +495,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         tensors,
     };
     ensure!(resident.len() == meta.resident_len(), "resident tensors: {} values, layout needs {}", resident.len(), meta.resident_len());
-    let m = Manifest { flags: 0, meta, streams: sinfo, resident, rope_inv: vec![], files: copy_files(model) };
+    let m = Manifest { flags: 0, meta, streams: sinfo, resident, rope_inv: vec![], files: copy_files(model), data: None };
     m.write(&out.join(MANIFEST))?;
     Ok(Report { streams: total, raw, stored, lossy, arch: m.meta.arch })
 }
@@ -665,7 +665,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         tensors: vec![],
     };
     ensure!(resident.len() == meta.resident_len(), "gpt-oss resident: {} values, layout needs {}", resident.len(), meta.resident_len());
-    let m = Manifest { flags: 0, meta, streams: sinfo, resident, rope_inv, files: copy_files(&ck.dir) };
+    let m = Manifest { flags: 0, meta, streams: sinfo, resident, rope_inv, files: copy_files(&ck.dir), data: None };
     m.write(&out.join(MANIFEST))?;
     Ok(Report { streams: m.streams.len(), raw, stored, lossy: false, arch: Arch::Gptoss })
 }

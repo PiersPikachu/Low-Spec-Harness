@@ -199,8 +199,9 @@ pub struct ModelDir {
     pub builtin: bool,
 }
 
+/// A vault folder (streams in vault.bin, or embedded in its vault.cv8) or a single-file vault `x.cv8`.
 pub fn is_vault(d: &Path) -> bool {
-    d.is_dir() && d.join("vault.bin").exists() && (d.join("vault.cv8").exists() || d.join("vault.idx").exists())
+    cube_vault::is_vault(d)
 }
 
 /// The built-in data/vaults first, then the folders added in the Model folders tab.

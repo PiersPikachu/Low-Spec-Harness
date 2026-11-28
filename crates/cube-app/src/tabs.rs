@@ -790,7 +790,7 @@ pub fn hub_installed(a: &mut App) {
                 cube_vault::meta::Arch::QwenMoe => "MoE",
                 cube_vault::meta::Arch::Dense => "dense",
             };
-            let tuned = std::fs::read(path.join("tuned.json"))
+            let tuned = std::fs::read(cube_vault::side_file(&path, "tuned.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<J>(&b).ok())
                 .map(|d| format!("{} tok/s  {}  ({})", d["tok_s"], d["settings"], d["date"].as_str().unwrap_or("")))

@@ -31,6 +31,7 @@ data\              everything the harness writes (created on first run)
 
 ```
 cube info|check|convert <vault>          describe / verify every checksum / write vault.cv8 next to a v3-v7 vault
+cube convert --single <vault> <out.cv8>  one-file vault (streams copied byte for byte); --folder <x.cv8> <dir> back
 cube pack <model_dir> <vault> [--rans4] [--mxf4]
 cube verify-source <vault> <model_dir>   every tensor of a vault vs its source checkpoint
 cube serve <vault> [--ctx N] [--kv16] [--gpu | --gpu-layers N] ...   nvme_engine_u protocol on stdin/stdout
@@ -130,10 +131,21 @@ out dim, in dim, u[out], w[in]) changes matrices without touching the vault: eac
 CPU and GPU engines, split mode too. Expert matrices (MoE) are not patchable. `cube patch-test-file <vault> <out>`
 writes a random test patch; `patch_check.bat <vault>` checks that the GPU engine applies it like the CPU engine.
 
+## Single-file vaults
+
+`cube convert --single <vault> <out>` writes the whole vault as one `vault.cv8` (`flags.EMBEDDED_DATA`, the streams in a
+`DATA` section, byte for byte). `<out>` is either `vault_x/vault.cv8` (a folder holding just that file: the app treats it
+like any vault) or a bare `x.cv8`, which every command and the model folder scan also accept (its `tuned.json` is kept
+as `x.cv8.tuned.json`). `cube convert --folder <x.cv8> <dir>` turns it back. `cube check` also hashes the `DATA` section.
+
+* Checked here: folder -> single -> folder gives byte-identical `vault.bin` and `vault.cv8` (Qwen3-0.6B, tiny gpt-oss,
+  tiny Qwen3-MoE); serve logits and greedy tokens identical to the folder vault, all weights pinned and streamed from
+  disk (MoE with a 1 MB expert cache); a flipped byte is caught by `check`; a truncated file is refused at open.
+* `single_check.bat <vault>` writes `<vault>_single\vault.cv8` and runs `check --decode` and `gpu-check` on it.
+
 ## Not ported yet
 
 * Next-layer expert prediction / prefetch; the VRAM expert tier for Qwen3-MoE (gpt-oss has it).
-* Single-file v8 vaults (manifest and weights in one file): specified, not implemented.
 
 ## Fixed relative to the Python harness
 

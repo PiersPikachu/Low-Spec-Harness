@@ -34,7 +34,7 @@ pub struct FolderSummary {
 }
 
 pub fn vault_size(v: &Path) -> u64 {
-    std::fs::metadata(v.join("vault.bin")).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(cube_vault::data_file(v)).map(|m| m.len()).unwrap_or(0)
 }
 
 pub fn folder_summary(p: &Path) -> FolderSummary {
@@ -109,7 +109,7 @@ pub fn read_speed(p: &Paths, folder: &Path, measure: bool) -> Option<f64> {
     let mut vs: Vec<PathBuf> = std::fs::read_dir(folder).map(|r| r.flatten().map(|e| e.path()).filter(|x| is_vault(x)).collect()).unwrap_or_default();
     vs.sort_by_key(|v| std::cmp::Reverse(vault_size(v)));
     let v = vs.first()?;
-    let mbps = measure_file(&v.join("vault.bin"), 1 << 30).ok()?;
+    let mbps = measure_file(&cube_vault::data_file(v), 1 << 30).ok()?;
     if !prof["disk_MBps"].is_object() {
         prof["disk_MBps"] = json!({});
     }

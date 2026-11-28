@@ -127,7 +127,7 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
     s.insert("mode".into(), json!("auto"));
     s.insert("draft".into(), json!(if moe { "none" } else { "auto" }));
     notes.push(if think { format!("Thinking: on ({}).", if gptoss { "harmony analysis channel" } else { "<think>" }) } else { "Thinking: off (this model's template has no reasoning mode).".into() });
-    if let Ok(b) = std::fs::read(vault_dir.join("tuned.json")) {
+    if let Ok(b) = std::fs::read(cube_vault::side_file(vault_dir, "tuned.json")) {
         if let Ok(t) = serde_json::from_slice::<J>(&b) {
             if let Some(o) = t["settings"].as_object() {
                 for (k, x) in o {

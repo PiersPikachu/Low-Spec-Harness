@@ -10,6 +10,8 @@ const USAGE: &str = "usage:
   cube info <vault>                     model description and streams
   cube check <vault> [--decode]         verify every stream checksum (--decode: also decode every matrix)
   cube convert <vault>                  write vault.cv8 next to a v3-v7 vault (streams untouched)
+  cube convert --single <vault> <out>   one-file vault: <out> = vault_x/vault.cv8 or x.cv8 (streams copied byte for byte)
+  cube convert --folder <vault> <dir>   back to a folder: <dir>/vault.bin + vault.cv8
   cube reencode <vault>                 re-encode every matrix and compare with the stored bytes (codec parity)
   cube pack <model_dir> <vault> [--rans4] [--mxf4] [--convert-matrices]
                                         pack a Hugging Face checkpoint (lossless; --convert-matrices rounds F16/F32 to bf16)
@@ -43,6 +45,35 @@ fn run() -> Result<()> {
     match a.get(1).map(String::as_str) {
         Some("info") => info(a.get(2).context(USAGE)?),
         Some("check") => check(a.get(2).context(USAGE)?, a.iter().any(|x| x == "--decode")),
+        Some("convert") if a.iter().any(|x| x == "--single" || x == "--folder") => {
+            let pos: Vec<&String> = a[2..].iter().filter(|x| !x.starts_with("--")).collect();
+            let (src, out) = (pos.first().context(USAGE)?, std::path::Path::new(pos.get(1).context(USAGE)?));
+            let v = Vault::open(src)?;
+            let t = Instant::now();
+            let mut last = 0u64;
+            let mut prog = |d: u64, n: u64| {
+                if d >= last + (1 << 30) || d == n {
+                    last = d;
+                    eprintln!("  {:.1} / {:.1} GB", d as f64 / 1e9, n as f64 / 1e9);
+                }
+            };
+            let single = a.iter().any(|x| x == "--single");
+            if single {
+                v.write_single(out, &mut prog)?;
+            } else {
+                v.write_folder(out, &mut prog)?;
+            }
+            let w = Vault::open(out)?;
+            anyhow::ensure!(w.n_streams() == v.n_streams() && w.single_file() == single, "re-open check failed");
+            for i in 0..v.n_streams() {
+                anyhow::ensure!(w.stream(i).hash == v.stream(i).hash && w.stream(i).padded == v.stream(i).padded, "stream {i} differs");
+            }
+            if single {
+                w.verify_data()?;
+            }
+            println!("wrote {} ({}, {} streams, {:.1} s)", out.display(), if single { "single file" } else { "vault.bin + vault.cv8" }, w.n_streams(), t.elapsed().as_secs_f64());
+            Ok(())
+        }
         Some("convert") => {
             let n = Vault::convert(a.get(2).context(USAGE)?)?;
             let v = Vault::open(a.get(2).unwrap())?;
@@ -146,13 +177,14 @@ fn info(dir: &str) -> Result<()> {
     let v = Vault::open(dir)?;
     let m = v.meta();
     println!(
-        "{}: {} (v8 manifest: {})",
+        "{}: {} (v8 manifest: {}{})",
         dir,
         match v.legacy_version {
             Some(x) => format!("WVAULT {x}"),
             None => "v8".into(),
         },
-        v.legacy_version.is_none()
+        v.legacy_version.is_none(),
+        if v.single_file() { ", single file" } else { "" }
     );
     println!("{}", serde_json::to_string_pretty(m)?);
     let total: u64 = v.manifest.streams.iter().map(|s| s.e.padded).sum();
@@ -209,6 +241,12 @@ fn check(dir: &str, decode: bool) -> Result<()> {
         }
         Ok(())
     })?;
+    if v.single_file() {
+        if let Err(e) = v.verify_data() {
+            eprintln!("{e:#}");
+            bad.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let s = t0.elapsed().as_secs_f64();
     let bad = bad.into_inner();
     println!(

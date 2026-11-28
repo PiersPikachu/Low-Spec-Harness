@@ -603,7 +603,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
         ));
     }
     let out = json!({"date": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), "settings": b["settings"], "tok_s": b["tok_s"], "results": results});
-    std::fs::write(vault.join("tuned.json"), serde_json::to_string_pretty(&out)?)?;
-    log(format!("best: {} -> {} tok/s (saved to {}/tuned.json)", b["settings"], b["tok_s"], vault.file_name().unwrap().to_string_lossy()));
+    std::fs::write(cube_vault::side_file(&vault, "tuned.json"), serde_json::to_string_pretty(&out)?)?;
+    log(format!("best: {} -> {} tok/s (saved to {})", b["settings"], b["tok_s"], cube_vault::side_file(&vault, "tuned.json").display()));
     Ok(Some(out))
 }

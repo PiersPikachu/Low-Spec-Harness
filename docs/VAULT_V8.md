@@ -12,6 +12,11 @@ vault_x/
 ```
 
 A single-file vault (`flags.EMBEDDED_DATA`) carries the streams in a `DATA` section of `vault.cv8` itself; nothing else changes.
+`DATA` is the last section, starts on a 4096-byte boundary (so direct I/O alignment is kept) and holds the bytes of `vault.bin`
+verbatim; `STRM` offsets stay relative to the start of the streams (= the start of `DATA`), so the stream table of a folder vault
+and of its single-file form are identical. The header's total length is the end of `DATA`. Readers load only the bytes before
+`DATA` at open; the `DATA` checksum (xxh3 of the section) is checked by `cube check`, each stream's own hash on demand. The vault
+is a folder holding just `vault.cv8`, or the bare file (`x.cv8`).
 
 ## Why the bitstreams are kept
 
