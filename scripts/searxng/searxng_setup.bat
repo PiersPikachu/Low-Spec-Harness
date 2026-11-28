@@ -2,11 +2,15 @@
 rem searxng_setup.bat - your own SearXNG search engine for the web plugin, in a WSL distro named "searxng".
 rem   Installs Ubuntu 24.04 into WSL under that name (about 1.5 GB on C:), installs SearXNG in it, listens on
 rem   127.0.0.1:8888 (this PC only), tests it from Windows, and points data\plugins\web_config.json at it.
-rem   Re-run to update SearXNG. Writes searxng_setup_log.txt. Remove everything: wsl --unregister searxng
+rem   Re-run to update SearXNG. Writes data\logs\searxng_setup_log.txt. Remove it: searxng_uninstall.bat (keeps the settings).
+rem   Settings: every run saves settings.yml, secret_key and limiter.toml to data\searxng\saved (so does the uninstall);
+rem   a fresh install gets those back. On an installed SearXNG, settings.yml is regenerated from web_config.json.
 setlocal EnableDelayedExpansion
 rem wsl.exe reports errors as negative exit codes, which 'if errorlevel 1' does not see: every check is '!errorlevel! neq 0'
-cd /d "%~dp0"
-set "LOG=%~dp0searxng_setup_log.txt"
+cd /d "%~dp0..\.."
+set "ROOT=%CD%\"
+if not exist data\logs mkdir data\logs
+set "LOG=%ROOT%data\logs\searxng_setup_log.txt"
 echo searxng setup %DATE% %TIME% > "%LOG%"
 where wsl >nul 2>&1
 if !errorlevel! neq 0 (echo WSL is not available on this PC >> "%LOG%" & goto :done)
@@ -25,8 +29,11 @@ set "CONTACT="
 if exist "data\plugins\web_config.json" for /f "usebackq delims=" %%c in (`powershell -NoProfile -Command "(Get-Content 'data\plugins\web_config.json' -Raw | ConvertFrom-Json).searxng_contact_url"`) do set "CONTACT=%%c"
 echo Installing SearXNG inside it ^(packages, source, Python environment - several minutes^) ...
 echo ===== setup.sh >> "%LOG%"
-set "WSLENV=CONTACT"
-wsl -d searxng -u root --cd "%~dp0tools\searxng" -- bash -c "tr -d '\r' < setup.sh > /tmp/setup.sh && bash /tmp/setup.sh" <nul >> "%LOG%" 2>&1
+set "SAVED=%ROOT%data\searxng\saved"
+if not exist "%SAVED%" mkdir "%SAVED%"
+rem /p: WSL passes SAVED in as its Linux path (/mnt/c/...)
+set "WSLENV=CONTACT:SAVED/p"
+wsl -d searxng -u root --cd "%ROOT%scripts\searxng" -- bash -c "tr -d '\r' < setup.sh > /tmp/setup.sh && bash /tmp/setup.sh" <nul >> "%LOG%" 2>&1
 if !errorlevel! neq 0 (echo SearXNG setup failed - see above >> "%LOG%" & goto :done)
 echo Testing from Windows and configuring the web plugin ...
 echo ===== Windows side >> "%LOG%"
@@ -43,4 +50,4 @@ echo SEARXNG READY - the web plugin searches through it and starts it when neede
 type "%LOG%"
 echo.
 echo Log saved to %LOG%
-pause
+if not defined CUBE_NOPAUSE pause

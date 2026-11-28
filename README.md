@@ -4,16 +4,27 @@ A Rust rewrite of the Low-Spec Harness: run large language models on a modest PC
 streaming weights from the SSD, with a native window (egui) for chat, tools, artifacts, skills and model installs.
 
 ```
-build.bat          build everything (cargo) + unit tests
-run.bat            start the window (target\release\cube-harness.exe)
-gpu_check.bat V    GPU engine vs CPU engine on a dense vault
-sandbox_setup.bat  WSL sandbox 'cube-sandbox' for artifact code: no Windows drives, no Windows programs, toolchains inside
-searxng_setup.bat  your own SearXNG search engine in WSL for the web plugin (start / stop: searxng_start.bat, searxng_stop.bat)
-web_check.bat      live test of the web plugin: search, read, loop protection, unsafe-site blocking
-bench_gptoss.bat V gpt-oss on real chat replies: output layer on the CPU vs on the GPU (both with RAM+VRAM expert tiers)
-target\release\cube.exe ...   command line (below)
-data\              everything the harness writes (created on first run)
+build.bat                  build everything (cargo) + unit tests        (log: data\logs\build_log.txt)
+run.bat                    start the window (target\release\cube-harness.exe)
+target\release\cube.exe     command line (below)
+scripts\searxng\           your own SearXNG search engine in WSL for the web plugin: searxng_setup / _start / _stop /
+                           _uninstall .bat (also the two buttons in Config > Web search); setup.sh runs inside WSL
+scripts\sandbox\           sandbox_setup.bat: WSL sandbox 'cube-sandbox' for artifact code (no Windows drives or programs)
+scripts\checks\            checks you run on your machine, each writing data\logs\<name>_log.txt:
+  gpu_check.bat [V]          GPU engine vs CPU engine on a dense vault
+  moe_check.bat [V]          MoE VRAM expert tier vs CPU, prefetch off / on
+  spec_check.bat T D [N]     speculative decoding: target alone vs with draft (greedy identical, speed)
+  patch_check.bat V          rank-1 weight patches, GPU vs CPU
+  single_check.bat V         single-file vault: convert, check, gpu-check
+  web_check.bat              live test of the web plugin: search, read, loop protection, unsafe-site blocking
+  bench_gptoss.bat [V]       gpt-oss on real chat replies: output layer on the CPU vs on the GPU
+tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
+crates\  docs\             the source and the vault format spec
+data\                      everything the harness writes (created on first run; not in git): settings, vaults,
+                           conversations, skills, plugins, artifacts, logs\ (app and script logs), searxng\saved\
 ```
+Bat files run from anywhere (double-click, or `.\scripts\checks\gpu_check.bat` in PowerShell): each changes to the
+harness folder first. Set `CUBE_NOPAUSE=1` to skip the final pause (the app does when it runs them).
 
 ## Crates
 
@@ -66,7 +77,7 @@ code, data (files only) and python, node, rust, go, java, csharp, c, cpp, cuda, 
 graphviz, document (pandoc). The Artifacts tab shows a button per command (Run, Build, Test, ...) when the toolchain
 is found - else what to install - and the output below the editor; `Open <file>` opens what a build made (PDF, SVG, ...).
 
-* Where: on this PC (`cmd /C` in the artifact's folder), or in the WSL sandbox `cube-sandbox` (`sandbox_setup.bat`):
+* Where: on this PC (`cmd /C` in the artifact's folder), or in the WSL sandbox `cube-sandbox` (`scripts\sandbox\sandbox_setup.bat`):
   the files are copied in, the command runs as an unprivileged user with no Windows drives mounted and no way to start
   Windows programs, and new or changed files are copied back. Linux-only types always run there; CUDA only here.
 * The model: Config > *Model may run artifact code*: `off` (only you), `ask` (a dialog per run), `auto`. It uses
@@ -82,11 +93,16 @@ unless you edit them). Turn the tool on in the Plugins tab; the skill is added a
 * `search` -> results S1.. from a configured API first (`searxng_url`, `tavily_api_key` or `brave_api_key` in
   `data/plugins/web_config.json`), else keyless pages: DuckDuckGo HTML, DuckDuckGo lite, Bing. An engine that
   answers with a bot check is left alone for 30 minutes. Keyless search is best effort (DuckDuckGo challenges
-  automated clients often); an API or your own SearXNG is the reliable route. `searxng_setup.bat` installs SearXNG
+  automated clients often); an API or your own SearXNG is the reliable route. Config > *Web search: your own
+  SearXNG* has two buttons: **Install and start** (`scripts\searxng\searxng_setup.bat`, then `searxng_start.bat`) and
+  **Stop and uninstall** (`searxng_stop.bat`, then `searxng_uninstall.bat`, after a Yes/No). Uninstalling copies
+  settings.yml, the secret key and limiter.toml to `data\searxng\saved` (every setup run does too) and clears only
+  `searxng_url` / `searxng_wsl` in web_config.json; the next install on a fresh distro gets the saved settings back.
+  `searxng_setup.bat` installs SearXNG
   in a WSL distro named `searxng` (127.0.0.1:8888, this PC only, JSON output on) and sets `searxng_url` /
   `searxng_wsl`; the plugin then starts it on demand. SearXNG's Tor engines (ahmia, torch) are removed; its
   wikipedia / wikidata / openstreetmap engines need a contact for those services - add `"searxng_contact_url":
-  "mailto:you@example.com"` (or a web page) to web_config.json and re-run searxng_setup.bat to enable them. Your own SearXNG address is exempt from the address checks;
+  "mailto:you@example.com"` (or a web page) to web_config.json and re-run searxng_setup.bat (Install and start) to enable them. Your own SearXNG address is exempt from the address checks;
   its results are not.
   `open` (target S#/L#/URL + a required `why`) -> page P# with its links L#, `more` -> another part of a page read,
   `status` -> what was read.
@@ -116,7 +132,7 @@ one pass costs about the same for 1 or 9 tokens.
   per round (k)*: 8. Draft vaults outside the model folders can be listed in `data/drafts.txt`. The draft is opened
   before the target, so a split target gets the VRAM that is left.
 * The reply stats line shows tokens per target pass and drafts kept.
-* `cube spec <target> <draft>` (`spec_check.bat <target> <draft> [tokens]`): the target alone vs with the draft, same prompt: identical greedy
+* `cube spec <target> <draft>` (`scripts\checks\spec_check.bat <target> <draft> [tokens]`): the target alone vs with the draft, same prompt: identical greedy
   output (else it fails), speed, tokens per pass. `--dist N --temp T`: N sampled runs each way, total variation
   distance per position against the sampling noise and against the draft alone (a control the test must tell apart).
 * Checked here (CPU): greedy identical with 100% and 0% of drafts kept (Qwen3-0.6B), 100%, 73%, 25%, 2% and 0%
@@ -129,7 +145,7 @@ A `.wpat` file (the C engine's format: `WPAT`, count, then per patch layer, matr
 out dim, in dim, u[out], w[in]) changes matrices without touching the vault: each patch makes `W - u w^T`
 (dot product in f64, as in C). Config > *Weight patch file*, or `cube serve|bench|gpu-check ... --patch FILE.wpat`;
 CPU and GPU engines, split mode too. Expert matrices (MoE) are not patchable. `cube patch-test-file <vault> <out>`
-writes a random test patch; `patch_check.bat <vault>` checks that the GPU engine applies it like the CPU engine.
+writes a random test patch; `scripts\checks\patch_check.bat <vault>` checks that the GPU engine applies it like the CPU engine.
 
 ## MoE: VRAM expert tier and next-layer prefetch
 
@@ -144,7 +160,7 @@ writes a random test patch; `patch_check.bat <vault>` checks that the GPU engine
   bench prints issued / used.
 * Checked here: Qwen3-MoE with a stand-in device tier (`--dev-experts-cpu`, same code path, CPU maths): serve logits
   and greedy tokens identical to RAM-only; prefetch on vs off identical (tiny gpt-oss and Qwen3-MoE, 40-57 prefetches
-  issued); parity with nvme_engine_u --prefetch 2 (both). The VRAM kernels run on your GPU only: `moe_check.bat`.
+  issued); parity with nvme_engine_u --prefetch 2 (both). The VRAM kernels run on your GPU only: `scripts\checks\moe_check.bat`.
 
 ## Single-file vaults
 
@@ -156,10 +172,21 @@ as `x.cv8.tuned.json`). `cube convert --folder <x.cv8> <dir>` turns it back. `cu
 * Checked here: folder -> single -> folder gives byte-identical `vault.bin` and `vault.cv8` (Qwen3-0.6B, tiny gpt-oss,
   tiny Qwen3-MoE); serve logits and greedy tokens identical to the folder vault, all weights pinned and streamed from
   disk (MoE with a 1 MB expert cache); a flipped byte is caught by `check`; a truncated file is refused at open.
-* `single_check.bat <vault>` writes `<vault>_single\vault.cv8` and runs `check --decode` and `gpu-check` on it.
+* `scripts\checks\single_check.bat <vault>` writes `<vault>_single\vault.cv8` and runs `check --decode` and `gpu-check` on it.
+
+## Uninstalling models
+
+Models tab: **Uninstall checkpoint** (under *Downloaded checkpoints*) deletes the selected Hugging Face download (its
+folder: config.json, safetensors, tokenizer); its vault stays. **Uninstall vault** (under *Installed vaults*) deletes
+the selected vault folder, or a single-file `x.cv8` with the files kept beside it (`x.cv8.tuned.json`); its checkpoint,
+if still downloaded, stays and can be compressed again. Both ask first (path, size, what stays), delete permanently
+(no Recycle Bin), unload the chat model first (Windows cannot delete files the engine holds open), and clear Config's
+chat model when it was the deleted vault. They refuse anything that is not one model inside a folder: a model folder
+itself, the harness folder, `data`, a drive root, a vault given as a checkpoint or the reverse.
 
 ## Not ported yet
 
+Nothing from the Python harness's list is left.
 
 ## Fixed relative to the Python harness
 

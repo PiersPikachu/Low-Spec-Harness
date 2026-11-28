@@ -1,9 +1,10 @@
 @echo off
-rem build.bat - build the Rust Cube Harness (cube-harness.exe = the window, cube.exe = command line). Writes build_log.txt.
+rem build.bat - build the Rust Cube Harness (cube-harness.exe = the window, cube.exe = command line). Writes data\logs\build_log.txt.
 rem   nvcc compiles the GPU kernels to PTX when the VS2019 C++ tools are loaded; without them NVRTC compiles them on first use
 setlocal
 cd /d "%~dp0"
-set "LOG=%~dp0build_log.txt"
+if not exist data\logs mkdir data\logs
+set "LOG=%~dp0data\logs\build_log.txt"
 tasklist /fi "imagename eq cube-harness.exe" 2>nul | find /i "cube-harness.exe" >nul
 if not errorlevel 1 (
   echo Cube Harness is still open - close every Cube Harness window first ^(Windows cannot replace a running .exe^).

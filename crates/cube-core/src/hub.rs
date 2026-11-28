@@ -607,3 +607,90 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
     log(format!("best: {} -> {} tok/s (saved to {})", b["settings"], b["tok_s"], cube_vault::side_file(&vault, "tuned.json").display()));
     Ok(Some(out))
 }
+
+// ---------------------------------------------------------------- uninstall (Models tab)
+
+fn tree_bytes(p: &Path) -> u64 {
+    if p.is_file() {
+        return std::fs::metadata(p).map_or(0, |m| m.len());
+    }
+    std::fs::read_dir(p).map(|r| r.flatten().map(|e| tree_bytes(&e.path())).sum()).unwrap_or(0)
+}
+
+/// Refuse anything that is not a single model inside a folder: a model folder itself, the harness, a drive root.
+fn removable(p: &Paths, c: &Config, d: &Path) -> Result<PathBuf> {
+    let d = crate::paths::canon(d);
+    anyhow::ensure!(d.exists(), "{} does not exist", d.display());
+    anyhow::ensure!(d.parent().map_or(false, |x| x.parent().is_some()), "{} is a drive root", d.display());
+    let roots: Vec<PathBuf> = [p.root.clone(), p.data.clone()].into_iter().chain(crate::paths::model_dirs(p, c).into_iter().map(|m| m.path)).map(|x| crate::paths::canon(&x)).collect();
+    anyhow::ensure!(!roots.contains(&d), "{} is a model folder (or the harness), not one model", d.display());
+    anyhow::ensure!(!roots.iter().any(|r| r.starts_with(&d)), "{} holds a model folder or the harness", d.display());
+    Ok(d)
+}
+
+/// Delete a downloaded checkpoint folder (config.json + *.safetensors). Its vault, if any, stays. Returns bytes freed.
+pub fn remove_checkpoint(p: &Paths, c: &Config, dir: &Path) -> Result<u64> {
+    let d = removable(p, c, dir)?;
+    anyhow::ensure!(d.is_dir() && !crate::paths::is_vault(&d), "{} is not a checkpoint folder", d.display());
+    let has_st = std::fs::read_dir(&d)?.flatten().any(|e| e.path().extension().map_or(false, |x| x == "safetensors"));
+    anyhow::ensure!(d.join("config.json").exists() && has_st, "{} has no config.json + .safetensors: not a checkpoint", d.display());
+    let n = tree_bytes(&d);
+    std::fs::remove_dir_all(&d).with_context(|| format!("deleting {}", d.display()))?;
+    Ok(n)
+}
+
+/// Delete an installed vault: its folder, or a single-file `x.cv8` and the files kept beside it (`x.cv8.tuned.json`).
+/// The checkpoint it was made from, if downloaded, stays. Returns bytes freed.
+pub fn remove_vault(p: &Paths, c: &Config, path: &Path) -> Result<u64> {
+    let d = removable(p, c, path)?;
+    anyhow::ensure!(crate::paths::is_vault(&d), "{} is not a vault", d.display());
+    if d.is_file() {
+        let mut n = tree_bytes(&d);
+        let stem = d.file_name().unwrap().to_string_lossy().into_owned();
+        let side: Vec<PathBuf> = std::fs::read_dir(d.parent().unwrap())?.flatten().map(|e| e.path()).filter(|f| f.file_name().map_or(false, |x| x.to_string_lossy().starts_with(&format!("{stem}.")))).collect();
+        std::fs::remove_file(&d).with_context(|| format!("deleting {}", d.display()))?;
+        for f in side.into_iter().filter(|f| f.is_file()) {
+            n += tree_bytes(&f);
+            let _ = std::fs::remove_file(f);
+        }
+        return Ok(n);
+    }
+    let n = tree_bytes(&d);
+    std::fs::remove_dir_all(&d).with_context(|| format!("deleting {}", d.display()))?;
+    Ok(n)
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+    #[test]
+    fn guards_and_deletes() {
+        let root = std::env::temp_dir().join(format!("cube_uninst_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p = Paths::at(root.clone());
+        p.ensure_dirs();
+        let c = Config::load(&p);
+        // a checkpoint and a vault in the built-in model folder
+        let ck = p.vaults().join("Qwen3-0.6B");
+        std::fs::create_dir_all(&ck).unwrap();
+        std::fs::write(ck.join("config.json"), "{}").unwrap();
+        std::fs::write(ck.join("model.safetensors"), vec![0u8; 1000]).unwrap();
+        let v = p.vaults().join("vault_x");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join("vault.bin"), vec![0u8; 500]).unwrap();
+        std::fs::write(v.join("vault.idx"), "x").unwrap();
+        // refused: model folder itself, harness, data, a vault as a checkpoint, a checkpoint as a vault
+        assert!(remove_vault(&p, &c, &p.vaults()).is_err());
+        assert!(remove_checkpoint(&p, &c, &p.vaults()).is_err());
+        assert!(remove_checkpoint(&p, &c, &root).is_err());
+        assert!(remove_vault(&p, &c, &p.data).is_err());
+        assert!(remove_checkpoint(&p, &c, &v).is_err());
+        assert!(remove_vault(&p, &c, &ck).is_err());
+        assert!(ck.exists() && v.exists());
+        assert_eq!(remove_checkpoint(&p, &c, &ck).unwrap(), 1002);
+        assert!(!ck.exists() && v.exists());
+        assert_eq!(remove_vault(&p, &c, &v).unwrap(), 501);
+        assert!(!v.exists() && p.vaults().exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

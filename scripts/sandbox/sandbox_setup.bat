@@ -2,13 +2,15 @@
 rem sandbox_setup.bat - the WSL sandbox "cube-sandbox" for running artifact code cut off from Windows.
 rem   Installs Ubuntu 24.04 into WSL under that name (about 2.5 GB on C: with the toolchains), installs Python, C/C++,
 rem   Node.js, Go, Java, Rust and Graphviz in it, and isolates it: no Windows drives mounted, no starting Windows programs,
-rem   code runs as an unprivileged user. Then checks the isolation. Re-run to update. Writes sandbox_setup_log.txt.
+rem   code runs as an unprivileged user. Then checks the isolation. Re-run to update. Writes data\logs\sandbox_setup_log.txt.
 rem   Use it: Artifacts tab > "in the sandbox", or Config > "Run artifact code in the WSL sandbox".
 rem   Remove it: wsl --unregister cube-sandbox
 setlocal EnableDelayedExpansion
 rem wsl.exe reports errors as negative exit codes: every check is '!errorlevel! neq 0'
-cd /d "%~dp0"
-set "LOG=%~dp0sandbox_setup_log.txt"
+cd /d "%~dp0..\.."
+set "ROOT=%CD%\"
+if not exist data\logs mkdir data\logs
+set "LOG=%ROOT%data\logs\sandbox_setup_log.txt"
 echo sandbox setup %DATE% %TIME% > "%LOG%"
 where wsl >nul 2>&1
 if !errorlevel! neq 0 (echo WSL is not available on this PC >> "%LOG%" & goto :done)
@@ -24,7 +26,7 @@ if !errorlevel! neq 0 (
 echo Installing the toolchains inside it ^(several minutes^) ...
 echo ===== setup.sh >> "%LOG%"
 rem the script goes in through stdin: works also once Windows drives are no longer mounted in there
-wsl -d cube-sandbox -u root --exec bash -c "tr -d '\r' > /tmp/sandbox_setup.sh && bash /tmp/sandbox_setup.sh" < "tools\sandbox\setup.sh" >> "%LOG%" 2>&1
+wsl -d cube-sandbox -u root --exec bash -c "tr -d '\r' > /tmp/sandbox_setup.sh && bash /tmp/sandbox_setup.sh" < "scripts\sandbox\setup.sh" >> "%LOG%" 2>&1
 if !errorlevel! neq 0 (echo sandbox setup failed - see above >> "%LOG%" & goto :done)
 echo Restarting it with the isolation settings and checking them ...
 wsl --terminate cube-sandbox >> "%LOG%" 2>&1
@@ -45,4 +47,4 @@ echo SANDBOX READY - isolated: no Windows drives, no Windows programs, user runn
 type "%LOG%"
 echo.
 echo Log saved to %LOG%
-pause
+if not defined CUBE_NOPAUSE pause

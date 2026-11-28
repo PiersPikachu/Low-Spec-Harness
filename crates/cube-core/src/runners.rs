@@ -6,7 +6,7 @@
 //!
 //! Commands run in one of two places:
 //! * **this PC**: `cmd /C` in the artifact's folder, with the toolchains you have installed;
-//! * **the sandbox**: the WSL distro `cube-sandbox` (sandbox_setup.bat), which has no Windows drives mounted and cannot
+//! * **the sandbox**: the WSL distro `cube-sandbox` (scripts/sandbox/sandbox_setup.bat), which has no Windows drives mounted and cannot
 //!   start Windows programs. The artifact's files are copied in, the command runs there, and new or changed files are
 //!   copied back. Code in there cannot read or change anything on Windows outside what it was given.
 //!
@@ -308,13 +308,13 @@ fn probe(k: &Kind, sandbox: bool) -> Result<String, String> {
         return Err(format!("{} runs on this PC only (not in the sandbox)", k.title));
     }
     if !sandbox && k.linux_only {
-        return Err(format!("{} runs in the Linux sandbox only - set it up with sandbox_setup.bat", k.title));
+        return Err(format!("{} runs in the Linux sandbox only - set it up with scripts\\sandbox\\sandbox_setup.bat", k.title));
     }
     let stop = AtomicBool::new(false);
     let line = |o: &[u8]| String::from_utf8_lossy(o).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(120).collect::<String>();
     if sandbox {
         if !sandbox_ready() {
-            return Err("the sandbox is not set up - run sandbox_setup.bat".into());
+            return Err("the sandbox is not set up - run scripts\\sandbox\\sandbox_setup.bat".into());
         }
         let d = if k.detect_sandbox.is_empty() { &k.detect } else { &k.detect_sandbox };
         if d.is_empty() {

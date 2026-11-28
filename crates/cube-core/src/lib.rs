@@ -8,6 +8,7 @@ pub mod session;
 pub mod paths;
 pub mod reply;
 pub mod runners;
+pub mod searxng;
 pub mod settings;
 pub mod skills;
 pub mod storage;

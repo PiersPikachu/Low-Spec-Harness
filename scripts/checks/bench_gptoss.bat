@@ -1,12 +1,14 @@
 @echo off
 rem bench_gptoss.bat [vault folder] - gpt-oss speed on real chat replies, as the app runs them, RAM + VRAM expert tiers:
 rem   output layer on the CPU vs output layer on the GPU. 6 prompts x 2 rounds x 96 tokens per run (~25 min total).
-rem   Writes bench_gptoss_log.txt next to this file. Double-click: data\vaults\vault_gpt-oss-20b_mxf2.
+rem   Writes data\logs\bench_gptoss_log.txt. Double-click: data\vaults\vault_gpt-oss-20b_mxf2.
 setlocal
-cd /d "%~dp0"
-set "LOG=%~dp0bench_gptoss_log.txt"
+cd /d "%~dp0..\.."
+set "ROOT=%CD%\"
+if not exist data\logs mkdir data\logs
+set "LOG=%ROOT%data\logs\bench_gptoss_log.txt"
 set "VAULT=%~1"
-if "%VAULT%"=="" set "VAULT=%~dp0data\vaults\vault_gpt-oss-20b_mxf2"
+if "%VAULT%"=="" set "VAULT=%ROOT%data\vaults\vault_gpt-oss-20b_mxf2"
 set "ARGS=--rounds 2 --max-new 96 --threads 16"
 echo bench_gptoss %VAULT%  (%DATE% %TIME%) > "%LOG%"
 echo Building (picks up source changes; quick when nothing changed) ...
@@ -15,7 +17,7 @@ if errorlevel 1 (
   echo build failed - see above >> "%LOG%"
   goto :done
 )
-if not exist "%VAULT%\vault.bin" (
+if not exist "%VAULT%\vault.bin" if not exist "%VAULT%\vault.cv8" (
   echo no vault at %VAULT% - pass a vault folder: bench_gptoss.bat D:\models\name >> "%LOG%"
   goto :done
 )
@@ -38,4 +40,4 @@ echo exit code %ERRORLEVEL% >> "%LOG%"
 type "%LOG%"
 echo.
 echo Log saved to %LOG%
-pause
+if not defined CUBE_NOPAUSE pause

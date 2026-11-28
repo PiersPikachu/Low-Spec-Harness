@@ -20,6 +20,11 @@ pub enum Confirm {
     Compress(PathBuf, PathBuf),
     Move(PathBuf, PathBuf),
     RemoveFolder(PathBuf),
+    /// SearXNG: stop + uninstall (settings kept)
+    UninstallSearxng,
+    RemoveCheckpoint(PathBuf),
+    /// (vault path, vault name)
+    RemoveVault(PathBuf, String),
     Approve(String),
     Discard(String),
     DeleteSkill(String),
@@ -51,6 +56,7 @@ pub struct FolderRow {
     pub builtin: bool,
 }
 
+#[derive(Clone)]
 pub struct Installed {
     pub name: String,
     pub path: PathBuf,
@@ -112,6 +118,11 @@ pub struct State {
     pub cf_bool: HashMap<String, bool>,
     pub cf_sys: String,
     pub cf_plan: String,
+    // SearXNG (Config tab)
+    pub sx_status: Option<cube_core::searxng::Status>,
+    pub sx_log: String,
+    pub sx_busy: bool,
+    pub sx_asked: bool,
     // plugins
     pub pl_sel: Option<String>,
     pub pend: Vec<(String, u64, String, String)>,
@@ -1091,7 +1102,7 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
             let sel = a.t.loc_sel.clone().and_then(|s| a.t.loc.iter().find(|l| l.dir == s).cloned());
             let can = sel.as_ref().map_or(false, |l| l.kind.is_some()) && a.t.loc_dst.is_some() && !a.t.hub_busy;
             if ui.add_enabled(can, egui::Button::new(RichText::new("Compress selected").color(ACCENT))).clicked() {
-                let l = sel.unwrap();
+                let l = sel.clone().unwrap();
                 let dst = a.t.loc_dst.clone().unwrap();
                 let est = l.bytes as f64 / 1e9 * if l.kind.as_deref() == Some("gptoss") { 0.97 } else { 0.67 };
                 let msg = format!(
@@ -1102,6 +1113,19 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
                     if l.vault.is_some() { "\n\nA vault for it already exists and will be replaced." } else { "" }
                 );
                 a.ask("Compress checkpoint", &msg, Confirm::Compress(l.dir, dst));
+            }
+            if ui.add_enabled(sel.is_some() && !a.t.hub_busy, egui::Button::new("Uninstall checkpoint")).on_hover_text("Delete the selected downloaded checkpoint from disk (its vault, if any, stays)").clicked() {
+                let l = sel.clone().unwrap();
+                let msg = format!(
+                    "Delete the checkpoint\n{}\n({:.1} GB) from disk?\n\nIt is deleted permanently (not moved to the Recycle Bin).{}",
+                    l.dir.display(),
+                    l.bytes as f64 / 1e9,
+                    match &l.vault {
+                        Some(v) => format!("\n\nIts vault stays: {}", v.display()),
+                        None => "\n\nIt has no vault yet: to run it again you will have to download it again.".into(),
+                    }
+                );
+                a.ask("Uninstall checkpoint", &msg, Confirm::RemoveCheckpoint(l.dir));
             }
         });
         ui.separator();
@@ -1158,10 +1182,62 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
                     use_vault(a, &n, &v);
                 }
             }
+            if ui.add_enabled(a.t.inst_sel.is_some() && !a.t.hub_busy, egui::Button::new("Uninstall vault")).on_hover_text("Delete the selected vault from disk (the checkpoint it was made from, if downloaded, stays)").clicked() {
+                let v = a.t.inst_sel.clone().unwrap();
+                if let Some(x) = a.t.inst.iter().find(|x| x.path == v).cloned() {
+                    let ck = a.t.loc.iter().find(|l| l.vault.as_ref() == Some(&v)).map(|l| l.dir.clone());
+                    let msg = format!(
+                        "Delete the vault {}\n{}\n({}) from disk?\n\nIt is deleted permanently (not moved to the Recycle Bin). Its tuned settings go with it.{}{}",
+                        x.name,
+                        v.display(),
+                        x.size,
+                        if a.cfg.str("vault") == x.name { "\n\nIt is the chat model in Config: the chat model is unloaded and the setting cleared." } else { "" },
+                        match ck {
+                            Some(d) => format!("\n\nIts checkpoint stays ({}): Compress it again to get the vault back.", d.display()),
+                            None => "\n\nNo downloaded checkpoint of it was found: getting it back means installing it again.".into(),
+                        }
+                    );
+                    a.ask("Uninstall vault", &msg, Confirm::RemoveVault(v, x.name));
+                }
+            }
             if ui.button("Refresh").clicked() {
                 hub_installed(a);
             }
         });
+    });
+}
+
+/// Delete a checkpoint (`vault` None) or a vault in the background; the chat model is released first (Windows cannot
+/// delete files a running engine holds open).
+fn hub_remove(a: &mut App, path: PathBuf, vault: Option<String>) {
+    if a.t.hub_busy || !release_chat(a) {
+        return;
+    }
+    if let Some(n) = &vault {
+        if a.cfg.str("vault") == *n {
+            a.cfg.set("vault", json!(""));
+            a.save_cfg();
+            config_fill(a);
+        }
+        if a.t.inst_sel.as_ref() == Some(&path) {
+            a.t.inst_sel = None;
+        }
+    } else if a.t.loc_sel.as_ref() == Some(&path) {
+        a.t.loc_sel = None;
+    }
+    a.t.hub_busy = true;
+    let (p, c, tx) = (a.p.clone(), a.cfg.clone(), a.jtx.clone());
+    std::thread::spawn(move || {
+        let what = if vault.is_some() { "vault" } else { "checkpoint" };
+        let _ = tx.send(Job::Log(Tab::Models, format!("deleting {what} {} ...", path.display())));
+        let r = if vault.is_some() { cube_core::hub::remove_vault(&p, &c, &path) } else { cube_core::hub::remove_checkpoint(&p, &c, &path) };
+        let msg = match r {
+            Ok(n) => format!("deleted {what} {} ({:.1} GB freed)", path.display(), n as f64 / 1e9),
+            Err(e) => format!("could not delete {what}: {e:#}"),
+        };
+        let _ = tx.send(Job::Log(Tab::Models, msg.clone()));
+        let _ = tx.send(Job::Status(msg));
+        let _ = tx.send(Job::Done(Tab::Models));
     });
 }
 
@@ -1422,6 +1498,85 @@ fn config_save(a: &mut App) -> bool {
     true
 }
 
+/// Config tab: your own SearXNG (WSL distro "searxng") for the web plugin - state and the two script buttons.
+fn searxng_panel(a: &mut App, ui: &mut egui::Ui) {
+    if !a.t.sx_asked {
+        a.t.sx_asked = true;
+        searxng_check(a);
+    }
+    head(ui, "Web search: your own SearXNG");
+    ui.label(RichText::new("A private search engine in WSL for the web plugin (no API key). Uninstalling keeps its settings in data\\searxng\\saved; the next install uses them again.").color(DIM).small());
+    let st = a.t.sx_status.clone();
+    ui.horizontal(|ui| {
+        ui.label("State:");
+        match &st {
+            Some(x) => ui.label(RichText::new(x.line()).color(if x.running { ASST } else if x.installed { TOOL } else { DIM })),
+            None => ui.label(RichText::new("checking ...").color(DIM)),
+        };
+        if a.t.sx_busy {
+            ui.spinner();
+        }
+    });
+    let wsl = st.as_ref().map_or(true, |x| x.wsl);
+    let installed = st.as_ref().map_or(false, |x| x.installed);
+    ui.horizontal(|ui| {
+        let l1 = if installed { "Update and start SearXNG" } else { "Install and start SearXNG" };
+        if ui
+            .add_enabled(!a.t.sx_busy && wsl, egui::Button::new(RichText::new(l1).color(ACCENT)))
+            .on_hover_text("Runs scripts\\searxng\\searxng_setup.bat (installs Ubuntu + SearXNG in WSL the first time, ~1.5 GB, several minutes; restores saved settings), then searxng_start.bat")
+            .clicked()
+        {
+            searxng_job(a, true);
+        }
+        if ui
+            .add_enabled(!a.t.sx_busy && installed, egui::Button::new("Stop and uninstall SearXNG"))
+            .on_hover_text("Runs searxng_stop.bat, then searxng_uninstall.bat: saves the settings, removes the WSL distro")
+            .clicked()
+        {
+            a.ask(
+                "Uninstall SearXNG",
+                "Stop SearXNG and remove its WSL distro \"searxng\"?\n\nIts settings (settings.yml, secret key, limiter.toml) are saved to data\\searxng\\saved first; the next install uses them again. The web plugin falls back to its other search providers until then.",
+                Confirm::UninstallSearxng,
+            );
+        }
+        if ui.add_enabled(!a.t.sx_busy, egui::Button::new("Check")).clicked() {
+            searxng_check(a);
+        }
+    });
+    if !a.t.sx_log.is_empty() {
+        ScrollArea::vertical().id_salt("sxlog").max_height(160.0).stick_to_bottom(true).show(ui, |ui| {
+            ui.label(RichText::new(&a.t.sx_log).monospace().small());
+        });
+    }
+}
+
+fn searxng_check(a: &mut App) {
+    let (p, tx) = (a.p.clone(), a.jtx.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(Job::Searx(cube_core::searxng::status(&p)));
+    });
+}
+
+fn searxng_job(a: &mut App, install: bool) {
+    a.t.sx_busy = true;
+    a.t.sx_log.clear();
+    let (p, tx) = (a.p.clone(), a.jtx.clone());
+    std::thread::spawn(move || {
+        let t2 = tx.clone();
+        let mut log = |s: String| {
+            let _ = t2.send(Job::Log(Tab::Config, s));
+        };
+        let r = if install { cube_core::searxng::install_and_start(&p, &mut log) } else { cube_core::searxng::stop_and_uninstall(&p, &mut log) };
+        let _ = tx.send(Job::Status(match (&r, install) {
+            (Ok(()), true) => "SearXNG is installed and running".to_string(),
+            (Ok(()), false) => "SearXNG removed - its settings are kept for the next install".to_string(),
+            (Err(e), _) => format!("SearXNG: {e:#}"),
+        }));
+        let _ = tx.send(Job::Searx(cube_core::searxng::status(&p)));
+        let _ = tx.send(Job::Done(Tab::Config));
+    });
+}
+
 pub fn config(a: &mut App, ctx: &egui::Context) {
     egui::SidePanel::left("cfgleft").resizable(true).default_width(560.0).show(ctx, |ui| {
         ScrollArea::vertical().show(ui, |ui| {
@@ -1515,6 +1670,8 @@ pub fn config(a: &mut App, ctx: &egui::Context) {
                     }
                 }
             });
+            ui.separator();
+            searxng_panel(a, ui);
         });
     });
     egui::CentralPanel::default().show(ctx, |ui| {
@@ -1883,6 +2040,12 @@ pub fn skills(a: &mut App, ctx: &egui::Context) {
 pub fn on_job(a: &mut App, j: Job) {
     match j {
         Job::Log(Tab::Models, s) => hub_log(a, &s),
+        Job::Log(Tab::Config, s) => {
+            a.t.sx_log.push_str(s.trim_end());
+            a.t.sx_log.push('\n');
+        }
+        Job::Searx(st) => a.t.sx_status = Some(st),
+        Job::Done(Tab::Config) => a.t.sx_busy = false,
         Job::Log(_, s) => st_log(a, &s),
         Job::Found(res, hw) => {
             a.t.hub_hw = format!(
@@ -1949,6 +2112,9 @@ fn do_confirm(a: &mut App, c: Confirm) {
                 let _ = tx.send(Job::Done(Tab::Folders));
             });
         }
+        Confirm::UninstallSearxng => searxng_job(a, false),
+        Confirm::RemoveCheckpoint(d) => hub_remove(a, d, None),
+        Confirm::RemoveVault(v, name) => hub_remove(a, v, Some(name)),
         Confirm::RemoveFolder(p) => {
             let mut c = paths::Config::load(&a.p);
             paths::remove_model_dir(&a.p, &mut c, &p);

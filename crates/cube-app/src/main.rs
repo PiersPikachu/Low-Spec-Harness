@@ -38,6 +38,8 @@ pub enum Job {
     Assessed(cube_core::hub::Assessment),
     Done(Tab),
     Status(String),
+    /// SearXNG state for the Config tab
+    Searx(cube_core::searxng::Status),
 }
 
 /// One item of the activity tree shown while a reply runs.

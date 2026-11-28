@@ -99,7 +99,7 @@ TWO_LEVEL = {"co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
 def config():
     c = dict(DEFAULTS)
     try:
-        with open(os.environ.get("CUBE_WEB_CONFIG") or os.path.join(HERE, "web_config.json"), encoding="utf-8") as f:
+        with open(os.environ.get("CUBE_WEB_CONFIG") or os.path.join(HERE, "web_config.json"), encoding="utf-8-sig") as f:
             c.update(json.load(f))
     except (OSError, ValueError):
         pass
