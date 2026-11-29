@@ -9,7 +9,7 @@ Reads vault_inventory.json (run vault_inventory.py first, or pass --refresh), th
                    export edge, which does not exist -> KEEP)
 Each step names the check that must confirm it. Nothing is written except vault_plan.json in the state folder.
   python vault_planner.py [--refresh] [--margin-gb 10]"""
-import argparse, json, os, re, struct, subprocess, sys
+import argparse, json, os, re, struct, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -144,9 +144,57 @@ def norm(s):
 
 # -- planner -------------------------------------------------------------------
 
+CALIB = 'drive_read_MBps.json'
+
+
+def calibrate(inv, gb=1.0):
+    """Per drive: direct reads (4 threads x 8 MB, as the engine since 6d) of ~gb of the largest vault's layer
+    streams there, from the middle of the file. -> {drive: {MBps, vault, bytes, time}}; saved to the state folder."""
+    import io_probe
+    out = {}
+    by_drive = {}
+    for v in inv['vaults']:
+        if v.get('info') and os.path.isdir(v['path']):
+            by_drive.setdefault(v['drive'], []).append(v)
+    for d, vs in by_drive.items():
+        v = max(vs, key=lambda x: x['bytes'])
+        try:
+            streams, path = io_probe.layer_streams(v['path'])
+        except Exception as e:
+            out[d] = {'error': f'{type(e).__name__}: {e}', 'vault': v['path']}
+            continue
+        mid, pick, got = len(streams) // 2, [], 0
+        for st in streams[mid:] + streams[:mid]:
+            if got >= gb * 1e9:
+                break
+            pick.append(st)
+            got += st[1]
+        n, sec = io_probe.run_mode(path, pick, True, 4, False)
+        out[d] = {'MBps': round(n / 1e6 / sec), 'vault': v['path'], 'bytes': n, 'mode': 'direct, 4 threads x 8 MB',
+                  'time': time.strftime('%Y-%m-%d %H:%M:%S')}
+        print(f"calibrate {d}: {n / 1e9:.2f} GB of {v['name']} in {sec:.2f} s -> {n / 1e6 / sec:,.0f} MB/s (direct)")
+    with open(env.state_path(CALIB), 'w', encoding='utf-8') as f:
+        json.dump(out, f, indent=1)
+    return out
+
+
+def drive_speeds(m):
+    """Bytes/s per drive: the calibrated direct-read speed when there is one, else the harness's hw_profile figure.
+    -> (speeds, sources)"""
+    bw = {k.rstrip(':').upper() + ':': v * 1e6 for k, v in (m.get('disk_MBps') or {}).items()}
+    src = {k: 'hw_profile (1 thread)' for k in bw}
+    p = env.state_path(CALIB)
+    if os.path.exists(p):
+        for d, c in json.load(open(p, encoding='utf-8')).items():
+            if c.get('MBps'):
+                bw[d] = c['MBps'] * 1e6
+                src[d] = f"calibrated {c['time']} ({c['mode']})"
+    return bw, src
+
+
 def plan(inv, margin):
     m = inv['machine']
-    bw = {k.rstrip(':').upper() + ':': v * 1e6 for k, v in (m.get('disk_MBps') or {}).items()}
+    bw, bw_src = drive_speeds(m)
     free = {k.upper(): v for k, v in (m.get('disk_free') or {}).items()}
     fastest = max(bw, key=bw.get) if bw else None
     cube = vi.DEFAULT_CUBE
@@ -289,6 +337,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--refresh', action='store_true', help='run vault_inventory first')
     ap.add_argument('--margin-gb', type=float, default=10.0, help='free space to keep on the target drive')
+    ap.add_argument('--calibrate', action='store_true', help='measure each drive with direct reads first (read-only)')
     a = ap.parse_args()
     ip = env.state_path('vault_inventory.json')
     if a.refresh or not os.path.exists(ip):
@@ -296,6 +345,11 @@ def main():
         if code:
             env.refuse('vault_inventory.py failed')
     inv = json.load(open(ip, encoding='utf-8'))
+    if a.calibrate:
+        calibrate(inv)
+    _, src = drive_speeds(inv['machine'])
+    for d, s in sorted(src.items()):
+        print(f"drive {d}: {drive_speeds(inv['machine'])[0][d] / 1e6:,.0f} MB/s  [{s}]")
     recs = plan(inv, a.margin_gb * 1e9)
     print(f"{'vault':<30} {'drv':<3} {'GB':>6} {'tok/B':>8} {'pinned':>7} {'T_io s':>7} {'meas s':>7} "
           f"{'bound':<10} steps")

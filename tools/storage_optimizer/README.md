@@ -18,10 +18,11 @@ measurements with `measure_math.bat` (read-only; writes `measure_math_report.jso
 | Peak RAM of the first load | **2.6x higher** (was 186x; fixed in 5e, see 5.2) | 355 KB -> 915 KB |
 | VRAM | **No effect** | Hermes cubes never reach the GPU |
 
-The optimizer is a storage tool. It does not make the model faster and it does not lower
-RAM or VRAM. In this project token speed, RAM and VRAM are set by the weight vaults that
-cube-harness-rs streams. Section 7 gives that math, and the levers a vault planner
-(Phase 6, not built) can pull.
+The cube optimizer (sections 1-6) is a storage tool: it does not make the model faster
+and it does not lower RAM or VRAM. Token speed is set by the weight vaults that
+cube-harness-rs streams. Section 7 gives that math and what Phase 6 measured: the vault
+planner, a vault move and two engine read changes took the 14B from **147.8 s to 5.79 s
+per token (25.5x)**, with identical greedy tokens at every step.
 
 ---
 
@@ -217,18 +218,21 @@ For a dense model streamed from disk, every token needs every weight once:
 
     t_token >= max(T_io, T_compute),     T_io = (S - R) / BW
 
-`S` = vault stream bytes, `R` = bytes pinned in RAM, `BW` = drive read bandwidth.
+`S` = stream bytes per token (layers + lm_head), `R` = bytes pinned in RAM, `BW` = the
+drive's read speed *with the access pattern the engine uses*.
 
-`vault_hermes14b_huff` is 19,682,621,373 B (measured) on the D: USB HDD, which reads at
-110-156 MB/s (*documented*; C: NVMe about 2.8 GB/s). With nothing pinned (`R = 0`):
+Drive speeds, measured with direct (unbuffered) reads, 4 threads x 8 MB, about 1 GB of a
+vault's layer streams (`vault_planner.py --calibrate`):
 
-| Drive speed | `T_io` floor |
-|---|---|
-| 156 MB/s | 126.2 s/token |
-| 110 MB/s | 178.9 s/token |
+| Drive | Calibrated | Recorded in `hw_profile` (1 thread) |
+|---|---|---|
+| C: NVMe | **3,399 MB/s** | 2,835 MB/s |
+| D: USB HDD | **114 MB/s** | 156 MB/s |
 
-The observed rate (*documented*) is about 2 min/token, matching the 156 MB/s end. Each GB
-pinned in RAM saves `1e9 / BW` = **6.4-9.1 s/token** on that drive.
+`R` is the harness's automatic budget, `(free RAM - 1500 MB - KV) x 0.8`. For the 14B at
+ctx 16,384 with KV16 it predicted 2,893 MB pinned and 10.9 s/token; measured: 2,788 MB and
+11.1 s/token (2%). Each GB pinned saves `1e9 / BW`: **8.8 s/token on D:, 0.39 s on C:**
+(at the engine's 2,570 MB/s).
 
 ### 7.2 Lossless weight compression is already at its floor
 
@@ -247,19 +251,52 @@ What the codec already gives (harness, not optimizer):
 - Against bf16 that is `16 / 10.609` = **1.51x more weights per GB of RAM and of VRAM**,
   and 1.51x fewer bytes streamed per token.
 
-### 7.3 Levers a vault planner can compute (Phase 6, not built)
+### 7.3 Measured: the 14B, step by step (2026-11-28)
+
+`vault_hermes14b_huff` (dense, 40 layers, 18,625 MB of streams per token). Every row has
+greedy tokens identical to the row before (`cube bench`, 4-token prompt + 2 tokens).
+
+| Step | Where, how | Pinned | s/token | Read speed |
+|---|---|---|---|---|
+| start | D: USB, buffered, 2 threads, `bench` default pins nothing | 0 MB | **147.8** | 126 MB/s |
+| 6c: move (sha256 every file, decode check) | C: NVMe, same reads | 0 MB | 12.9 | 1,445 MB/s |
+| app setting: pinned RAM `auto` | C:, buffered | 2,788 MB | 11.1 | 1,420 MB/s |
+| 6d: direct reads, 4 threads x 8 MB | C:, unbuffered | 3,224-3,683 MB | **5.76-6.02** | 2,557-2,592 MB/s |
+| 6e: two streams read ahead | C:, unbuffered | 3,683 MB | 5.79 | 2,580 MB/s (no gain) |
+
+- 147.8 / 5.79 = **25.5x**. Against D: *with* the app's pinning (the planner's floor:
+  120 s/token at 114 MB/s, not benched) it is about 21x.
+- 6d (direct reads) gained **1.63x** in one run against buffered, same pinning (9.83 ->
+  6.02 s). Buffered reads pass through the OS file cache, an extra copy that is never
+  reused when the model is larger than the cache.
+- 6e gained **0.8%**, within noise. Per MB streamed, one-ahead and two-ahead read at the
+  same 2,570 MB/s, so the gap to the drive is not idle time between streams.
+- What is left: the engine reads at 76% of the drive (2,570 of 3,399 MB/s) while compute
+  runs (1.4 s/token on 14 threads). The disk floor is 4.0 s/token at the calibrated speed;
+  measured 5.79 s.
+
+The direct-read policy (`Options.io_mode` Auto): pinned streams are read direct; layer
+streaming goes direct only when the unpinned bytes per token do not fit the RAM the OS
+cache could use (a model that fits keeps its cache hits; the 9 MB test vault stays
+buffered); MoE expert reads stay buffered. Checked: old vs new engine over the serve
+protocol, all 151,936 logits identical in every read mode; GPU check and MoE check pass.
+
+### 7.4 Levers the vault planner computes
 
 | Lever | Math | On this machine |
 |---|---|---|
-| Placement: move a vault to the faster drive | `T_io` scales by `BW_old / BW_new` | USB -> NVMe (2.8 GB/s): 17.9-25.5x lower floor. Only vaults that fit in C:'s ~6 GB free (e.g. Qwen3-0.6B, 815,531,263 B: floor 7.4 s -> 0.29 s per token at `R = 0`) |
-| Pinned RAM | `dT_io = -dR / BW` | 6.4-9.1 s/token per GB on USB, 0.36 s per GB on NVMe |
-| Codec per drive | bytes about equal (huff4 vs rans4), decode cost differs | pick the faster decoder where I/O is not the bottleneck |
-| MoE cache | `T_io = (1 - h) * S_active / BW`; compressed cache holds 1.51x the experts | a higher hit rate `h` for the same RAM |
+| Placement: move a vault to the faster drive | `T_io` scales by `BW_old / BW_new` | measured 11.5x for the 14B (147.8 -> 12.9 s/token, no pinning); C: has about 47 GB free after it, so the 30b (41 GB) and 120b (62 GB) are NO_ROOM with the 10 GB margin |
+| Direct reads | skip the cache copy when the model does not fit | measured 1.63x (14B on C:) |
+| Pinned RAM | `dT_io = -dR / BW` | 8.8 s/token per GB on D:, 0.39 s on C: |
+| Codec per drive | bytes about equal (huff4 vs rans4), decode cost differs | not measured |
+| MoE cache | `T_io = (1 - h) * S_active / BW` | the planner cannot predict `h`: MOVE says MEASURE |
 | Lossy (quantization) | fewer bits per weight | opt-in only, gated on quality, never on hash parity |
 
-Every vault step must pass the 5-gate vault contract in `STEP_SPEC.md` (decode check,
-re-encode parity, source verify, serve-protocol parity, GPU check). None of these steps is
-built; the tab's Vaults section is reserved for them.
+Every vault step that rewrites vault bytes must pass the 5-gate vault contract in
+`STEP_SPEC.md` (decode check, re-encode parity, source verify, serve-protocol parity, GPU
+check). The move (6c) copies bytes unchanged, so its gates are sha256 of every file,
+`cube check --decode` and identical greedy tokens. Nothing is ever deleted: duplicates and
+checkpoints are reported (112 GB here), with no delete step built.
 
 ## 8. Reproducing
 
