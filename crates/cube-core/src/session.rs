@@ -72,6 +72,7 @@ impl Session {
         let vault = Vault::open(&vp).with_context(|| format!("cannot open vault {}", vp.display()))?;
         let tok = Tok::from_vault(&vault).with_context(|| format!("no tokenizer in {} (repack, or copy the model's tokenizer files into the vault folder)", vp.display()))?;
         let m = vault.meta().clone();
+        crate::template::check_vocab(&tok, m.vocab, &vp)?;
         let eos: Vec<u32> = m.eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
         let mut o = Options { ctx: cfg.i64("ctx").max(64) as usize, kv16: cfg.bool("kv16"), ..Default::default() };
         let ram = crate::hw::ram_mb();

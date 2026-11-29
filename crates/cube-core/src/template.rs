@@ -71,6 +71,10 @@ impl Tok {
     pub fn token_id(&self, s: &str) -> Option<u32> {
         self.tk.token_to_id(s)
     }
+    /// The highest id in the tokenizer's own vocabulary (added special tokens not counted).
+    pub fn max_base_id(&self) -> Option<u32> {
+        self.tk.get_vocab(false).values().copied().max()
+    }
 
     /// Render the chat template. `extra`: template variables such as enable_thinking.
     pub fn render(&self, messages: &J, tools: Option<&J>, add_generation_prompt: bool, extra: &serde_json::Map<String, J>) -> Result<String> {
@@ -224,4 +228,42 @@ pub fn render_template(src: &str, messages: &J, tools: Option<&J>, add_generatio
     }
     let t = env.get_template("chat")?;
     t.render(Value::from_serialize(&J::Object(ctx))).map_err(|e| anyhow!("chat template: {e:#}"))
+}
+
+/// A tokenizer whose own vocabulary (added special tokens not counted: some models give those ids past the last row)
+/// reaches past the model's embedding rows cannot encode ordinary text for it. Seen: a trimmed test model shipped with
+/// its parent's tokenizer.json (vault_hermes14b_mini3: 32,768 rows, tokenizer ids up to 151,642) failed on the first
+/// message with "token id 63722 out of range". Refuse at load with a plain message instead.
+pub fn check_vocab(tok: &Tok, rows: usize, vault: &Path) -> Result<()> {
+    match tok.max_base_id() {
+        Some(max) if max as usize >= rows => anyhow::bail!(
+            "{}: tokenizer ids go up to {max} but the model has only {rows} embedding rows, so most text cannot be \
+             encoded for it (likely a trimmed test model shipped with its parent's tokenizer.json). Pick a full model, \
+             or give this vault a tokenizer.json that matches its {rows}-token vocabulary.",
+            vault.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod vocab_tests {
+    use super::*;
+
+    fn tok(vocab: &str) -> Tok {
+        let tj = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{{"id":900,"content":"<pad>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{vocab},"unk_token":"a"}}}}"#
+        );
+        Tok::build(tj.as_bytes(), &J::Null, None, Path::new("/nonexistent")).unwrap()
+    }
+
+    #[test]
+    fn refuses_a_tokenizer_larger_than_the_embedding_only() {
+        let t = tok(r#"{"a":0,"b":1,"c":99}"#);
+        assert_eq!(t.max_base_id(), Some(99)); // the added <pad> (900) is not counted
+        assert!(check_vocab(&t, 100, Path::new("v")).is_ok());
+        let e = check_vocab(&t, 99, Path::new("vault_mini")).unwrap_err().to_string();
+        assert!(e.contains("tokenizer ids go up to 99") && e.contains("only 99 embedding rows"), "{e}");
+        assert_eq!(t.encode("a c").unwrap(), vec![0, 99]);
+    }
 }
