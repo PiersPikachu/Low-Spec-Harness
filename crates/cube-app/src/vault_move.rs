@@ -25,6 +25,12 @@ pub struct VmState {
     pub running: Arc<AtomicBool>,
     /// (source path, GB) measured the first time the pop-up is shown
     pub src_gb: Option<(String, f64)>,
+    /// the side tab (where the button lives once the move is applied) is slid out
+    pub side_open: bool,
+    /// (checked at, the moved vault exists in data/vaults)
+    pub applied: Option<(Instant, bool)>,
+    /// last result line from vault_move_result.json, read when the side tab opens
+    pub result_line: Option<String>,
 }
 
 impl VmState {
@@ -97,10 +103,75 @@ fn warning(ui: &mut egui::Ui, src: &str, gb: f64, dst: &Path, busy: bool) {
     }
 }
 
+/// The move counts as applied once the source's folder name exists in data/vaults (the move's KEEP step renames the
+/// staged copy there). Checked every 2 s.
+fn applied(a: &mut App) -> bool {
+    match a.t.vm.applied {
+        Some((t, v)) if t.elapsed() < Duration::from_secs(2) => v,
+        _ => {
+            let src = src_of(a);
+            let name = Path::new(&src).file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            let v = !name.is_empty() && a.p.vaults().join(&name).exists();
+            a.t.vm.applied = Some((Instant::now(), v));
+            v
+        }
+    }
+}
+
+fn last_result(a: &App) -> String {
+    let p = a.p.logs().join(RESULT);
+    std::fs::read_to_string(&p).ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| format!("{} at {}: {}", v["verdict"].as_str().unwrap_or("?"), v["finished"].as_str().unwrap_or("?"), v["why"].as_str().unwrap_or("")))
+        .unwrap_or_else(|| "no move result recorded".into())
+}
+
+/// The red button under its hinged cover. Returns (cover lifted, lid closed, button pressed).
+fn covered_button(ui: &mut egui::Ui, a: &App, src: &str, gb: f64, dst: &Path, busy: bool) -> (bool, bool, bool) {
+    let size = vec2(156.0, 66.0);
+    let (mut lift, mut close, mut press) = (false, false, false);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let lid_h = 14.0;
+    let btn = Rect::from_min_max(pos2(rect.left(), rect.top() + lid_h), rect.right_bottom());
+    let open = a.t.vm.open;
+    let br = ui.interact(btn, ui.id().with("vm_btn"), if open && !busy { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let red = if busy {
+        Color32::from_rgb(110, 30, 30)
+    } else if open && br.hovered() {
+        Color32::from_rgb(240, 45, 45)
+    } else {
+        Color32::from_rgb(190, 25, 25)
+    };
+    p.rect_filled(btn, 8.0, red);
+    p.rect_stroke(btn, 8.0, Stroke::new(1.5_f32, Color32::from_rgb(90, 0, 0)), egui::StrokeKind::Inside);
+    p.text(btn.center(), Align2::CENTER_CENTER, if busy { "MOVING ..." } else { "MOVE 14B -> C:" }, FontId::proportional(14.0), Color32::WHITE);
+    if open {
+        let lid = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + lid_h - 2.0));
+        stripes(p, lid, 3.0);
+        let left = RECOVER_AFTER.saturating_sub(a.t.vm.opened.map_or(Duration::ZERO, |t| t.elapsed())).as_secs();
+        let lr = ui.interact(lid, ui.id().with("vm_lid"), Sense::click()).on_hover_text(format!("Close the cover (closes by itself in {left} s)"));
+        close = lr.clicked();
+        press = br.clicked();
+        br.on_hover_ui(|ui| warning(ui, src, gb, dst, busy));
+    } else {
+        let cov = btn.expand(3.0);
+        let cr = ui.interact(cov, ui.id().with("vm_cover"), if busy { Sense::hover() } else { Sense::click() });
+        stripes(p, cov, 9.0);
+        let label = Rect::from_center_size(cov.center(), vec2(96.0, 20.0));
+        p.rect_filled(label, 4.0, Color32::from_rgb(232, 182, 36));
+        p.text(cov.center(), Align2::CENTER_CENTER, if busy { "MOVE RUNNING" } else { "LIFT COVER" }, FontId::proportional(13.0), Color32::BLACK);
+        lift = cr.clicked();
+        cr.on_hover_ui(|ui| warning(ui, src, gb, dst, busy)); // only the cover is visible while closed
+    }
+    (lift, close, press)
+}
+
+/// Models tab, left side of the central area. Until the move is applied: the covered button in the bottom-left
+/// corner. Once applied: nothing in the corner; a thin side bar appears at the left edge only while the mouse is
+/// near it, and clicking the bar slides a side tab (last result + the covered button) in or out.
 pub fn corner(a: &mut App, ctx: &egui::Context) {
     let area = ctx.available_rect();
-    let size = vec2(156.0, 66.0);
-    let pos = pos2(area.left() + 10.0, area.bottom() - size.y - 10.0);
     if a.t.vm.open {
         if a.t.vm.opened.map_or(true, |t| t.elapsed() > RECOVER_AFTER) {
             a.t.vm.open = false;                                  // the cover closes again by itself
@@ -109,48 +180,55 @@ pub fn corner(a: &mut App, ctx: &egui::Context) {
         }
     }
     let busy = a.t.vm.busy();
+    let moved = applied(a) && !busy;
     let src = src_of(a);
     let dst = a.p.vaults();
     let gb = size_gb(a);                                          // measured once, then cached
-    let mut lift = false;
-    let mut close = false;
-    let mut press = false;
-    egui::Area::new(egui::Id::new("vault_move_corner")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let lid_h = 14.0;
-        let btn = Rect::from_min_max(pos2(rect.left(), rect.top() + lid_h), rect.right_bottom());
-        let open = a.t.vm.open;
-        let br = ui.interact(btn, ui.id().with("vm_btn"), if open && !busy { Sense::click() } else { Sense::hover() });
-        let p = ui.painter();
-        let red = if busy {
-            Color32::from_rgb(110, 30, 30)
-        } else if open && br.hovered() {
-            Color32::from_rgb(240, 45, 45)
-        } else {
-            Color32::from_rgb(190, 25, 25)
-        };
-        p.rect_filled(btn, 8.0, red);
-        p.rect_stroke(btn, 8.0, Stroke::new(1.5_f32, Color32::from_rgb(90, 0, 0)), egui::StrokeKind::Inside);
-        p.text(btn.center(), Align2::CENTER_CENTER, if busy { "MOVING ..." } else { "MOVE 14B -> C:" }, FontId::proportional(14.0), Color32::WHITE);
-        if open {
-            let lid = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + lid_h - 2.0));
-            stripes(p, lid, 3.0);
-            let left = RECOVER_AFTER.saturating_sub(a.t.vm.opened.map_or(Duration::ZERO, |t| t.elapsed())).as_secs();
-            let lr = ui.interact(lid, ui.id().with("vm_lid"), Sense::click()).on_hover_text(format!("Close the cover (closes by itself in {left} s)"));
-            close = lr.clicked();
-            press = br.clicked();
-            br.on_hover_ui(|ui| warning(ui, &src, gb, &dst, busy));
-        } else {
-            let cov = btn.expand(3.0);
-            let cr = ui.interact(cov, ui.id().with("vm_cover"), if busy { Sense::hover() } else { Sense::click() });
-            stripes(p, cov, 9.0);
-            let label = Rect::from_center_size(cov.center(), vec2(96.0, 20.0));
-            p.rect_filled(label, 4.0, Color32::from_rgb(232, 182, 36));
-            p.text(cov.center(), Align2::CENTER_CENTER, if busy { "MOVE RUNNING" } else { "LIFT COVER" }, FontId::proportional(13.0), Color32::BLACK);
-            lift = cr.clicked();
-            cr.on_hover_ui(|ui| warning(ui, &src, gb, &dst, busy)); // only the cover is visible while closed
+    let (mut lift, mut close, mut press) = (false, false, false);
+    if !moved {
+        a.t.vm.side_open = false;
+        let pos = pos2(area.left() + 10.0, area.bottom() - 66.0 - 10.0);
+        egui::Area::new(egui::Id::new("vault_move_corner")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            (lift, close, press) = covered_button(ui, a, &src, gb, &dst, busy);
+        });
+    } else {
+        // the side bar: hidden until the pointer is within 24 px of the left edge of the central area
+        let near = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+            p.x >= area.left() - 2.0 && p.x <= area.left() + 24.0 && p.y >= area.top() && p.y <= area.bottom()
+        });
+        if near || a.t.vm.side_open {
+            let bar = Rect::from_min_size(pos2(area.left() + 2.0, area.bottom() - 150.0), vec2(10.0, 120.0));
+            egui::Area::new(egui::Id::new("vault_move_bar")).order(egui::Order::Foreground).fixed_pos(bar.min).show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(bar.size(), Sense::click());
+                let col = if resp.hovered() { crate::ACCENT } else { Color32::from_gray(110) };
+                ui.painter().rect_filled(r, 4.0, col);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, if a.t.vm.side_open { "<" } else { ">" }, FontId::proportional(12.0), Color32::BLACK);
+                let resp = resp.on_hover_text(if a.t.vm.side_open { "Hide the vault-move tab" } else { "Vault move (already applied): show" });
+                if resp.clicked() {
+                    a.t.vm.side_open = !a.t.vm.side_open;
+                    if a.t.vm.side_open {
+                        a.t.vm.result_line = Some(last_result(a));
+                    }
+                }
+            });
         }
-    });
+        if a.t.vm.side_open {
+            let pos = pos2(area.left() + 16.0, area.bottom() - 190.0);
+            egui::Area::new(egui::Id::new("vault_move_side")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(260.0);
+                    ui.label(RichText::new("Vault move").strong());
+                    ui.label(RichText::new(format!("Applied: {}", dst.join(Path::new(&src).file_name().unwrap_or_default()).display())).small().color(ASST));
+                    if let Some(r) = &a.t.vm.result_line {
+                        ui.label(RichText::new(r).small());
+                    }
+                    ui.label(RichText::new("The source on the other drive is unchanged. Running it again refuses while the target exists.").small());
+                    ui.add_space(4.0);
+                    (lift, close, press) = covered_button(ui, a, &src, gb, &dst, busy);
+                });
+            });
+        }
+    }
     if lift {
         a.t.vm.open = true;
         a.t.vm.opened = Some(Instant::now());
