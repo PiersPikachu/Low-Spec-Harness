@@ -3,6 +3,8 @@ Every architecture the packer accepts, end to end, against Hugging Face transfor
   make_hf_fixture -> cube pack -> cube_vault compare (bit-identical) -> hf_reference (logits + greedy tokens)
 Engine options per model: CPU defaults; MoE models also a 1-slot RAM cache + prefetch and the host stand-in expert
 tier; every model also --gpu (skipped, not failed, on a machine without CUDA).
+Size levels (q8, q4; not gpt-oss): the engine on the level vault vs transformers on the vault's dequantized weights
+(cube_vault export), with the same engine options. On --gpu a level vault runs on the CPU (no GPU kernels until P4).
 Needs torch + transformers. Exit 0 = every step passed."""
 import argparse
 import os
@@ -62,6 +64,39 @@ def main():
             detail = (f'worst logits relL2 {worst:.1e}, greedy identical {greedy}/3' if worst is not None
                       else out.strip()[-300:])
             print(f'{"PASS" if ok else "FAIL"}  {n:<20} engine [{o or "defaults"}] vs transformers: {detail}', flush=True)
+    # size levels (P2): the engine on a q8 / q4 vault vs transformers on the same dequantized weights (cube_vault export)
+    for n in names:
+        if n.startswith('gpt_oss'):
+            continue                                      # levels are not offered for gpt-oss
+        for lv in ('q8', 'q4'):
+            src, v = os.path.join(work, 'hf', n), os.path.join(work, 'vaults', f'{n}_{lv}')
+            ex = os.path.join(work, 'export', f'{n}_{lv}')
+            rc, out = run([a.cube, 'pack', src, v, '--level', lv])
+            if rc == 0:
+                rc, out = run([sys.executable, os.path.join(SO, 'cube_vault.py'), 'export', v, ex])
+            if rc:
+                print(f'FAIL  {n + "_" + lv:<20} pack/export: {out.strip()[-300:]}', flush=True)
+                res.append(False)
+                continue
+            opts = [''] if a.quick else [''] + (['--expert-mb 0.01 --prefetch 2', '--dev-experts-cpu 3 --expert-mb 0.01']
+                                                if n in MOE else []) + ['--gpu']
+            for o in opts:
+                rc, out = run([sys.executable, os.path.join(HERE, 'hf_reference.py'), a.cube, v, ex, '--prompts', '3',
+                               '--gen', '10', f'--engine-args={o}'])
+                worst = max((float(l.split('relL2 ')[1].split()[0]) for l in out.splitlines() if 'relL2' in l), default=None)
+                greedy = sum(1 for l in out.splitlines() if 'tokens identical' in l)
+                if rc and o == '--gpu' and 'no CUDA device' in out:
+                    print(f'SKIP  {n + "_" + lv:<20} engine [{o}]: no CUDA device here', flush=True)
+                    continue
+                if rc and o == '--gpu' and 'no GPU kernels yet' in out:
+                    print(f'SKIP  {n + "_" + lv:<20} engine [{o}]: refused as designed (GPU kernels for levels: P4)', flush=True)
+                    continue
+                res.append(rc == 0)
+                detail = (f'worst logits relL2 {worst:.1e}, greedy identical {greedy}/3' if worst is not None
+                          else out.strip()[-300:])
+                print(f'{"PASS" if rc == 0 else "FAIL"}  {n + "_" + lv:<20} engine [{o or "defaults"}] vs transformers '
+                      f'on the dequantized weights: {detail}', flush=True)
+            shutil.rmtree(ex, ignore_errors=True)
     print(f'ARCH CHECK {"PASS" if all(res) else "FAIL"}: {sum(res)}/{len(res)}')
     if all(res) and not a.work:
         shutil.rmtree(work, ignore_errors=True)

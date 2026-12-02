@@ -62,6 +62,8 @@ struct KvLayer {
 
 /// Row-by-row access to the embedding without loading it (one row is read per token).
 struct Embed {
+    /// Some((bits, absolute offset of the QNT1 blob)): the embedding is a size-level matrix
+    quant: Option<(u32, u64)>,
     codec: Codec,
     rows: usize,
     cols: usize,
@@ -117,7 +119,6 @@ pub struct Engine {
 impl Engine {
     pub fn open(vault: Vault, opt: Options) -> Result<Engine> {
         let m = vault.meta().clone();
-        ensure!(m.level.is_none(), "this vault is packed at size level {} (lossy, P1): the engine runs size levels from the next phase (P2) on; read it with cube check / cube_vault.py meanwhile", m.level.as_deref().unwrap_or(""));
         ensure!(m.layer_resident.len > 0, "vault has no layer layout");
         ensure!(m.heads % m.kv_heads == 0, "heads {} not a multiple of kv_heads {}", m.heads, m.kv_heads);
         let (hd, kvd) = (m.head_dim, m.kv_heads * m.head_dim);
@@ -306,10 +307,7 @@ impl Engine {
     }
 
     fn mat<'a>(&self, blob: &'a [u8]) -> Result<Mat<'a>> {
-        Ok(match self.m.codec {
-            Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(blob)?),
-            Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(blob)?),
-        })
+        crate::kernels::mat_of(self.m.codec, blob)
     }
 
     fn layer(&mut self, l: usize, blob: &[u8], h: &mut [f32], n: usize, pos0: usize) -> Result<()> {
@@ -758,10 +756,7 @@ impl Engine {
 /// One Qwen3-MoE expert on the CPU: `d` (m x hid) = down(silu(gate(xs)) * up(xs)).
 pub fn qwen_expert(codec: Codec, blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usize, d: &mut [f32]) -> Result<()> {
     fn mk(codec: Codec, b: &[u8]) -> Result<Mat<'_>> {
-        Ok(match codec {
-            Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(b)?),
-            Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(b)?),
-        })
+        crate::kernels::mat_of(codec, b)
     }
     let subs = stream::sub_blobs(blob)?;
     let (mut g, mut u) = (vec![0f32; mm * inter], vec![0f32; mm * inter]);
@@ -781,14 +776,7 @@ pub fn qwen_expert(codec: Codec, blob: &[u8], xs: &[f32], mm: usize, hid: usize,
 /// The two matrices are MXFP4 (as released) or bf16 in `codec` (`Gptoss::bf16_experts`), told apart by the blob's magic.
 pub fn gptoss_expert(codec: Codec, blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usize, lim: f32, al: f32, d: &mut [f32]) -> Result<()> {
     fn mk(codec: Codec, b: &[u8]) -> Result<Mat<'_>> {
-        Ok(if b.len() >= 4 && (&b[0..4] == b"MXF4" || &b[0..4] == b"MXF2") {
-            Mat::Mxf(mxf::Mxf::parse(b)?)
-        } else {
-            match codec {
-                Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(b)?),
-                Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(b)?),
-            }
-        })
+        crate::kernels::mat_of(codec, b)
     }
     let subs = stream::sub_blobs(blob)?;
     let bgu = mxf::f32_view(subs[1])?;
@@ -904,11 +892,7 @@ impl HostHead {
 impl crate::backend::HeadDevice for HostHead {
     fn logits(&mut self, xn: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
         let subs = stream::sub_blobs(&self.blob)?;
-        let w = match self.codec {
-            Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(subs[0])?),
-            Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(subs[0])?),
-        };
-        w.mv(xn, out, n);
+        crate::kernels::mat_of(self.codec, subs[0])?.mv(xn, out, n);
         Ok(())
     }
     fn describe(&self) -> String {
@@ -979,6 +963,13 @@ impl Embed {
         let mut o = [0u8; 8];
         v.read_at(s.off + 8, &mut o)?;
         let sub = s.off + u64::from_le_bytes(o);
+        let mut q = [0u8; 16];
+        v.read_at(sub, &mut q)?;
+        if &q[0..4] == cube_vault::quant::MAGIC {
+            let rows = u32::from_le_bytes(q[8..12].try_into()?) as usize;
+            let cols = u32::from_le_bytes(q[12..16].try_into()?) as usize;
+            return Ok(Embed { quant: Some((q[4] as u32, sub)), codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
+        }
         match m.codec {
             Codec::Huff4 => {
                 let mut hdr = vec![0u8; 264];
@@ -993,7 +984,7 @@ impl Embed {
                 len.copy_from_slice(&hdr[8..264]);
                 let es0 = sub + 264 + 4 * no4 as u64;
                 let sm0 = es0 + off[4 * rows] as u64 + 8;
-                Ok(Embed { codec: Codec::Huff4, rows, cols, es0, sm0, off, lut: build_lut(&len), r: 0, freq: [0; 256] })
+                Ok(Embed { quant: None, codec: Codec::Huff4, rows, cols, es0, sm0, off, lut: build_lut(&len), r: 0, freq: [0; 256] })
             }
             Codec::Rans4 => {
                 let mut hdr = vec![0u8; 524];
@@ -1013,7 +1004,7 @@ impl Embed {
                 }
                 let es0 = sub + 524 + 4 * no as u64;
                 let sm0 = es0 + off[4 * nblk] as u64 + 8;
-                Ok(Embed { codec: Codec::Rans4, rows, cols, es0, sm0, off, lut: vec![], r, freq })
+                Ok(Embed { quant: None, codec: Codec::Rans4, rows, cols, es0, sm0, off, lut: vec![], r, freq })
             }
         }
     }
@@ -1023,6 +1014,16 @@ impl Embed {
             bail!("token id {tok} out of range ({} rows)", self.rows);
         }
         let cols = self.cols;
+        if let Some((bits, sub)) = self.quant {
+            let (so, sl, co, cl) = cube_vault::quant::row_offsets(self.rows, cols, bits, tok);
+            let (mut sc, mut cd) = (vec![0u8; sl], vec![0u8; cl]);
+            v.read_at(sub + so as u64, &mut sc)?;
+            v.read_at(sub + co as u64, &mut cd)?;
+            let mut w = vec![0f32; cols.div_ceil(cube_vault::quant::GROUP) * cube_vault::quant::GROUP];
+            cube_vault::quant::decode_row_parts(bits, &sc, &cd, &mut w);
+            out[..cols].copy_from_slice(&w[..cols]);
+            return Ok(());
+        }
         let mut sm = vec![0u8; cols];
         v.read_at(self.sm0 + (tok * cols) as u64, &mut sm)?;
         let mut e = vec![0u8; cols];

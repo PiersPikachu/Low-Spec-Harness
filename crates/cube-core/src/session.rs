@@ -592,7 +592,8 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     let how_cpu = how_cpu.as_str();
     let gpu = if mode == "cpu" { None } else { cube_gpu::gpu() };
     let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
-    if let Some(g) = gpu.as_ref().filter(|_| dense) {
+    // size-level vaults have no GPU kernels yet (P4): they run on the CPU
+    if let Some(g) = gpu.as_ref().filter(|_| dense && vault.meta().level.is_none()) {
         let need = cube_gpu::vram_needed(&vault, o.ctx, None);
         if mode == "gpu" || (mode == "auto" && need + 400_000_000 < free) {
             let mut d = cube_gpu::GpuDense::open(&vault, o.ctx, None)?;

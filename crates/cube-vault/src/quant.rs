@@ -177,36 +177,103 @@ impl<'a> Quant<'a> {
         f16_to_f32(u16::from_le_bytes([self.scales[i], self.scales[i + 1]]))
     }
 
-    /// Dequantize row `r` into `out` (len cols).
+    /// Dequantize row `r` into `out` (len >= ngroups * 32; columns past `cols` get 0).
     pub fn row(&self, r: usize, out: &mut [f32]) {
         let gb = 4 * self.bits as usize;
-        let qmax = (1i32 << (self.bits - 1)) - 1;
-        let mask = (1u64 << self.bits) - 1;
-        for g in 0..self.ng {
-            let d = self.scale(r, g);
-            let base = (r * self.ng + g) * gb;
-            let (mut acc, mut nb, mut p) = (0u64, 0u32, base);
-            for j in 0..GROUP {
-                while nb < self.bits {
-                    acc |= (self.codes[p] as u64) << nb;
-                    p += 1;
-                    nb += 8;
-                }
-                let u = (acc & mask) as i32;
-                acc >>= self.bits;
-                nb -= self.bits;
-                let c = g * GROUP + j;
-                if c < self.cols {
-                    out[c] = (u - qmax) as f32 * d;
+        decode_row_parts(self.bits, &self.scales[2 * r * self.ng..2 * (r + 1) * self.ng], &self.codes[r * self.ng * gb..(r + 1) * self.ng * gb], out);
+    }
+
+    /// The scale bytes and code bytes of row `r` (for `decode_row_parts`).
+    pub fn row_parts(&self, r: usize) -> (&'a [u8], &'a [u8]) {
+        let gb = 4 * self.bits as usize;
+        (&self.scales[2 * r * self.ng..2 * (r + 1) * self.ng], &self.codes[r * self.ng * gb..(r + 1) * self.ng * gb])
+    }
+}
+
+/// Byte offsets of row `r`'s scales and codes inside a QNT1 blob with this header (rows, cols, bits): lets a caller read
+/// one row from disk (the embedding lookup).
+pub fn row_offsets(rows: usize, cols: usize, bits: u32, r: usize) -> (usize, usize, usize, usize) {
+    let ng = cols.div_ceil(GROUP);
+    let gb = 4 * bits as usize;
+    let p_codes = (HDR + 2 * rows * ng + 15) & !15;
+    (HDR + 2 * r * ng, 2 * ng, p_codes + r * ng * gb, ng * gb)
+}
+
+/// Codes of one group of 32 (`4 * bits` bytes, LSB first) -> signed values `u - qmax`.
+#[inline]
+pub fn group_codes(bits: u32, c: &[u8], q: &mut [i32; GROUP]) {
+    let qmax = (1i32 << (bits - 1)) - 1;
+    match bits {
+        8 => {
+            for j in 0..32 {
+                q[j] = c[j] as i32 - qmax;
+            }
+        }
+        4 => {
+            for k in 0..16 {
+                q[2 * k] = (c[k] & 15) as i32 - qmax;
+                q[2 * k + 1] = (c[k] >> 4) as i32 - qmax;
+            }
+        }
+        6 => {
+            // 4 codes per 3 bytes
+            for k in 0..8 {
+                let v = c[3 * k] as u32 | (c[3 * k + 1] as u32) << 8 | (c[3 * k + 2] as u32) << 16;
+                for i in 0..4 {
+                    q[4 * k + i] = ((v >> (6 * i)) & 63) as i32 - qmax;
                 }
             }
         }
+        5 => {
+            // 8 codes per 5 bytes
+            for k in 0..4 {
+                let b = &c[5 * k..5 * k + 5];
+                let v = b[0] as u64 | (b[1] as u64) << 8 | (b[2] as u64) << 16 | (b[3] as u64) << 24 | (b[4] as u64) << 32;
+                for i in 0..8 {
+                    q[8 * k + i] = ((v >> (5 * i)) & 31) as i32 - qmax;
+                }
+            }
+        }
+        _ => {
+            let mask = (1u64 << bits) - 1;
+            let (mut acc, mut nb, mut p) = (0u64, 0u32, 0usize);
+            for j in 0..GROUP {
+                while nb < bits {
+                    acc |= (c[p] as u64) << nb;
+                    p += 1;
+                    nb += 8;
+                }
+                q[j] = (acc & mask) as i32 - qmax;
+                acc >>= bits;
+                nb -= bits;
+            }
+        }
     }
+}
+
+/// One row from its scale bytes (2 per group) and code bytes (4*bits per group) -> `out[0 .. ngroups*32]`.
+pub fn decode_row_parts(bits: u32, scales: &[u8], codes: &[u8], out: &mut [f32]) {
+    let gb = 4 * bits as usize;
+    let ng = scales.len() / 2;
+    let mut q = [0i32; GROUP];
+    for g in 0..ng {
+        let d = f16_to_f32(u16::from_le_bytes([scales[2 * g], scales[2 * g + 1]]));
+        group_codes(bits, &codes[g * gb..(g + 1) * gb], &mut q);
+        let o = &mut out[g * GROUP..(g + 1) * GROUP];
+        for j in 0..GROUP {
+            o[j] = q[j] as f32 * d;
+        }
+    }
+}
+
+impl<'a> Quant<'a> {
 
     pub fn decode(&self) -> Vec<f32> {
         let mut out = vec![0f32; self.rows * self.cols];
+        let mut w = vec![0f32; self.ng * GROUP];
         for r in 0..self.rows {
-            self.row(r, &mut out[r * self.cols..(r + 1) * self.cols]);
+            self.row(r, &mut w);
+            out[r * self.cols..(r + 1) * self.cols].copy_from_slice(&w[..self.cols]);
         }
         out
     }
@@ -230,6 +297,29 @@ mod tests {
             assert!(f16_to_f32(h) as f64 >= x);
             if h > 0 {
                 assert!((f16_to_f32(h - 1) as f64) < x, "{x}");
+            }
+        }
+    }
+
+    #[test]
+    fn group_decoders_match_the_bit_reader() {
+        let mut s = 3u64;
+        for bits in 2..=8u32 {
+            for _ in 0..200 {
+                let c: Vec<u8> = (0..4 * bits as usize).map(|_| rng(&mut s) as u8).collect();
+                let mut q = [0i32; GROUP];
+                group_codes(bits, &c, &mut q);
+                let (mut acc, mut nb, mut p) = (0u64, 0u32, 0usize);
+                for j in 0..GROUP {
+                    while nb < bits {
+                        acc |= (c[p] as u64) << nb;
+                        p += 1;
+                        nb += 8;
+                    }
+                    assert_eq!(q[j], (acc & ((1 << bits) - 1)) as i32 - ((1 << (bits - 1)) - 1), "bits {bits} code {j}");
+                    acc >>= bits;
+                    nb -= bits;
+                }
             }
         }
     }

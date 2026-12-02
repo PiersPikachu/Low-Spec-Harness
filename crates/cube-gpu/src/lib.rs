@@ -953,6 +953,7 @@ impl GpuHead {
         g.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
         let k = kernels(&g)?;
         let m = v.meta();
+        ensure!(m.level.is_none(), "size-level output layer ({}): no GPU kernel yet", m.level.as_deref().unwrap_or(""));
         let mut mem = Mem { ptrs: Vec::new(), bytes: 0 };
         let w = *upload_stream(&mut mem, v, m.lm_head_stream, m.codec)?.first().context("lm_head stream has no matrix")?;
         ensure!(w.rows as usize == m.vocab && w.cols as usize == m.hidden, "lm_head is {}x{}, expected {}x{}", w.rows, w.cols, m.vocab, m.hidden);
@@ -1000,7 +1001,9 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
     }
     let free = vram().map_or(0u64, |v| v.0 as u64);
     let b = budget.unwrap_or(free.saturating_sub(reserve));
-    if e.m.arch == Arch::QwenMoe {
+    if e.m.level.is_some() {
+        parts.push("no expert tier (size-level experts have no GPU kernels yet: RAM cache only)".into());
+    } else if e.m.arch == Arch::QwenMoe {
         let d = GpuQwenExperts::open(&e.vault, b)?;
         parts.push(d.describe_short());
         e.attach_expert_device(Box::new(d));

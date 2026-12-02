@@ -9,7 +9,9 @@
 
 use cube_vault::huff4::{Huff4, LMAX};
 use cube_vault::mxf::Mxf;
+use cube_vault::quant::Quant;
 use cube_vault::rans4::Rans4;
+use cube_vault::Codec;
 use rayon::prelude::*;
 
 /// 8-lane dot product in the C engine's order.
@@ -305,6 +307,20 @@ pub enum Mat<'a> {
     Huff(Huff4<'a>),
     Rans(Rans4<'a>),
     Mxf(Mxf<'a>),
+    /// size level (QNT1, lossy): grouped integer codes + f16 scales
+    Quant(Quant<'a>),
+}
+
+/// A sub-blob as a matrix: QNT1 / MXF4 / MXF2 are told by their magic, anything else is the vault's weight codec.
+pub fn mat_of(codec: Codec, b: &[u8]) -> anyhow::Result<Mat<'_>> {
+    Ok(match b.get(0..4) {
+        Some(m) if m == cube_vault::quant::MAGIC => Mat::Quant(Quant::parse(b)?),
+        Some(b"MXF4") | Some(b"MXF2") => Mat::Mxf(Mxf::parse(b)?),
+        _ => match codec {
+            Codec::Huff4 => Mat::Huff(Huff4::parse(b)?),
+            Codec::Rans4 => Mat::Rans(Rans4::parse(b)?),
+        },
+    })
 }
 
 /// Rows computed into `tmp` (row-major, `rows x n`), then scattered into `y` (`n x rows`).
@@ -322,6 +338,7 @@ impl<'a> Mat<'a> {
             Mat::Huff(h) => h.rows,
             Mat::Rans(r) => r.rows,
             Mat::Mxf(m) => m.rows,
+            Mat::Quant(q) => q.rows,
         }
     }
     pub fn cols(&self) -> usize {
@@ -329,6 +346,7 @@ impl<'a> Mat<'a> {
             Mat::Huff(h) => h.cols,
             Mat::Rans(r) => r.cols,
             Mat::Mxf(m) => m.cols,
+            Mat::Quant(q) => q.cols,
         }
     }
 
@@ -398,6 +416,20 @@ impl<'a> Mat<'a> {
                     );
                 }
                 Mat::Mxf(m) => mxf_rows(m, x, out, n),
+                Mat::Quant(q) => {
+                    // dequantize the row (value = code * scale, exactly what the vault stores) and take the same
+                    // 8-lane dot product as the bf16 paths
+                    let w_len = q.ng * cube_vault::quant::GROUP;
+                    out.par_chunks_mut(n).enumerate().with_min_len(16).for_each_init(
+                        || vec![0f32; w_len],
+                        |w, (r, o)| {
+                            q.row(r, w);
+                            for t in 0..n {
+                                o[t] = dot8(&w[..cols], &x[t * cols..(t + 1) * cols]);
+                            }
+                        },
+                    );
+                }
             }
         }
         if n > 1 {
