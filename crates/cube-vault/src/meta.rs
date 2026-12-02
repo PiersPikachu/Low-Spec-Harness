@@ -148,6 +148,9 @@ pub struct ModelMeta {
     /// lossy size level the matrices were packed at ("q8", "q6", "q5", "q4"; see `quant`); None = lossless
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// precision certificate of a size level (`cube gate`): its output measured against the lossless model
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<Precision>,
     pub source: Source,
     /// where every source tensor went (absent in vaults converted from v3-v7 gpt-oss packs)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -173,6 +176,29 @@ pub struct TensorRef {
     /// for a quantized matrix (store "q8" .. "q4"): its measured error against the source
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<QuantRef>,
+}
+
+/// What a size level does to the model's output, measured against the lossless vault on fixed text (teacher-forced:
+/// at every position both models see the same tokens). `passed` = within the level's limits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Precision {
+    /// the lossless vault it was measured against (folder name)
+    pub reference: String,
+    /// the text: "built-in v1" or a file name, with its token count
+    pub text: String,
+    pub tokens: usize,
+    /// KL(lossless || level) per position, in nats: mean, 99th percentile, max
+    pub mean_kl: f64,
+    pub p99_kl: f64,
+    pub max_kl: f64,
+    /// fraction of positions where both models put the same token first
+    pub top1: f64,
+    /// perplexity of the text under the lossless model and under this level
+    pub ppl_ref: f64,
+    pub ppl: f64,
+    pub limit_kl: f64,
+    pub limit_top1: f64,
+    pub passed: bool,
 }
 
 /// Measured error of one quantized matrix (written by the packer, after checking the bound on every weight).

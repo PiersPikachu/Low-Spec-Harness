@@ -2,6 +2,7 @@
 //! reply parsing, tools, skills, conversations and the model session that runs the engine.
 
 pub mod convs;
+pub mod gate;
 pub mod hub;
 pub mod hw;
 pub mod optimizer;

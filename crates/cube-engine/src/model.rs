@@ -35,6 +35,8 @@ pub struct Options {
     /// how layer streams are read: Auto = unbuffered (direct) when the per-token streamed bytes do not fit the RAM the
     /// OS file cache could use, buffered otherwise; expert streams are always buffered (small, random, cache-friendly)
     pub io_mode: IoMode,
+    /// run a size-level vault whose precision gate failed (otherwise refused)
+    pub allow_failed_gate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -47,7 +49,7 @@ pub enum IoMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false }
     }
 }
 
@@ -117,7 +119,19 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Open a vault. A size-level vault whose precision gate FAILED (`cube gate --write`) is refused: its output is
+    /// further from the lossless model than its level allows. `open_ungated` skips that check (the gate itself, tests).
     pub fn open(vault: Vault, opt: Options) -> Result<Engine> {
+        if let Some(p) = vault.meta().precision.as_ref().filter(|p| !p.passed && !opt.allow_failed_gate) {
+            anyhow::bail!(
+                "this {} vault failed its precision gate (mean KL {:.4} nats, limit {}; top token agrees {:.1}%, limit {:.0}%): use a higher level, or run it anyway with --allow-failed-gate",
+                vault.meta().level.as_deref().unwrap_or("size-level"), p.mean_kl, p.limit_kl, 100.0 * p.top1, 100.0 * p.limit_top1
+            );
+        }
+        Self::open_ungated(vault, opt)
+    }
+
+    pub fn open_ungated(vault: Vault, opt: Options) -> Result<Engine> {
         let m = vault.meta().clone();
         ensure!(m.layer_resident.len > 0, "vault has no layer layout");
         ensure!(m.heads % m.kv_heads == 0, "heads {} not a multiple of kv_heads {}", m.heads, m.kv_heads);

@@ -1,0 +1,65 @@
+The lighthouse keeper on Corran Point kept two logs. The first was the official one, a bound ledger with a green cloth spine, in which she wrote the wind, the visibility, the state of the sea and the hours the lamp had burned. The second was a school exercise book she had bought in the village for forty pence, and in it she wrote everything that did not fit in the first: the seal that slept on the slipway every Tuesday, the fishing boat that passed too close to the reef on the night of the storm, the smell of the bread from the bakery when the wind came round to the east. Inspectors read the first log. Nobody read the second, which was why she was honest in it.
+
+When the station was automated in the spring, the engineers who came to fit the new equipment were polite and quick. They replaced the lamp with a cluster of light-emitting diodes no bigger than a teacup, installed a battery bank in the old oil store, and bolted a grey box to the wall of the lamp room that would report, every ten minutes, whether the light was on. "It will tell us more than you could," one of them said, not unkindly. She thought about that for a long time after they had gone. The box would know whether the light was on. It would not know about the seal.
+
+---
+
+How a hash table works
+
+A hash table stores key-value pairs so that a value can be found from its key in roughly constant time. It does this by computing a hash of the key, an integer derived from the key's bytes, and using that integer to pick one of a fixed number of buckets. If the hash function spreads keys evenly, each bucket holds only a few entries, and a lookup only has to compare the key against those few.
+
+Two different keys can produce the same bucket index. This is called a collision, and every hash table needs a policy for it. In separate chaining, each bucket holds a small list, and colliding entries are appended to it. In open addressing, all entries live in one array; when the chosen slot is taken, the table probes other slots in a fixed order, for example the next slot, then the one after it, until it finds an empty one.
+
+As the table fills up, collisions become more frequent and lookups slow down. The ratio of stored entries to slots is called the load factor. Most implementations grow the table, typically doubling it, when the load factor passes a threshold such as 0.75, and then reinsert every entry, because each key's bucket depends on the table size. Growing is expensive, but because it happens rarely, the average cost of an insertion stays constant.
+
+---
+
+def merge_sorted(a, b):
+    """Merge two sorted lists into one sorted list."""
+    out = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        if a[i] <= b[j]:
+            out.append(a[i])
+            i += 1
+        else:
+            out.append(b[j])
+            j += 1
+    out.extend(a[i:])
+    out.extend(b[j:])
+    return out
+
+
+def count_words(text):
+    counts = {}
+    for word in text.lower().split():
+        word = word.strip(".,;:!?\"'()")
+        if word:
+            counts[word] = counts.get(word, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+---
+
+Q: A train leaves at 09:40 and arrives at 13:15. How long is the journey?
+A: From 09:40 to 12:40 is three hours, and from 12:40 to 13:15 is another 35 minutes, so the journey takes 3 hours and 35 minutes.
+
+Q: If a recipe for 4 people needs 300 g of flour, how much flour is needed for 10 people?
+A: Each person needs 300 / 4 = 75 g, so 10 people need 750 g of flour.
+
+Q: What is 17 multiplied by 23?
+A: 17 x 23 = 17 x 20 + 17 x 3 = 340 + 51 = 391.
+
+---
+
+Meeting notes, Thursday
+
+Present: Ana, Bilal, Chen, Dana. Apologies: Erik.
+
+1. The supplier has confirmed that the replacement parts will arrive on the 14th, not the 7th as planned. Bilal will move the installation to the following Monday and tell the site team.
+2. The budget review found that travel costs are 12 percent over the forecast for the quarter. Most of the difference comes from two last-minute flights. Dana proposed that trips be booked at least ten working days ahead unless a manager approves an exception; everyone agreed.
+3. Chen presented the results of the customer survey. Of 412 responses, 68 percent rated the new ordering process as easier than the old one, 21 percent saw no difference, and 11 percent found it harder. The most common complaint was that the confirmation email arrives too late.
+4. Next meeting: Thursday the 21st, same time.
+
+---
+
+The river is low this year. Where the water used to cover the gravel bars in June, there are now pale islands of stones, and the herons stand on them like men waiting for a bus. My grandfather said that the river had a memory: that it would always try to go back to the bed it had cut before the mill was built, and that every flood was the river remembering. I did not believe him when I was a child. Now, walking along the bank after the dry summer, I can see the old line he meant, a faint step in the field where the grass changes colour, and I am less sure.

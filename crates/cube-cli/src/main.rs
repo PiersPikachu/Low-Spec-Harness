@@ -17,6 +17,10 @@ const USAGE: &str = "usage:
                                         pack a Hugging Face checkpoint (lossless; --convert-matrices rounds F16/F32 to bf16;
                                         --level: lossy, grouped integer matrices with a per-weight error bound)
   cube level <lossless vault> <out> --level q8|q6|q5|q4   size-level copy of a vault (no checkpoint needed)
+  cube gate <lossless vault> <level vault>... [--tokens N] [--chunk N] [--text FILE] [--write] [engine options]
+                                        precision gate: KL and top-token agreement vs lossless on fixed text
+                                        (--write: store the certificate in the level vault; a FAIL is then refused
+                                        by the engine unless --allow-failed-gate)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
@@ -113,6 +117,7 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
+        Some("gate") => gate(&a),
         Some("yarn") => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(a.get(2).context(USAGE)?)?)?;
             let hd = c["head_dim"].as_u64().context("head_dim")? as usize;
@@ -362,6 +367,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
             "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
             "--cpu-head" | "--dev-head-cpu" => {}
+            "--allow-failed-gate" => o.allow_failed_gate = true,
             "--prefetch" => {
                 o.prefetch = 2;
                 if let Some(n) = a.get(i + 1).filter(|x| x.starts_with(|c: char| c.is_ascii_digit())) {
@@ -935,5 +941,52 @@ fn chat_bench(a: &[String]) -> Result<()> {
         per_round.push(avg);
     }
     println!("RESULT {}", per_round.iter().enumerate().map(|(i, x)| format!("round{}={x:.3}", i + 1)).collect::<Vec<_>>().join(" "));
+    Ok(())
+}
+
+fn gate(a: &[String]) -> Result<()> {
+    let rv = a.get(2).context(USAGE)?;
+    // gate options; vault paths (not starting with --) are the levels; everything else goes to the engine
+    let (mut tokens, mut chunk, mut text, mut write) = (1024usize, 256usize, None, false);
+    let mut levels: Vec<String> = Vec::new();
+    let mut rest: Vec<String> = a[..3].to_vec();
+    let mut i = 3;
+    let takes_value = ["--ctx", "--threads", "--batch", "--resident-mb", "--expert-mb", "--log", "--io-threads", "--io-chunk", "--io-ahead"];
+    while i < a.len() {
+        match a[i].as_str() {
+            "--tokens" => { tokens = a.get(i + 1).context("--tokens N")?.parse()?; i += 1; }
+            "--chunk" => { chunk = a.get(i + 1).context("--chunk N")?.parse()?; i += 1; }
+            "--text" => { text = Some(a.get(i + 1).context("--text FILE")?.clone()); i += 1; }
+            "--write" => write = true,
+            x if !x.starts_with("--") => levels.push(x.to_string()),
+            x => {
+                rest.push(x.to_string());
+                if takes_value.contains(&x) {
+                    rest.push(a.get(i + 1).with_context(|| format!("{x} needs a value"))?.clone());
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    anyhow::ensure!(!levels.is_empty(), "cube gate <lossless vault> <level vault> [<level vault> ...]");
+    let mut ex = Vec::new();
+    let (mut o, threads, _) = engine_opts(&rest, 3, &mut ex)?;
+    if o.resident_mb == 0.0 {
+        o.resident_mb = -1.0; // auto, measured as each engine opens
+    }
+    let t0 = Instant::now();
+    let g = cube_core::gate::GateOpts { tokens, chunk, engine: o, text_file: text };
+    let lp: Vec<&std::path::Path> = levels.iter().map(std::path::Path::new).collect();
+    let ps = cube_core::gate::run(std::path::Path::new(rv), &lp, &g, &|s: &str| eprint!("\r{s}      "))?;
+    eprintln!();
+    for (l, p) in levels.iter().zip(&ps) {
+        println!("GATE {} {}", Vault::open(l)?.meta().level.clone().unwrap_or_default(), cube_core::gate::describe(p));
+        if write {
+            cube_core::gate::write(std::path::Path::new(l), p)?;
+            println!("     certificate written to {}", std::path::Path::new(l).join(cube_vault::MANIFEST).display());
+        }
+    }
+    println!("time {:.1}s, threads {threads}", t0.elapsed().as_secs_f64());
     Ok(())
 }

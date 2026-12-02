@@ -691,7 +691,15 @@ class Vault:
         parts = [f'{k}: {len(v)} matrices, worst error/bound {max(x["max_err_over_bound"] for x in v):.3f}, '
                  f'rel. RMS error {min(x["rel_rmse"] for x in v):.4f}-{max(x["rel_rmse"] for x in v):.4f}'
                  for k, v in sorted(by.items())]
-        return f'level   {self.meta["level"]} (lossy; bound |w - value| <= scale/2 checked per weight)  ' + '; '.join(parts)
+        line = f'level   {self.meta["level"]} (lossy; bound |w - value| <= scale/2 checked per weight)  ' + '; '.join(parts)
+        p = self.meta.get('precision')
+        if p:
+            line += (f'\ngate    {"PASS" if p["passed"] else "FAIL"}: mean KL {p["mean_kl"]:.5f} nats (limit {p["limit_kl"]}), '
+                     f'top token agrees {100 * p["top1"]:.1f}% (limit {100 * p["limit_top1"]:.0f}%), perplexity {p["ppl"]:.3f} '
+                     f'vs lossless {p["ppl_ref"]:.3f}; {p["tokens"]} tokens of {p["text"]}, against {p["reference"]}')
+        else:
+            line += '\ngate    not measured (cube gate <lossless vault> <this vault> --write)'
+        return line
 
     def describe(self):
         m = self.meta

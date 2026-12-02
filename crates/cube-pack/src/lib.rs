@@ -537,6 +537,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy,
         level: opt.level.clone(),
+        precision: None,
         source: Source { repo: opt.repo.clone(), packer: format!("cube-pack {}", env!("CARGO_PKG_VERSION")), converted_from: None },
         tensors,
     };
@@ -760,6 +761,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy: false,
         level: None,
+        precision: None,
         source: Source { repo: opt.repo.clone(), packer: format!("cube-pack {}", env!("CARGO_PKG_VERSION")), converted_from: None },
         tensors: vec![],
     };
@@ -851,6 +853,8 @@ pub fn relevel(src: &Path, out: &Path, level: &str, log: &dyn Fn(&str)) -> Resul
             .enumerate()
             .map(|(k, b)| -> Result<(Vec<u8>, Option<(usize, QuantRef)>)> {
                 let ti = at.get(&(i, k)).copied();
+                let lossless_blob = matches!(b.get(0..4), Some(x) if x != b"MXF4" && x != b"MXF2" && x != b"F32 " && x != cube_vault::quant::MAGIC);
+                ensure!(ti.is_some() || !lossless_blob, "stream {i} sub-blob {k}: not in the vault's tensor table, refusing to guess what it is");
                 let stem = ti.and_then(|ti| layer_re.captures(&m.tensors[ti].name).map(|c| stem(&c["rest"])));
                 let lossless = matches!(b.get(0..4), Some(x) if x != b"MXF4" && x != b"MXF2" && x != b"F32 " && x != cube_vault::quant::MAGIC);
                 let qb = if lossless { level_bits_for(Some(bits), kind, stem.as_deref()) } else { None };
@@ -886,9 +890,11 @@ pub fn relevel(src: &Path, out: &Path, level: &str, log: &dyn Fn(&str)) -> Resul
         log(&format!("stream {}/{n}", i + 1));
     }
     let (sinfo, raw, stored) = w.finish()?;
+    ensure!(tensors.iter().any(|t| t.quant.is_some()), "no matrix was quantized: nothing to make a level of");
     let mut meta = m.clone();
     meta.lossy = true;
     meta.level = Some(level.to_string());
+    meta.precision = None;
     meta.tensors = tensors;
     let files: Vec<([u8; 4], Vec<u8>)> = v.manifest.files.clone();
     let man = Manifest { flags: 0, meta, streams: sinfo, resident: v.manifest.resident.clone(), rope_inv: v.manifest.rope_inv.clone(), files, data: None };

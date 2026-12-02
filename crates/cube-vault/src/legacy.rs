@@ -177,6 +177,7 @@ pub fn read_idx(dir: &Path) -> Result<Legacy> {
         lm_head_stream: if tie { layers } else { layers + 1 },
         lossy: false,
         level: None,
+        precision: None,
         source: Source { repo: None, packer: format!("legacy WVAULT {ver}"), converted_from: Some(ver) },
         tensors: Vec::new(),
     };
