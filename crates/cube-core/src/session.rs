@@ -682,7 +682,7 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
     let auto = choice == "auto";
     let gpu = if cfg.str("mode") == "cpu" && auto { None } else { cube_gpu::gpu() };
     let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
-    let on_gpu = |v: &Vault| gpu.is_some() && cube_gpu::vram_needed(v, o.ctx, None) + 600_000_000 < free;
+    let on_gpu = |v: &Vault| gpu.is_some() && v.meta().level.is_none() && cube_gpu::vram_needed(v, o.ctx, None) + 600_000_000 < free;
     let dv = if auto {
         if !streams || tm.arch != Arch::Dense || gpu.is_none() {
             return Ok(None);

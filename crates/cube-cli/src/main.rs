@@ -459,7 +459,9 @@ fn spec(a: &[String]) -> Result<()> {
         Some(f) => Some(std::sync::Arc::new(cube_engine::patch::Patches::load(std::path::Path::new(&f), dvault.meta())?)),
         None => None,
     };
-    let mut d: Box<dyn Backend> = match cube_gpu::gpu().filter(|_| !flag("--draft-cpu")) {
+    // a size-level draft runs on the CPU (no GPU kernels for levels until P4)
+    let level_draft = dvault.meta().level.is_some();
+    let mut d: Box<dyn Backend> = match cube_gpu::gpu().filter(|_| !flag("--draft-cpu") && !level_draft) {
         Some(g) => {
             let mut x = cube_gpu::GpuDense::open(&dvault, ctx, None)?;
             if let Some(p) = &dpatch {
@@ -473,7 +475,7 @@ fn spec(a: &[String]) -> Result<()> {
             if let Some(p) = dpatch {
                 x.attach_patches(p);
             }
-            println!("draft on the CPU");
+            println!("draft on the CPU{}", if level_draft { " (size level)" } else { "" });
             Box::new(x)
         }
     };
