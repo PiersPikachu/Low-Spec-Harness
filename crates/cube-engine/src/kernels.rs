@@ -14,6 +14,17 @@ use cube_vault::rans4::Rans4;
 use cube_vault::Codec;
 use rayon::prelude::*;
 
+/// `out[t] = dot8(w, x[t*cols..])` for n tokens; bit-identical to n dot8 calls (blocked over tokens with AVX2).
+#[inline]
+pub fn dot8_n(w: &[f32], x: &[f32], cols: usize, n: usize, out: &mut [f32]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    return crate::simd::dot8_n(w, x, cols, n, out);
+    #[allow(unreachable_code)]
+    for t in 0..n {
+        out[t] = dot8_scalar(w, &x[t * cols..t * cols + w.len()]);
+    }
+}
+
 /// 8-lane dot product in the C engine's order.
 #[inline]
 pub fn dot8(w: &[f32], x: &[f32]) -> f32 {
@@ -376,9 +387,7 @@ impl<'a> Mat<'a> {
                             }
                             #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
                             assemble_huff(eb, cap, h.sm_row(r), w);
-                            for t in 0..n {
-                                o[t] = dot8(w, &x[t * cols..(t + 1) * cols]);
-                            }
+                            dot8_n(w, x, cols, n, o);
                         },
                     );
                 }
@@ -408,9 +417,7 @@ impl<'a> Mat<'a> {
                                 for j in 0..cols {
                                     w[j] = bf16_to_f32_parts(er[j], sm[j]);
                                 }
-                                for t in 0..n {
-                                    o[i * n + t] = dot8(w, &x[t * cols..(t + 1) * cols]);
-                                }
+                                dot8_n(w, x, cols, n, &mut o[i * n..(i + 1) * n]);
                             }
                         },
                     );
@@ -424,9 +431,7 @@ impl<'a> Mat<'a> {
                         || vec![0f32; w_len],
                         |w, (r, o)| {
                             q.row(r, w);
-                            for t in 0..n {
-                                o[t] = dot8(&w[..cols], &x[t * cols..(t + 1) * cols]);
-                            }
+                            dot8_n(&w[..cols], x, cols, n, o);
                         },
                     );
                 }
@@ -637,6 +642,34 @@ mod tests {
         for s in 0..=255u8 {
             let want = 0.5f64 * 2f64.powi(s as i32 - 127);
             assert_eq!(ldexp_half(s) as f64, want, "s={s}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dot8_n_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_equals_per_token_bit_for_bit() {
+        let mut s = 99u64;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.0
+        };
+        for &cols in &[1usize, 7, 8, 9, 63, 64, 1000, 5120] {
+            for &n in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 25] {
+                let w: Vec<f32> = (0..cols).map(|_| r()).collect();
+                let x: Vec<f32> = (0..n * cols).map(|_| r()).collect();
+                let mut out = vec![0f32; n];
+                dot8_n(&w, &x, cols, n, &mut out);
+                for t in 0..n {
+                    let one = dot8(&w, &x[t * cols..(t + 1) * cols]);
+                    assert_eq!(out[t].to_bits(), one.to_bits(), "cols {cols} n {n} token {t}");
+                }
+            }
         }
     }
 }

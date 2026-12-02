@@ -40,6 +40,53 @@ mod imp {
         }
     }
 
+    /// `out[t] = dot8(w, x[t*cols..])` for B tokens at once: the weights are loaded once per 8 lanes and each token keeps
+    /// its own accumulator (B independent add chains instead of one), with exactly dot8's per-token operation order.
+    #[inline(always)]
+    unsafe fn dot8_block<const B: usize>(w: &[f32], x: &[f32], cols: usize, out: &mut [f32]) {
+        let n = w.len();
+        let mut acc = [_mm256_setzero_ps(); B];
+        let mut j = 0;
+        while j + 8 <= n {
+            let wv = _mm256_loadu_ps(w.as_ptr().add(j));
+            for t in 0..B {
+                acc[t] = _mm256_add_ps(acc[t], _mm256_mul_ps(wv, _mm256_loadu_ps(x.as_ptr().add(t * cols + j))));
+            }
+            j += 8;
+        }
+        for t in 0..B {
+            let mut a = hsum_tree(acc[t]);
+            for jj in j..n {
+                a[0] += w[jj] * x[t * cols + jj];
+            }
+            out[t] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+        }
+    }
+
+    /// `out[t] = dot8(w, x[t*cols..t*cols+w.len()])` for t in 0..n, bit-identical to calling dot8 n times
+    pub fn dot8_n(w: &[f32], x: &[f32], cols: usize, n: usize, out: &mut [f32]) {
+        assert!(n == 0 || x.len() >= (n - 1) * cols + w.len());
+        assert!(out.len() >= n);
+        let mut t = 0;
+        unsafe {
+            while t + 8 <= n {
+                dot8_block::<8>(w, &x[t * cols..], cols, &mut out[t..]);
+                t += 8;
+            }
+            if t + 4 <= n {
+                dot8_block::<4>(w, &x[t * cols..], cols, &mut out[t..]);
+                t += 4;
+            }
+            if t + 2 <= n {
+                dot8_block::<2>(w, &x[t * cols..], cols, &mut out[t..]);
+                t += 2;
+            }
+            if t < n {
+                dot8_block::<1>(w, &x[t * cols..], cols, &mut out[t..]);
+            }
+        }
+    }
+
     /// 8 bf16 weights from 8 exponent bytes and 8 sign+mantissa bytes
     #[inline(always)]
     unsafe fn asm8(e8: __m128i, sm: *const u8) -> __m256 {
