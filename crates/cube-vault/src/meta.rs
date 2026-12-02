@@ -71,8 +71,27 @@ pub struct Moe {
     pub inter: usize,
     /// renormalise the top-k weights (Qwen3-MoE `norm_topk_prob`)
     pub norm_topk: bool,
-    /// index of the first expert stream; expert (l, e) is stream `expert_stream0 + l * experts + e`
+    /// index of the first expert stream; expert (l, e) is stream `expert_stream0 + slot(l) * experts + e`
     pub expert_stream0: usize,
+    /// layers with a dense MLP instead of experts (Qwen3-MoE `decoder_sparse_step` > 1 / `mlp_only_layers`); empty = all
+    /// layers are MoE. A dense layer's stream holds gate/up/down (size `ModelMeta::inter`) where a MoE layer has the router.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dense_layers: Vec<usize>,
+}
+
+impl Moe {
+    /// layer `l` has experts
+    pub fn sparse(&self, l: usize) -> bool {
+        !self.dense_layers.contains(&l)
+    }
+    /// index of layer `l` among the MoE layers (None for a dense layer)
+    pub fn slot(&self, l: usize) -> Option<usize> {
+        self.sparse(l).then(|| l - self.dense_layers.iter().filter(|&&d| d < l).count())
+    }
+    /// number of expert streams = MoE layers x experts
+    pub fn n_experts_total(&self, layers: usize) -> usize {
+        (layers - self.dense_layers.iter().filter(|&&d| d < layers).count()) * self.experts
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -147,7 +166,7 @@ pub struct TensorRef {
 
 impl ModelMeta {
     pub fn expert_stream(&self, layer: usize, expert: usize) -> Option<usize> {
-        self.moe.as_ref().map(|m| m.expert_stream0 + layer * m.experts + expert)
+        self.moe.as_ref().and_then(|m| m.slot(layer).map(|s| m.expert_stream0 + s * m.experts + expert))
     }
     /// f32 count of `RESI`: per-layer vectors then the final norm
     pub fn resident_len(&self) -> usize {

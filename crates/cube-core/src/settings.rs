@@ -67,7 +67,7 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
     let (cap, fits) = if let Some(mo) = m.moe.as_ref() {
         // MoE: the context gets the RAM left after the expert cache can hold every expert the VRAM tier cannot
         // (Session sizes the cache as (free RAM - 1.5 GB - KV) x 0.8 - pinned attention)
-        let nx = m.layers * mo.experts;
+        let nx = mo.n_experts_total(m.layers);
         let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(1).max(1) as f64;
         let gpu = gptoss && cube_gpu::gpu().is_some();
         let vfree = if gpu { cube_gpu::vram().map_or(0.0, |x| x.0 as f64) } else { 0.0 };
@@ -111,7 +111,7 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
         per_tok * cap as f64 / 1e9
     ));
     if moe && !fits {
-        notes.push(format!("Not every expert fits in RAM + VRAM even at the minimum context, so some are read from the SSD: every GB given to the context removes ~{:.0} cached experts. Raise Context only if you need it.", 0.8 * (m.layers * m.moe.as_ref().map_or(1, |x| x.experts)) as f64 / ex_gb.max(1e-9)));
+        notes.push(format!("Not every expert fits in RAM + VRAM even at the minimum context, so some are read from the SSD: every GB given to the context removes ~{:.0} cached experts. Raise Context only if you need it.", 0.8 * m.moe.as_ref().map_or(m.layers, |x| x.n_experts_total(m.layers)) as f64 / ex_gb.max(1e-9)));
     } else if moe {
         notes.push("The context is as long as RAM allows while every expert stays cached (RAM + VRAM); a longer context evicts experts and slows decoding.".into());
     }

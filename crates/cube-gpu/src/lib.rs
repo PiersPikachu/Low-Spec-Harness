@@ -665,7 +665,7 @@ impl GpuExperts {
         ensure!(m.arch == Arch::Gptoss, "the VRAM expert tier is for gpt-oss vaults");
         let mo = m.moe.as_ref().context("no MoE metadata")?;
         let go = m.gptoss.as_ref().context("no gpt-oss metadata")?;
-        let nx = m.layers * mo.experts;
+        let nx = mo.n_experts_total(m.layers);
         let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(0);
         let stride = (xsz + 255) & !255;
         let mmax = 128usize;
@@ -814,7 +814,7 @@ impl GpuQwenExperts {
         let m = v.meta();
         ensure!(m.arch == Arch::QwenMoe, "GpuQwenExperts is for Qwen3-MoE vaults");
         let mo = m.moe.as_ref().context("no MoE metadata")?;
-        let nx = m.layers * mo.experts;
+        let nx = mo.n_experts_total(m.layers);
         let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(0);
         let tabs_at = (xsz + 255) & !255;
         let stride = tabs_at + 3 * TAB_MAX;

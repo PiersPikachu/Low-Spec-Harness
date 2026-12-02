@@ -85,8 +85,8 @@ def per_token(streams, info):
     exp = [x[3] for x in streams if x[0] == 'expert']
     moe = info.get('moe') or {}
     if exp and moe.get('top_k'):
-        L = info['layers']
-        active = moe['top_k'] * (sum(exp) / len(exp)) * L     # top_k mean-size experts per layer
+        L = info['layers'] - len(moe.get('dense_layers') or [])   # MoE layers only (mixed models have dense ones)
+        active = moe['top_k'] * (sum(exp) / len(exp)) * L     # top_k mean-size experts per MoE layer
     else:
         active = 0
     return {'layer_bytes': layer, 'lm_head_bytes': head, 'embed_bytes': embed, 'expert_bytes': sum(exp),

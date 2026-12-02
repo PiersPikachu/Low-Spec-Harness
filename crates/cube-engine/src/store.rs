@@ -329,6 +329,8 @@ pub struct ExpertCache {
     io: Io,
     s0: usize,
     ne: usize,
+    /// index of each layer among the MoE layers (None: dense layer, no experts)
+    slots: Vec<Option<usize>>,
     entries: Vec<StreamEntry>,
     cap: usize,
     map: HashMap<usize, (Blob, u64)>,
@@ -346,7 +348,7 @@ pub struct ExpertCache {
 
 impl ExpertCache {
     pub fn new(v: &Vault, mo: &Moe, layers: usize, budget: f64, io: Io) -> ExpertCache {
-        let nx = layers * mo.experts;
+        let nx = mo.n_experts_total(layers);
         let entries: Vec<StreamEntry> = (0..nx).map(|i| *v.stream(mo.expert_stream0 + i)).collect();
         let xsz = entries.iter().map(|e| e.padded).max().unwrap_or(1).max(1);
         let cap = ((budget / xsz as f64) as usize).max(mo.top_k).min(nx);
@@ -356,6 +358,7 @@ impl ExpertCache {
             io,
             s0: mo.expert_stream0,
             ne: mo.experts,
+            slots: (0..layers).map(|l| mo.slot(l)).collect(),
             entries,
             cap,
             map: HashMap::new(),
@@ -378,7 +381,7 @@ impl ExpertCache {
 
     fn start_prefetch(&mut self, l: usize, ids: &[usize]) {
         for &e in ids {
-            let k = l * self.ne + e;
+            let k = self.key(l, e);
             if self.map.contains_key(&k) || self.pending.contains_key(&k) || self.dev.as_ref().map_or(false, |d| d.contains(k)) {
                 continue;
             }
@@ -406,8 +409,9 @@ impl ExpertCache {
         self.s0
     }
 
+    /// cache key of expert e of layer l (= its index among the expert streams); l must be a MoE layer
     pub fn key(&self, l: usize, e: usize) -> usize {
-        l * self.ne + e
+        self.slots[l].expect("expert of a dense layer") * self.ne + e
     }
 
     /// The experts `ids` of layer `l`: `Some(blob)` in RAM (misses are read in parallel), `None` = held by the device tier.
@@ -415,7 +419,7 @@ impl ExpertCache {
     pub fn get_many(&mut self, _v: &Vault, l: usize, ids: &[usize], t: &mut Timing) -> Result<Vec<Option<Blob>>> {
         self.tick += 1;
         let stamp = self.tick;
-        let keys: Vec<usize> = ids.iter().map(|&e| l * self.ne + e).collect();
+        let keys: Vec<usize> = ids.iter().map(|&e| self.key(l, e)).collect();
         let on_dev = |k: &usize, s: &Self| !s.map.contains_key(k) && s.dev.as_ref().map_or(false, |d| d.contains(*k));
         if let Some(d) = self.dev.as_mut() {
             d.protect(&keys);
@@ -458,7 +462,7 @@ impl ExpertCache {
             fresh.insert(k, Arc::new(b));
         }
         // this layer's prefetches: used ones join the fresh reads, mispredicted ones go into RAM after them (oldest)
-        let mine: Vec<usize> = self.pending.keys().copied().filter(|k| k / self.ne == l).collect();
+        let mine: Vec<usize> = self.pending.keys().copied().filter(|k| Some(k / self.ne) == self.slots[l]).collect();
         let mut extra: Vec<(usize, Blob)> = Vec::new();
         if !mine.is_empty() {
             let tw = Instant::now();

@@ -464,10 +464,14 @@ class Vault:
                 ['self_attn.q_proj', 'self_attn.k_proj', 'self_attn.v_proj', 'self_attn.o_proj', 'mlp.gate_proj',
                  'mlp.up_proj', 'mlp.down_proj'])
         codec = m.get('codec', 'huff4')
+        dense_l = set((m.get('moe') or {}).get('dense_layers') or [])
+        dense_mats = ['self_attn.q_proj', 'self_attn.k_proj', 'self_attn.v_proj', 'self_attn.o_proj',
+                      'mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj']
         for l in range(nl):
             nsub = self.stream_nsub(l)
             for k in range(nsub):
-                out.append(dict(name=f'model.layers.{l}.{mats[k]}.weight', shape=None, src_dtype='BF16',
+                nm = (dense_mats if l in dense_l else mats)[k]
+                out.append(dict(name=f'model.layers.{l}.{nm}.weight', shape=None, src_dtype='BF16',
                                 store=codec, stream=l, sub=k))
         out.append(dict(name='model.embed_tokens.weight', shape=None, src_dtype='BF16', store=codec,
                         stream=m['embed_stream'], sub=0))
@@ -503,9 +507,9 @@ class Vault:
                         out.append(dict(name=p + '_bias', shape=None, src_dtype='BF16', store='f32_experts',
                                         layer=l, sub=s_bi))
             else:
-                for l in range(nl):
+                for slot, l in enumerate(x for x in range(nl) if x not in dense_l):
                     for e in range(ne):
-                        s = mo['expert_stream0'] + l * ne + e
+                        s = mo['expert_stream0'] + slot * ne + e
                         for k, nm in enumerate(('gate_proj', 'up_proj', 'down_proj')):
                             out.append(dict(name=f'model.layers.{l}.mlp.experts.{e}.{nm}.weight', shape=None,
                                             src_dtype='BF16', store=codec, stream=s, sub=k))

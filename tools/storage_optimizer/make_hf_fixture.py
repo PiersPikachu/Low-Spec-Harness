@@ -5,6 +5,7 @@ dtypes, filled with seeded random values (weights ~ N(0, 0.02) rounded to bf16, 
   qwen2_bias          Qwen2ForCausalLM, q/k/v biases, untied lm_head
   qwen3_tied          Qwen3ForCausalLM, q_norm/k_norm, lm_head present and byte-identical to the embedding
   qwen3_moe           Qwen3MoeForCausalLM, every layer sparse (router + per-expert gate/up/down)
+  qwen3_moe_mixed     Qwen3MoeForCausalLM, 4 layers, layers 0 and 2 dense (mlp_only_layers): mixed dense/MoE
   gpt_oss             GptOssForCausalLM, MXFP4 experts (U8 blocks/scales, some rows with wide scale ranges),
                       attention biases and sinks, sliding/full layers, YaRN rope"""
 import json
@@ -66,12 +67,21 @@ def dense(name, arch, mtype, seed, *, tie, bias=False, qk_norm=False, head_lm=Fa
     return name, cfg, t
 
 
-def qwen3_moe(seed):
+def qwen3_moe(seed, layers=L, mlp_only=()):
     rng, bf16, norm = gen(seed)
     nh, nkv, hd, E, mi = 4, 2, 16, 8, 32
     t = {'model.embed_tokens.weight': bf16(V, H), 'model.norm.weight': norm(H), 'lm_head.weight': bf16(V, H)}
-    for l in range(L):
+    for l in range(layers):
         p = f'model.layers.{l}.'
+        if l in mlp_only:                                   # dense layer inside the MoE model
+            for k, v in (('input_layernorm.weight', norm(H)), ('post_attention_layernorm.weight', norm(H)),
+                         ('self_attn.q_norm.weight', norm(hd)), ('self_attn.k_norm.weight', norm(hd)),
+                         ('self_attn.q_proj.weight', bf16(nh * hd, H)), ('self_attn.k_proj.weight', bf16(nkv * hd, H)),
+                         ('self_attn.v_proj.weight', bf16(nkv * hd, H)), ('self_attn.o_proj.weight', bf16(H, nh * hd)),
+                         ('mlp.gate_proj.weight', bf16(128, H)), ('mlp.up_proj.weight', bf16(128, H)),
+                         ('mlp.down_proj.weight', bf16(H, 128))):
+                t[p + k] = v
+            continue
         for k, v in (('input_layernorm.weight', norm(H)), ('post_attention_layernorm.weight', norm(H)),
                      ('self_attn.q_norm.weight', norm(hd)), ('self_attn.k_norm.weight', norm(hd)),
                      ('self_attn.q_proj.weight', bf16(nh * hd, H)), ('self_attn.k_proj.weight', bf16(nkv * hd, H)),
@@ -84,10 +94,10 @@ def qwen3_moe(seed):
             t[f'{p}mlp.experts.{e}.down_proj.weight'] = bf16(H, mi)
     cfg = dict(architectures=['Qwen3MoeForCausalLM'], model_type='qwen3_moe', hidden_size=H, intermediate_size=128,
                moe_intermediate_size=mi, num_experts=E, num_experts_per_tok=2, norm_topk_prob=True,
-               decoder_sparse_step=1, mlp_only_layers=[], num_hidden_layers=L, num_attention_heads=nh,
+               decoder_sparse_step=1, mlp_only_layers=list(mlp_only), num_hidden_layers=layers, num_attention_heads=nh,
                num_key_value_heads=nkv, head_dim=hd, vocab_size=V, rms_norm_eps=1e-6, rope_theta=1e6,
                tie_word_embeddings=False, hidden_act='silu', eos_token_id=2, torch_dtype='bfloat16')
-    return 'qwen3_moe', cfg, t
+    return ('qwen3_moe_mixed' if mlp_only else 'qwen3_moe'), cfg, t
 
 
 def gpt_oss(seed):
@@ -126,6 +136,7 @@ FIXTURES = [lambda: dense('llama_tied_f32norm', 'LlamaForCausalLM', 'llama', 1, 
             lambda: dense('qwen2_bias', 'Qwen2ForCausalLM', 'qwen2', 2, tie=False, bias=True),
             lambda: dense('qwen3_tied', 'Qwen3ForCausalLM', 'qwen3', 3, tie=True, qk_norm=True, head_lm=True),
             lambda: qwen3_moe(4),
+            lambda: qwen3_moe(6, layers=4, mlp_only=(0, 2)),
             lambda: gpt_oss(5)]
 
 

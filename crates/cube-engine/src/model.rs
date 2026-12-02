@@ -489,10 +489,12 @@ impl Engine {
                 ec.prefetch(l + 1, &ids);
             }
         }
+        // a mixed MoE model (dense_layers) runs its dense layers through the dense MLP below
+        let sparse = m.moe.as_ref().map_or(false, |mo| mo.sparse(l));
         match m.arch {
             Arch::Gptoss => self.gptoss_moe(l, subs[4], &rl, &xn, h, n),
-            Arch::QwenMoe => self.qwen_moe(l, subs[4], &xn, h, n),
-            Arch::Dense => {
+            Arch::QwenMoe if sparse => self.qwen_moe(l, subs[4], &xn, h, n),
+            Arch::QwenMoe | Arch::Dense => {
                 let inter = m.inter;
                 let (bg, bu, bd) = (sl(lr.bg, inter), sl(lr.bu, inter), sl(lr.bd, hid));
                 let (mut g, mut u) = (vec![0f32; n * inter], vec![0f32; n * inter]);
@@ -564,6 +566,9 @@ impl Engine {
     /// Only timing changes: the bytes are the vault's. Needs layer l+1 pinned (its router).
     fn predict_next(&self, l: usize, h: &[f32], n: usize) -> Vec<usize> {
         let m = &self.m;
+        if !m.moe.as_ref().map_or(false, |mo| mo.sparse(l + 1)) {
+            return vec![]; // layer l+1 is dense: no router, no experts
+        }
         let Some(blob) = self.store.pinned_blob(l + 1) else { return vec![] };
         let Ok(subs) = stream::sub_blobs(&blob) else { return vec![] };
         let Some(router) = subs.get(4) else { return vec![] };

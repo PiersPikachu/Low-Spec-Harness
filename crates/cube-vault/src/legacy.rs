@@ -121,6 +121,7 @@ pub fn read_idx(dir: &Path) -> Result<Legacy> {
             inter: req("moe_inter")?,
             norm_topk: gi("norm_topk").unwrap_or(0) == 1,
             expert_stream0: req("expert_stream0")?,
+            dense_layers: Vec::new(),
         })
     } else {
         None

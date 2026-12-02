@@ -239,7 +239,9 @@ fn rope_of(tc: &Value) -> Result<Rope> {
 }
 
 /// Resident offsets of one dense/MoE layer, with the checks of `engine_u_layout` / `engine_moe_layout`.
-fn layer_layout(streams: &[PStream], nl: usize, res: &[String], ck: &Checkpoint, moe: bool, dims: (usize, usize, usize, usize, usize)) -> Result<LayerResident> {
+/// `sparse[l]`: layer l has experts (router in its stream) instead of a dense gate/up/down MLP.
+fn layer_layout(streams: &[PStream], nl: usize, res: &[String], ck: &Checkpoint, sparse: &[bool], dims: (usize, usize, usize, usize, usize)) -> Result<LayerResident> {
+    let moe = sparse.iter().any(|&x| x);
     let (hid, hd, nh, nkv, inter) = dims;
     let role_of = |rest: &str| -> Option<&'static str> {
         Some(match rest {
@@ -267,7 +269,7 @@ fn layer_layout(streams: &[PStream], nl: usize, res: &[String], ck: &Checkpoint,
     let mut layout: Option<(Vec<(&'static str, usize)>, usize)> = None;
     let mut in_layers: HashSet<&String> = HashSet::new();
     for (li, s) in streams.iter().take(nl).enumerate() {
-        let want_stems: Vec<&str> = if moe {
+        let want_stems: Vec<&str> = if sparse[li] {
             vec!["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate"]
         } else {
             KNOWN_MAT.to_vec()
@@ -390,19 +392,31 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         }
     }
     let moe = streams.iter().any(|s| s.kind == "expert");
+    // which layers have experts; checked against the config's rule below (Qwen3-MoE: decoder_sparse_step, mlp_only_layers)
+    let sparse: Vec<bool> = (0..nl).map(|l| streams.iter().any(|s| s.kind == "expert" && s.layer == Some(l))).collect();
     let act = tc.get("hidden_act").and_then(|x| x.as_str()).unwrap_or("silu");
     ensure!(act == "silu" || act == "swish", "activation {act}: the engine has SiLU only");
     ensure!(!tc.get("use_sliding_window").and_then(|x| x.as_bool()).unwrap_or(false), "sliding-window attention is not supported for this architecture");
     let prf = as_f64(&tc, "partial_rotary_factor").unwrap_or(1.0);
     ensure!(prf == 1.0, "partial rotary embeddings are not supported");
     let inter = g("intermediate_size").unwrap_or(0);
-    let lr = layer_layout(&streams, nl, &res_names, &ck, moe, (hid, hd, heads, kv, inter))?;
+    let lr = layer_layout(&streams, nl, &res_names, &ck, &sparse, (hid, hd, heads, kv, inter))?;
     let ne = streams.iter().filter(|s| s.kind != "expert").count();
     let n_ex = streams.len() - ne;
     let moe_meta = if moe {
         let e = g("num_experts").or_else(|| g("num_local_experts")).context("num_experts")?;
-        ensure!(n_ex == nl * e, "{n_ex} expert streams, expected {nl} x {e}");
-        ensure!(tc.get("mlp_only_layers").and_then(|x| x.as_array()).map_or(true, |a| a.is_empty()) && g("decoder_sparse_step").unwrap_or(1) == 1, "mixed dense/MoE layers are not supported");
+        let n_sparse = sparse.iter().filter(|&&x| x).count();
+        ensure!(n_ex == n_sparse * e, "{n_ex} expert streams, expected {n_sparse} MoE layers x {e}");
+        let only: Vec<usize> = tc.get("mlp_only_layers").and_then(|x| x.as_array()).map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect());
+        let step = g("decoder_sparse_step").unwrap_or(1).max(1);
+        for l in 0..nl {
+            let want = !only.contains(&l) && (l + 1) % step == 0;
+            ensure!(sparse[l] == want, "layer {l}: the checkpoint has {} but the config (decoder_sparse_step {step}, mlp_only_layers {only:?}) says {}", if sparse[l] { "experts" } else { "a dense MLP" }, if want { "experts" } else { "dense" });
+        }
+        if n_sparse < nl {
+            ensure!(inter > 0, "dense layers in a MoE model need intermediate_size");
+            log(&format!("mixed MoE: {} dense layers, {n_sparse} MoE layers", nl - n_sparse));
+        }
         ensure!(g("shared_expert_intermediate_size").unwrap_or(0) == 0, "shared experts are not supported");
         Some(Moe {
             experts: e,
@@ -410,6 +424,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
             inter: g("moe_intermediate_size").context("moe_intermediate_size")?,
             norm_topk: tc.get("norm_topk_prob").and_then(|x| x.as_bool()).unwrap_or(false),
             expert_stream0: ne,
+            dense_layers: (0..nl).filter(|&l| !sparse[l]).collect(),
         })
     } else {
         None
@@ -475,7 +490,8 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         arch: if moe { Arch::QwenMoe } else { Arch::Dense },
         codec: opt.codec,
         hidden: hid,
-        inter: if moe { moe_meta.as_ref().unwrap().inter } else { inter },
+        // all-MoE vaults keep the expert size here (as before); a mixed model needs the dense layers' MLP size
+        inter: if moe && sparse.iter().all(|&x| x) { moe_meta.as_ref().unwrap().inter } else { inter },
         layers: nl,
         heads,
         kv_heads: kv,
@@ -651,7 +667,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
             router_bias: Some(bo + hid + nh),
             ..Default::default()
         },
-        moe: Some(Moe { experts: ne, top_k: k, inter, norm_topk: false, expert_stream0: e0 }),
+        moe: Some(Moe { experts: ne, top_k: k, inter, norm_topk: false, expert_stream0: e0, dense_layers: vec![] }),
         gptoss: Some(Gptoss {
             sliding_window: as_usize(c, "sliding_window").unwrap_or(0),
             layer_sliding: ls,
