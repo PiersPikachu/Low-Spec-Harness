@@ -60,7 +60,14 @@ def reference(hf, prompts, gen):
     import torch
     from transformers import AutoModelForCausalLM
     torch.manual_seed(0)
-    m = AutoModelForCausalLM.from_pretrained(hf, torch_dtype=torch.float32)
+    import json
+    import os
+    kw = {}
+    q = json.load(open(os.path.join(hf, 'config.json'))).get('quantization_config') or {}
+    if q.get('quant_method') == 'mxfp4':                     # gpt-oss as released: dequantize the MXFP4 experts exactly
+        from transformers import Mxfp4Config
+        kw['quantization_config'] = Mxfp4Config(dequantize=True)
+    m = AutoModelForCausalLM.from_pretrained(hf, dtype=torch.float32, **kw)
     m.eval()
     logits, toks = [], []
     with torch.no_grad():

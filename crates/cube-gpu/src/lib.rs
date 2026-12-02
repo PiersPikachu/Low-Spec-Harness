@@ -665,6 +665,7 @@ impl GpuExperts {
         ensure!(m.arch == Arch::Gptoss, "the VRAM expert tier is for gpt-oss vaults");
         let mo = m.moe.as_ref().context("no MoE metadata")?;
         let go = m.gptoss.as_ref().context("no gpt-oss metadata")?;
+        ensure!(!go.bf16_experts, "the VRAM expert tier runs MXFP4 gpt-oss experts; this vault's experts are bf16");
         let nx = mo.n_experts_total(m.layers);
         let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(0);
         let stride = (xsz + 255) & !255;
@@ -1002,6 +1003,8 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
         let d = GpuQwenExperts::open(&e.vault, b)?;
         parts.push(d.describe_short());
         e.attach_expert_device(Box::new(d));
+    } else if e.m.gptoss.as_ref().map_or(false, |g| g.bf16_experts) {
+        parts.push("no expert tier (bf16 gpt-oss experts: RAM cache only)".into());
     } else {
         let d = GpuExperts::open(&e.vault, b)?;
         parts.push(d.describe_short());

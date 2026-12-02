@@ -735,7 +735,7 @@ impl Engine {
                 xs[i * hid..(i + 1) * hid].copy_from_slice(&xn[r * hid..(r + 1) * hid]);
             }
             let mut d = vec![0f32; mm * hid];
-            gptoss_expert(blob, &xs, mm, hid, inter, lim, al, &mut d)?;
+            gptoss_expert(m.codec, blob, &xs, mm, hid, inter, lim, al, &mut d)?;
             dall.push(d);
         }
         let mut o = vec![0f32; n * hid];
@@ -777,11 +777,22 @@ pub fn qwen_expert(codec: Codec, blob: &[u8], xs: &[f32], mm: usize, hid: usize,
 
 /// One gpt-oss expert on the CPU: `out` (m x hid) = down(clamped SwiGLU(gate_up(xs) + b_gu)) + b_down.
 #[allow(clippy::too_many_arguments)]
-pub fn gptoss_expert(blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usize, lim: f32, al: f32, d: &mut [f32]) -> Result<()> {
+/// The two matrices are MXFP4 (as released) or bf16 in `codec` (`Gptoss::bf16_experts`), told apart by the blob's magic.
+pub fn gptoss_expert(codec: Codec, blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usize, lim: f32, al: f32, d: &mut [f32]) -> Result<()> {
+    fn mk(codec: Codec, b: &[u8]) -> Result<Mat<'_>> {
+        Ok(if b.len() >= 4 && (&b[0..4] == b"MXF4" || &b[0..4] == b"MXF2") {
+            Mat::Mxf(mxf::Mxf::parse(b)?)
+        } else {
+            match codec {
+                Codec::Huff4 => Mat::Huff(cube_vault::huff4::Huff4::parse(b)?),
+                Codec::Rans4 => Mat::Rans(cube_vault::rans4::Rans4::parse(b)?),
+            }
+        })
+    }
     let subs = stream::sub_blobs(blob)?;
     let bgu = mxf::f32_view(subs[1])?;
     let bd = mxf::f32_view(subs[3])?;
-    let gu_m = Mat::Mxf(mxf::Mxf::parse(subs[0])?);
+    let gu_m = mk(codec, subs[0])?;
     let mut gu = vec![0f32; mm * 2 * inter];
     gu_m.mv(xs, &mut gu, mm);
     let mut a = vec![0f32; mm * inter];
@@ -801,7 +812,7 @@ pub fn gptoss_expert(blob: &[u8], xs: &[f32], mm: usize, hid: usize, inter: usiz
             a[i * inter + j] = (up + 1.0f32) * (gt / (1.0f32 + (-al * gt).exp()));
         }
     }
-    Mat::Mxf(mxf::Mxf::parse(subs[2])?).mv(&a, d, mm);
+    mk(codec, subs[2])?.mv(&a, d, mm);
     for i in 0..mm {
         for kx in 0..hid {
             d[i * hid + kx] += bd[kx];
@@ -823,6 +834,7 @@ pub struct HostExperts {
     al: f32,
     /// Some(codec): Qwen3-MoE experts; None: gpt-oss
     qwen: Option<Codec>,
+    codec: Codec,
 }
 
 impl HostExperts {
@@ -832,7 +844,7 @@ impl HostExperts {
             Some(go) => (go.swiglu_limit as f32, go.swiglu_alpha as f32, None),
             None => (0.0, 0.0, Some(m.codec)),
         };
-        Ok(HostExperts { map: Default::default(), cap, protected: vec![], clock: 0, hid: m.hidden, inter: mo.inter, lim, al, qwen })
+        Ok(HostExperts { map: Default::default(), cap, protected: vec![], clock: 0, hid: m.hidden, inter: mo.inter, lim, al, qwen, codec: m.codec })
     }
 }
 
@@ -864,7 +876,7 @@ impl crate::store::ExpertDevice for HostExperts {
         let b = &self.map.get(&key).context("expert not held")?.0;
         match self.qwen {
             Some(c) => qwen_expert(c, b, xs, m, self.hid, self.inter, out),
-            None => gptoss_expert(b, xs, m, self.hid, self.inter, self.lim, self.al, out),
+            None => gptoss_expert(self.codec, b, xs, m, self.hid, self.inter, self.lim, self.al, out),
         }
     }
     fn capacity(&self) -> usize {

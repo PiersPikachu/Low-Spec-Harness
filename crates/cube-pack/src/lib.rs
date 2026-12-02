@@ -586,14 +586,64 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         }
         log(&format!("layer streams {}/{nl}", l + 1));
     }
-    for (n, role) in [("model.embed_tokens.weight", Role::Embed), ("lm_head.weight", Role::LmHead)] {
+    // tied checkpoints (tie_word_embeddings, no lm_head tensor) use the embedding as the output layer
+    let tie = c.get("tie_word_embeddings").and_then(|x| x.as_bool()).unwrap_or(false);
+    let has_head = ck.tensors.contains_key("lm_head.weight");
+    ensure!(has_head || tie, "no lm_head.weight and tie_word_embeddings is not set");
+    let mut outs = vec![("model.embed_tokens.weight", Role::Embed)];
+    if has_head {
+        outs.push(("lm_head.weight", Role::LmHead));
+    } else {
+        log("tie_word_embeddings: no lm_head.weight, the embedding is the output layer");
+    }
+    for (n, role) in outs {
         let (b, r) = huff(n)?;
         w.put(&[b], r, role, None, None)?;
     }
     let e0 = w.streams.len();
+    // experts as released (MXFP4: *_blocks / *_scales, U8) or dequantized (bf16 gate_up_proj [E, hid, 2*inter] and
+    // down_proj [E, inter, hid]); bf16 matrices are stored transposed to output-major, like the MXFP4 blocks
+    let bf16_experts = !ck.tensors.contains_key("model.layers.0.mlp.experts.gate_up_proj_blocks") && ck.tensors.contains_key("model.layers.0.mlp.experts.gate_up_proj");
+    if bf16_experts {
+        log("gpt-oss experts are bf16 (dequantized checkpoint): stored losslessly with the weight codec");
+    }
     for l in 0..nl {
         let p = format!("model.layers.{l}.mlp.experts.");
         let t = |s: &str| ck.get(&format!("{p}{s}"));
+        if bf16_experts {
+            let (gu, gbi, dn, dbi) = (t("gate_up_proj")?, t("gate_up_proj_bias")?, t("down_proj")?, t("down_proj_bias")?);
+            ensure!(gu.dtype == "BF16" && dn.dtype == "BF16", "bf16 expert tensors expected, found {} / {}", gu.dtype, dn.dtype);
+            ensure!(gu.shape == [ne, hid, 2 * inter] && dn.shape == [ne, inter, hid], "expert shapes {:?} / {:?}, expected [{ne}, {hid}, {}] / [{ne}, {inter}, {hid}]", gu.shape, dn.shape, 2 * inter);
+            let (guv, dnv) = (ck.bf16_bits(gu, false)?, ck.bf16_bits(dn, false)?);
+            let (gbias, dbias) = (ck.f32(gbi)?, ck.f32(dbi)?);
+            let tr = |src: &[u16], r: usize, cc: usize| -> Vec<u16> {
+                // src is r x cc row-major; out is cc x r
+                let mut o = vec![0u16; r * cc];
+                for i in 0..r {
+                    for j in 0..cc {
+                        o[j * r + i] = src[i * cc + j];
+                    }
+                }
+                o
+            };
+            let per = |e: usize| -> Result<(Vec<Vec<u8>>, u64)> {
+                let g = tr(&guv[e * hid * 2 * inter..(e + 1) * hid * 2 * inter], hid, 2 * inter);
+                let d = tr(&dnv[e * inter * hid..(e + 1) * inter * hid], inter, hid);
+                let subs = vec![
+                    encode(&g, 2 * inter, hid, opt.codec)?,
+                    mxf::f32_blob(&gbias[e * 2 * inter..(e + 1) * 2 * inter]),
+                    encode(&d, hid, inter, opt.codec)?,
+                    mxf::f32_blob(&dbias[e * hid..(e + 1) * hid]),
+                ];
+                Ok((subs, (2 * (g.len() + d.len())) as u64))
+            };
+            let all: Vec<(Vec<Vec<u8>>, u64)> = (0..ne).into_par_iter().map(per).collect::<Result<_>>()?;
+            for (e, (subs, raw)) in all.into_iter().enumerate() {
+                w.put(&subs, raw, Role::Expert, Some(l), Some(e))?;
+            }
+            log(&format!("expert layers {}/{nl}", l + 1));
+            continue;
+        }
         let (gb, gs, gbi, db, ds, dbi) = (t("gate_up_proj_blocks")?, t("gate_up_proj_scales")?, t("gate_up_proj_bias")?, t("down_proj_blocks")?, t("down_proj_scales")?, t("down_proj_bias")?);
         ensure!(gb.dtype == "U8" && gs.dtype == "U8" && db.dtype == "U8" && ds.dtype == "U8", "expert tensors are not MXFP4 (U8 blocks/scales)");
         let (gbv, gsv, dbv, dsv) = (ck.bytes(gb), ck.bytes(gs), ck.bytes(db), ck.bytes(ds));
@@ -651,7 +701,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         kv_heads: nkv,
         head_dim: hd,
         vocab: g("vocab_size")?,
-        tie_embeddings: false,
+        tie_embeddings: !has_head,
         eos,
         rms_eps: as_f64(c, "rms_norm_eps").unwrap_or(1e-5),
         rope: Rope::Table { scale: ascale },
@@ -673,9 +723,10 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
             layer_sliding: ls,
             swiglu_limit: as_f64(c, "swiglu_limit").unwrap_or(7.0),
             swiglu_alpha: 1.702,
+            bf16_experts,
         }),
         embed_stream: nl,
-        lm_head_stream: nl + 1,
+        lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy: false,
         source: Source { repo: opt.repo.clone(), packer: format!("cube-pack {}", env!("CARGO_PKG_VERSION")), converted_from: None },
         tensors: vec![],

@@ -134,6 +134,7 @@ pub fn read_idx(dir: &Path) -> Result<Legacy> {
             layer_sliding: ls,
             swiglu_limit: g("swiglu_limit").unwrap_or(7.0),
             swiglu_alpha: g("swiglu_alpha").unwrap_or(1.702),
+            bf16_experts: false,
         })
     } else {
         None

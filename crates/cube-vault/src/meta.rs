@@ -101,6 +101,11 @@ pub struct Gptoss {
     pub layer_sliding: Vec<u8>,
     pub swiglu_limit: f64,
     pub swiglu_alpha: f64,
+    /// experts stored as bf16 matrices (huff4/rans4, `codec`) instead of MXFP4: checkpoints released or converted with
+    /// dequantized `gate_up_proj` / `down_proj`. Each expert's matrices are kept transposed to output-major
+    /// ([2*inter, hidden] and [hidden, inter]), the layout of the MXFP4 blocks, so the engine computes both the same way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bf16_experts: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

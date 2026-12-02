@@ -496,7 +496,14 @@ class Vault:
         mo = m.get('moe')
         if mo:
             ne = mo['experts']
-            if gpt:
+            if gpt and (m.get('gptoss') or {}).get('bf16_experts'):
+                for l in range(nl):                         # dequantized checkpoint: bf16 [E, in, out], stored transposed
+                    for part, s_m, s_bi in (('gate_up_proj', 0, 1), ('down_proj', 2, 3)):
+                        p = f'model.layers.{l}.mlp.experts.{part}'
+                        out.append(dict(name=p, shape=None, src_dtype='BF16', store='bf16t_experts', layer=l, sub=s_m))
+                        out.append(dict(name=p + '_bias', shape=None, src_dtype='BF16', store='f32_experts',
+                                        layer=l, sub=s_bi))
+            elif gpt:
                 for l in range(nl):
                     for part, s_bl, s_bi in (('gate_up_proj', 0, 1), ('down_proj', 2, 3)):
                         p = f'model.layers.{l}.mlp.experts.{part}'
@@ -548,7 +555,12 @@ class Vault:
         for e in range(mo['experts']):
             b = sub_blobs(self.read_stream(mo['expert_stream0'] + layer * mo['experts'] + e))
             for k in range(4):
-                subs[k].append(decode_f32(b[k]).copy() if k in (1, 3) else tuple(x.copy() for x in decode_mxf(b[k])))
+                if k in (1, 3):
+                    subs[k].append(decode_f32(b[k]).copy())
+                elif codec_of(b[k]) is None:                # bf16 experts: output-major matrix in the weight codec
+                    subs[k].append(decode_huff4(b[k]) if self.meta.get('codec', 'huff4') == 'huff4' else decode_rans4(b[k]))
+                else:
+                    subs[k].append(tuple(x.copy() for x in decode_mxf(b[k])))
         self._xcache = (layer, subs)
         return subs
 
@@ -588,8 +600,10 @@ class Vault:
             if int(np.prod(shape)) != bits.size:
                 raise VaultError(f'{name}: shape {shape} does not match the stored {bits.shape}')
             return bits.reshape(shape), 'BF16'
-        if st in ('mxf_experts', 'f32_experts'):
+        if st in ('mxf_experts', 'f32_experts', 'bf16t_experts'):
             got = self._expert_layer(t['layer'])[t['sub']]
+            if st == 'bf16t_experts':
+                return np.stack([x.T for x in got]), 'BF16'   # back to the checkpoint's [E, in, out]
             if st == 'f32_experts':
                 a = np.stack(got)
             else:
