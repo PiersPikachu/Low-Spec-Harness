@@ -21,6 +21,8 @@ const USAGE: &str = "usage:
                                         precision gate: KL and top-token agreement vs lossless on fixed text
                                         (--write: store the certificate in the level vault; a FAIL is then refused
                                         by the engine unless --allow-failed-gate)
+  cube draftcheck <target vault> <draft vault>... [--tokens N] [--chunk N] [--text FILE]
+                                        how often the target's next token is in each draft's top 1/2/3/4 (fixed text)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
@@ -118,6 +120,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("gate") => gate(&a),
+        Some("draftcheck") => draftcheck(&a),
         Some("yarn") => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(a.get(2).context(USAGE)?)?)?;
             let hd = c["head_dim"].as_u64().context("head_dim")? as usize;
@@ -988,6 +991,45 @@ fn gate(a: &[String]) -> Result<()> {
             cube_core::gate::write(std::path::Path::new(l), p)?;
             println!("     certificate written to {}", std::path::Path::new(l).join(cube_vault::MANIFEST).display());
         }
+    }
+    println!("time {:.1}s, threads {threads}", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn draftcheck(a: &[String]) -> Result<()> {
+    let rv = a.get(2).context(USAGE)?;
+    let (mut tokens, mut chunk, mut text) = (512usize, 256usize, None);
+    let mut drafts: Vec<String> = Vec::new();
+    let mut rest: Vec<String> = a[..3].to_vec();
+    let mut i = 3;
+    while i < a.len() {
+        match a[i].as_str() {
+            "--tokens" => { tokens = a.get(i + 1).context("--tokens N")?.parse()?; i += 1; }
+            "--chunk" => { chunk = a.get(i + 1).context("--chunk N")?.parse()?; i += 1; }
+            "--text" => { text = Some(a.get(i + 1).context("--text FILE")?.clone()); i += 1; }
+            x if !x.starts_with("--") => drafts.push(x.to_string()),
+            x => rest.push(x.to_string()),
+        }
+        i += 1;
+    }
+    anyhow::ensure!(!drafts.is_empty(), "cube draftcheck <target vault> <draft vault> [<draft vault> ...]");
+    let mut ex = Vec::new();
+    let (mut o, threads, _) = engine_opts(&rest, 3, &mut ex)?;
+    if o.resident_mb == 0.0 {
+        o.resident_mb = -1.0;
+    }
+    let t0 = Instant::now();
+    let g = cube_core::gate::GateOpts { tokens, chunk, engine: o, text_file: text };
+    let dp: Vec<&std::path::Path> = drafts.iter().map(std::path::Path::new).collect();
+    let r = cube_core::gate::agreement(std::path::Path::new(rv), &dp, &g, &|s: &str| eprint!("\r{s}      "))?;
+    eprintln!();
+    for x in &r {
+        let a1 = x.top[0];
+        println!(
+            "DRAFT {}: target's next token in the draft's top1 {:.1}%  top2 {:.1}%  top3 {:.1}%  top4 {:.1}%  (mean KL {:.3} nats, {} tokens); chain estimate: k=4 {:.2}, k=8 {:.2} tokens per target pass",
+            x.name, 100.0 * a1, 100.0 * x.top[1], 100.0 * x.top[2], 100.0 * x.top[3], x.mean_kl, x.tokens,
+            cube_core::gate::chain_tokens(a1, 4), cube_core::gate::chain_tokens(a1, 8)
+        );
     }
     println!("time {:.1}s, threads {threads}", t0.elapsed().as_secs_f64());
     Ok(())

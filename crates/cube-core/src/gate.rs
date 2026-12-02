@@ -188,3 +188,107 @@ pub fn describe(p: &Precision) -> String {
         p.reference
     )
 }
+
+/// How well a draft model predicts the reference (`cube draftcheck`): teacher-forced on the same text, per position,
+/// whether the reference's top token is among the draft's top 1 / 2 / 3 / 4 tokens. top[0] is the share of greedy
+/// guesses a chain draft gets right; top[k-1] is what a tree offering k candidates per position would catch.
+pub struct Agreement {
+    pub name: String,
+    pub tokens: usize,
+    pub top: [f64; 4],
+    pub mean_kl: f64,
+}
+
+/// Any vault with the same vocabulary can be a draft (a smaller model of the same family, or a size level).
+pub fn agreement(reference: &Path, drafts: &[&Path], g: &GateOpts, log: &dyn Fn(&str)) -> Result<Vec<Agreement>> {
+    let rv = Vault::open(reference)?;
+    let rm = rv.meta().clone();
+    let text = match &g.text_file {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {f}"))?,
+        None => BUILTIN_TEXT.to_string(),
+    };
+    let tok = crate::template::Tok::from_vault(&rv)?;
+    let mut ids = tok.encode(&text)?;
+    ensure!(ids.len() >= 16, "the text gives only {} tokens", ids.len());
+    ids.truncate(g.tokens.max(16));
+    let n = ids.len();
+    let m = n - 1;
+    let vocab = rm.vocab;
+    let mut o = g.engine.clone();
+    o.ctx = o.ctx.max(n + 8);
+    o.batch = g.chunk.max(1);
+    let auto = |v: &Vault, o: &Options| -> Options {
+        let mut o = o.clone();
+        if o.resident_mb < 0.0 {
+            let kv = crate::hw::kv_bytes(v.meta(), o.ctx, o.kv16) / 1e6;
+            o.resident_mb = ((crate::hw::ram_mb().1 - 1500.0 - kv).max(0.0)) * 0.8;
+        }
+        o
+    };
+    let mut rl = vec![0f32; m * vocab];
+    {
+        let ro = auto(&rv, &o);
+        let mut re = Engine::open(rv, ro)?;
+        let mut p = 0;
+        while p < n {
+            let ch = &ids[p..(p + g.chunk).min(n)];
+            re.forward(ch, 2, false)?;
+            for t in 0..ch.len() {
+                if p + t < m {
+                    rl[(p + t) * vocab..(p + t + 1) * vocab].copy_from_slice(&re.all_logits[t * vocab..(t + 1) * vocab]);
+                }
+            }
+            p += ch.len();
+            log(&format!("reference: {p}/{n} tokens"));
+        }
+    }
+    let top_r: Vec<usize> = (0..m).map(|i| argmax(&rl[i * vocab..(i + 1) * vocab])).collect();
+    let zr: Vec<f64> = (0..m).map(|i| lse(&rl[i * vocab..(i + 1) * vocab])).collect();
+    let mut out = Vec::new();
+    for dp in drafts {
+        let dv = Vault::open(dp)?;
+        ensure!(dv.meta().vocab == vocab, "{}: vocabulary {} != the reference's {vocab}", dp.display(), dv.meta().vocab);
+        let name = dp.file_name().map_or(String::new(), |x| x.to_string_lossy().into_owned());
+        let dopt = auto(&dv, &o);
+        let mut de = Engine::open_ungated(dv, dopt)?;
+        let (mut hit, mut kls) = ([0usize; 4], 0f64);
+        let mut p = 0;
+        while p < n {
+            let ch = &ids[p..(p + g.chunk).min(n)];
+            de.forward(ch, 2, false)?;
+            for t in 0..ch.len() {
+                let i = p + t;
+                if i >= m {
+                    break;
+                }
+                let l = &de.all_logits[t * vocab..(t + 1) * vocab];
+                // rank of the reference's top token among the draft's logits (ties counted against the draft)
+                let x = l[top_r[i]];
+                let rank = l.iter().filter(|&&v| v > x).count();
+                for k in 0..4 {
+                    hit[k] += usize::from(rank <= k);
+                }
+                let r = &rl[i * vocab..(i + 1) * vocab];
+                let zl = lse(l);
+                let mut kl = 0f64;
+                for j in 0..vocab {
+                    let lr = r[j] as f64 - zr[i];
+                    kl += lr.exp() * (lr - (l[j] as f64 - zl));
+                }
+                kls += kl.max(0.0);
+            }
+            p += ch.len();
+            log(&format!("{name}: {p}/{n} tokens"));
+        }
+        out.push(Agreement { name, tokens: n, top: hit.map(|h| h as f64 / m as f64), mean_kl: kls / m as f64 });
+    }
+    Ok(out)
+}
+
+/// Expected tokens per target pass for a chain of k guesses with per-guess acceptance a (independent guesses).
+pub fn chain_tokens(a: f64, k: usize) -> f64 {
+    if a >= 1.0 {
+        return (k + 1) as f64;
+    }
+    (1.0 - a.powi(k as i32 + 1)) / (1.0 - a)
+}
