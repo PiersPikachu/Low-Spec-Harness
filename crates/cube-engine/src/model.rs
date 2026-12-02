@@ -117,6 +117,7 @@ pub struct Engine {
 impl Engine {
     pub fn open(vault: Vault, opt: Options) -> Result<Engine> {
         let m = vault.meta().clone();
+        ensure!(m.level.is_none(), "this vault is packed at size level {} (lossy, P1): the engine runs size levels from the next phase (P2) on; read it with cube check / cube_vault.py meanwhile", m.level.as_deref().unwrap_or(""));
         ensure!(m.layer_resident.len > 0, "vault has no layer layout");
         ensure!(m.heads % m.kv_heads == 0, "heads {} not a multiple of kv_heads {}", m.heads, m.kv_heads);
         let (hd, kvd) = (m.head_dim, m.kv_heads * m.head_dim);

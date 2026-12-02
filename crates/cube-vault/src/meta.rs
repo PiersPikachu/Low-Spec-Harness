@@ -145,6 +145,9 @@ pub struct ModelMeta {
     pub embed_stream: usize,
     pub lm_head_stream: usize,
     pub lossy: bool,
+    /// lossy size level the matrices were packed at ("q8", "q6", "q5", "q4"; see `quant`); None = lossless
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
     pub source: Source,
     /// where every source tensor went (absent in vaults converted from v3-v7 gpt-oss packs)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -167,6 +170,22 @@ pub struct TensorRef {
     pub resident: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
+    /// for a quantized matrix (store "q8" .. "q4"): its measured error against the source
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant: Option<QuantRef>,
+}
+
+/// Measured error of one quantized matrix (written by the packer, after checking the bound on every weight).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuantRef {
+    pub bits: u32,
+    pub group: usize,
+    /// largest |w - value|
+    pub max_abs_err: f64,
+    /// largest |w - value| / (scale / 2): the guarantee is <= 1
+    pub max_err_over_bound: f64,
+    /// ||W - W_q|| / ||W||
+    pub rel_rmse: f64,
 }
 
 impl ModelMeta {

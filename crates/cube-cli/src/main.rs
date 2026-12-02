@@ -1,7 +1,7 @@
 //! `cube`: command-line tool for the Rust Cube Harness.
 
 use anyhow::{bail, Context, Result};
-use cube_vault::{huff4::Huff4, meta::Arch, mxf, rans4::Rans4, stream, v8::Role, Codec, Vault};
+use cube_vault::{huff4::Huff4, mxf, rans4::Rans4, stream, Codec, Vault};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -13,8 +13,10 @@ const USAGE: &str = "usage:
   cube convert --single <vault> <out>   one-file vault: <out> = vault_x/vault.cv8 or x.cv8 (streams copied byte for byte)
   cube convert --folder <vault> <dir>   back to a folder: <dir>/vault.bin + vault.cv8
   cube reencode <vault>                 re-encode every matrix and compare with the stored bytes (codec parity)
-  cube pack <model_dir> <vault> [--rans4] [--mxf4] [--convert-matrices]
-                                        pack a Hugging Face checkpoint (lossless; --convert-matrices rounds F16/F32 to bf16)
+  cube pack <model_dir> <vault> [--rans4] [--mxf4] [--convert-matrices] [--level q8|q6|q5|q4]
+                                        pack a Hugging Face checkpoint (lossless; --convert-matrices rounds F16/F32 to bf16;
+                                        --level: lossy, grouped integer matrices with a per-weight error bound)
+  cube level <lossless vault> <out> --level q8|q6|q5|q4   size-level copy of a vault (no checkpoint needed)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
@@ -88,6 +90,7 @@ fn run() -> Result<()> {
                 convert: a.iter().any(|x| x == "--convert-matrices"),
                 mxf2: !a.iter().any(|x| x == "--mxf4"),
                 repo: None,
+                level: a.iter().position(|x| x == "--level").map(|i| a.get(i + 1).cloned().context("--level needs q8, q6, q5 or q4")).transpose()?,
             };
             let t0 = Instant::now();
             let r = cube_pack::pack(std::path::Path::new(m), std::path::Path::new(o), &opt, &|s: &str| eprint!("\r{s}      "))?;
@@ -95,6 +98,18 @@ fn run() -> Result<()> {
             println!(
                 "packed {:?}: {} streams, raw {:.1} MB -> {:.1} MB ({:.4}), lossy={}, {:.1}s",
                 r.arch, r.streams, r.raw as f64 / 1e6, r.stored as f64 / 1e6, r.stored as f64 / r.raw.max(1) as f64, r.lossy, t0.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        Some("level") => {
+            let (src, o) = (a.get(2).context(USAGE)?, a.get(3).context(USAGE)?);
+            let lv = a.iter().position(|x| x == "--level").and_then(|i| a.get(i + 1)).context("--level q8|q6|q5|q4")?;
+            let t0 = Instant::now();
+            let r = cube_pack::relevel(std::path::Path::new(src), std::path::Path::new(o), lv, &|s: &str| eprint!("\r{s}      "))?;
+            eprintln!();
+            println!(
+                "level {lv}: {} streams, raw {:.1} MB -> {:.1} MB ({:.4}), {:.1}s",
+                r.streams, r.raw as f64 / 1e6, r.stored as f64 / 1e6, r.stored as f64 / r.raw.max(1) as f64, t0.elapsed().as_secs_f64()
             );
             Ok(())
         }
@@ -193,10 +208,12 @@ fn info(dir: &str) -> Result<()> {
 }
 
 /// What one sub-blob is, from the model description and the stream role.
-fn sub_kind(v: &Vault, role: Role, sub: usize) -> &'static str {
-    match (v.meta().arch, role, sub) {
-        (Arch::Gptoss, Role::Expert, 0 | 2) => "mxf",
-        (Arch::Gptoss, Role::Expert, _) => "f32",
+/// What a sub-blob holds: told by its magic (QNT1 / MXF4 / MXF2 / "F32 "), else the vault's weight codec.
+fn sub_kind(v: &Vault, b: &[u8]) -> &'static str {
+    match b.get(0..4) {
+        Some(m) if m == cube_vault::quant::MAGIC => "quant",
+        Some(b"MXF4") | Some(b"MXF2") => "mxf",
+        Some(b"F32 ") => "f32",
         _ => match v.meta().codec {
             Codec::Huff4 => "huff4",
             Codec::Rans4 => "rans4",
@@ -220,9 +237,11 @@ fn check(dir: &str, decode: bool) -> Result<()> {
             }
         };
         if decode {
-            let role = v.manifest.streams[i].role;
-            for (k, b) in stream::sub_blobs(&buf)?.iter().enumerate() {
-                match sub_kind(&v, role, k) {
+            for b in stream::sub_blobs(&buf)?.iter() {
+                match sub_kind(&v, b) {
+                    "quant" => {
+                        cube_vault::quant::Quant::parse(b)?.decode();
+                    }
                     "huff4" => {
                         Huff4::parse(b)?.decode_bits();
                     }
@@ -274,11 +293,12 @@ fn reencode(dir: &str) -> Result<()> {
     let diff = AtomicUsize::new(0);
     (0..v.n_streams()).into_par_iter().try_for_each(|i| -> Result<()> {
         let buf = v.read_stream(i)?;
-        let role = v.manifest.streams[i].role;
         let subs = stream::sub_blobs(&buf)?;
         let mut rebuilt: Vec<Vec<u8>> = Vec::new();
-        for (k, b) in subs.iter().enumerate() {
-            let nb = match sub_kind(&v, role, k) {
+        for b in subs.iter() {
+            let nb = match sub_kind(&v, b) {
+                // lossy: the source is not in the vault, so there is nothing to re-encode from (copied as stored)
+                "quant" => b.to_vec(),
                 "huff4" => {
                     let h = Huff4::parse(b)?;
                     cube_vault::huff4::compress(&h.decode_bits(), h.rows, h.cols)?

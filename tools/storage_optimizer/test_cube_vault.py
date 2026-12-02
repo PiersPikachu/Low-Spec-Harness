@@ -61,6 +61,10 @@ def main():
             d = os.path.join(work, 'vaults', f'{n}_{tag}')
             pack(os.path.join(src, n), d, *extra)
             vaults.append((d, n))
+    for n, lv in (('qwen3_tied', 'q8'), ('qwen3_tied', 'q4'), ('qwen3_moe_mixed', 'q5'), ('qwen2_bias', 'q6')):
+        d = os.path.join(work, 'vaults', f'{n}_{lv}')                # lossy size levels: compared against their bound
+        pack(os.path.join(src, n), d, '--level', lv)
+        vaults.append((d, n))
     single = os.path.join(work, 'vaults', 'qwen3_tied_single.cv8')
     p = subprocess.run([a.cube, 'convert', '--single', os.path.join(work, 'vaults', 'qwen3_tied_huff4'), single],
                        capture_output=True, text=True)
@@ -97,6 +101,30 @@ def main():
         expect('check reports the flipped bit', not ok and 'CHECKSUM MISMATCH' in out, out[-300:])
     ok, out = quiet(cv.cmd_compare, cv.Vault(bad), os.path.join(src, 'qwen2_bias'))
     expect('compare reports the flipped bit', not ok, out[-300:])
+
+    print('[5b] negative control, lossy: one flipped code bit must break the bound', flush=True)
+    badq = os.path.join(work, 'vaults', 'flipped_q4')
+    shutil.copytree(os.path.join(work, 'vaults', 'qwen3_tied_q4'), badq)
+    vq = cv.Vault(badq)
+    t = next(t for t in vq.tensors if t['store'] == 'q4')
+    s0 = vq.streams[t['stream']]
+    blob = vq._sub(t['stream'], t['sub'])
+    rows, cols = cv.quant_shape(blob)
+    ng = -(-cols // 32)
+    code0 = (16 + 2 * rows * ng + 15) & ~15                        # first code byte of the matrix
+    raw = vq.read_stream(t['stream'], check=False)
+    at = s0['off'] + bytes(raw).find(bytes(blob)) + code0
+    with open(os.path.join(badq, 'vault.bin'), 'r+b') as f:      # top bit of code 1: value moves by 8 * scale
+        f.seek(at)
+        b = f.read(1)
+        f.seek(at)
+        f.write(bytes([b[0] ^ 0x80]))
+    saved, cv.xxhash = cv.xxhash, None                            # bypass the stream checksum: test the bound check
+    try:
+        ok, out = quiet(cv.cmd_compare, cv.Vault(badq), os.path.join(src, 'qwen3_tied'))
+    finally:
+        cv.xxhash = saved
+    expect('compare reports the out-of-bound weight', not ok and 'OUT OF BOUND' in out, out[-300:])
 
     print('[6] export -> pack again -> identical vault.bin', flush=True)
     for n, tag in (('qwen3_tied', 'huff4'), ('gpt_oss', 'huff4'), ('llama_tied_f32norm', 'rans4')):

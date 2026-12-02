@@ -323,6 +323,7 @@ impl GpuDense {
         g.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
         let k = kernels(&g)?;
         let m = v.meta().clone();
+        ensure!(m.level.is_none(), "size-level vaults ({}) have no GPU kernels yet", m.level.as_deref().unwrap_or(""));
         ensure!(m.arch == Arch::Dense, "the GPU engine runs dense decoders (this vault is {:?})", m.arch);
         ensure!(m.head_dim % 2 == 0 && m.head_dim <= 256, "unsupported head_dim {}", m.head_dim);
         let nl = layers.unwrap_or(m.layers).min(m.layers);

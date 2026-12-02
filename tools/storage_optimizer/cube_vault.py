@@ -14,7 +14,9 @@ Usage:
   python cube_vault.py check   <vault> [--decode] [--decode-max-gb N] [--legacy-hash]
                                                           section + stream checksums; --decode: decode every tensor
                                                           (--decode-max-gb: only for vaults up to N GB stored)
-  python cube_vault.py compare <vault> <hf_model_dir>     every tensor vs the source safetensors, byte for byte
+  python cube_vault.py compare <vault> <hf_model_dir | lossless vault>
+                                                          every tensor vs the source, byte for byte (a size-level
+                                                          vault: lossy matrices within |error| <= scale/2)
   python cube_vault.py export  <vault> <out_dir> [--shard-gb 4]
                                                           write the checkpoint back: *.safetensors + config/tokenizer files
   python cube_vault.py tensor  <vault> <name>             decode one tensor, print shape/dtype/first values
@@ -237,6 +239,46 @@ def decode_mxf(blob):
     return blocks, scales
 
 
+QNT_MAGIC = b'QNT1'
+
+
+def quant_shape(blob):
+    rows, cols = struct.unpack_from('<II', blob, 8)
+    return rows, cols
+
+
+def decode_quant(blob, r0=0, r1=None):
+    """QNT1 blob -> (values float32 [r1-r0, cols], scales float32 [r1-r0, ngroups]) for rows r0..r1 (default all);
+    value = (code - qmax) * scale."""
+    blob = memoryview(blob)
+    if bytes(blob[0:4]) != QNT_MAGIC:
+        raise VaultError('not a QNT1 blob')
+    bits, glog = blob[4], blob[5]
+    rows, cols = struct.unpack_from('<II', blob, 8)
+    G = 1 << glog
+    ng = -(-cols // G)
+    r1 = rows if r1 is None else min(r1, rows)
+    p = (16 + 2 * rows * ng + 15) & ~15
+    scales = np.frombuffer(blob, '<f2', (r1 - r0) * ng, 16 + 2 * r0 * ng).astype(np.float32).reshape(r1 - r0, ng)
+    gb = G * bits // 8
+    codes = np.frombuffer(blob, np.uint8, (r1 - r0) * ng * gb, p + r0 * ng * gb).reshape((r1 - r0) * ng, gb)
+    rows = r1 - r0
+    qmax = (1 << (bits - 1)) - 1
+    off = np.arange(G) * bits                           # code j: bits j*bits .. j*bits+bits-1 of its group, LSB first
+    bi, sh = off >> 3, (off & 7).astype(np.uint16)
+    mask = np.uint16((1 << bits) - 1)
+    out = np.empty((rows * ng, G), np.float32)
+    sflat = scales.reshape(-1)
+    step = 1 << 16                                      # groups per slice (bounded memory for big embeddings)
+    for a0 in range(0, rows * ng, step):
+        c = np.concatenate([codes[a0:a0 + step], np.zeros((min(step, rows * ng - a0), 1), np.uint8)], axis=1)
+        w = c[:, bi].astype(np.uint16) | (c[:, bi + 1].astype(np.uint16) << 8)
+        u = (w >> sh) & mask
+        out[a0:a0 + step] = (u.astype(np.int32) - qmax).astype(np.float32) * sflat[a0:a0 + step, None]
+    vals = out.reshape(rows, ng * G)[:, :cols]
+    return np.ascontiguousarray(vals), scales
+
+
 def decode_f32(blob):
     blob = memoryview(blob)
     if bytes(blob[0:4]) != b'F32 ':
@@ -263,6 +305,8 @@ def sub_blobs(buf):
 
 def codec_of(blob):
     m = bytes(blob[0:4])
+    if m == QNT_MAGIC:
+        return 'quant'
     if m in (b'MXF4', b'MXF2'):
         return m.decode().lower()
     if m == b'F32 ':
@@ -593,6 +637,9 @@ class Vault:
             o, n = t['resident']
             v, dt = f32_to_dtype(self.resident[o:o + n], t.get('src_dtype') or 'F32')
             return v.reshape(t['shape']) if t.get('shape') else v, dt
+        if st in ('q8', 'q6', 'q5', 'q4'):              # lossy: dequantized float32 values
+            vals, _ = decode_quant(self._sub(t['stream'], t['sub']))
+            return vals.reshape(t.get('shape') or vals.shape), 'F32'
         if st in ('huff4', 'rans4'):
             blob = self._sub(t['stream'], t['sub'])
             bits = decode_huff4(blob) if st == 'huff4' else decode_rans4(blob)
@@ -618,9 +665,33 @@ class Vault:
             return f32_to_dtype(decode_f32(self._sub(t['stream'], t['sub'])), t.get('src_dtype') or 'F32')
         raise VaultError(f'{name}: unknown store {st}')
 
+    def quant_blob(self, name):
+        """the QNT1 sub-blob of a quantized tensor (decode_quant(blob, r0, r1): values + scales; bound = scale / 2)"""
+        t = self.by_name[name]
+        if t['store'] == 'alias':
+            return self.quant_blob(t['alias_of'])
+        return self._sub(t['stream'], t['sub'])
+
+    def is_quant(self, name):
+        t = self.by_name[name]
+        return self.by_name[t['alias_of']]['store'] in ('q8', 'q6', 'q5', 'q4') if t['store'] == 'alias' else \
+            t['store'] in ('q8', 'q6', 'q5', 'q4')
+
     def files(self):
         """config / tokenizer files kept in the vault: {file name: bytes}"""
         return dict(self.files_)
+
+    def _level_line(self):
+        q = [t for t in self.tensors if t.get('quant')]
+        if not q:
+            return f'level   {self.meta["level"]}'
+        by = {}
+        for t in q:
+            by.setdefault(t['store'], []).append(t['quant'])
+        parts = [f'{k}: {len(v)} matrices, worst error/bound {max(x["max_err_over_bound"] for x in v):.3f}, '
+                 f'rel. RMS error {min(x["rel_rmse"] for x in v):.4f}-{max(x["rel_rmse"] for x in v):.4f}'
+                 for k, v in sorted(by.items())]
+        return f'level   {self.meta["level"]} (lossy; bound |w - value| <= scale/2 checked per weight)  ' + '; '.join(parts)
 
     def describe(self):
         m = self.meta
@@ -632,6 +703,7 @@ class Vault:
                f'streams {len(self.streams)}  stored {sum(s["size"] for s in self.streams) / 1e9:.3f} GB  '
                f'raw {sum(s["raw"] for s in self.streams) / 1e9:.3f} GB  data file {size / 1e9:.3f} GB',
                f'tensors {len(self.tensors)}' + ('  (names rebuilt: no table in the vault)' if self.names_synthesized else ''),
+               *([self._level_line()] if m.get('level') else []),
                f'files   {", ".join(sorted(self.files_)) or "none"}']
         return '\n'.join(out + [f'note    {n}' for n in self.notes])
 
@@ -664,6 +736,20 @@ class SafeDir:
         with open(fp, 'rb') as f:
             f.seek(a)
             return f.read(b - a), dt, shape
+
+
+class VaultSource:
+    """a lossless vault used as the reference in `compare` (it decodes bit-identical to its checkpoint)"""
+
+    def __init__(self, path):
+        self.v = Vault(path)
+        if self.v.meta.get('lossy') or self.v.meta.get('level'):
+            raise VaultError(f'{path} is lossy: the reference must be a lossless vault or the checkpoint')
+        self.index = {t['name']: None for t in self.v.tensors if not t.get('optional')}
+
+    def raw(self, name):
+        a, dt = self.v.tensor(name)
+        return np.ascontiguousarray(a).tobytes(), dt, list(a.shape)
 
 
 def write_safetensors(path, items):
@@ -739,8 +825,11 @@ def cmd_check(v, decode, legacy):
 
 
 def cmd_compare(v, hf):
-    sd = SafeDir(hf)
-    ok = bad = 0
+    is_vault = os.path.isfile(os.path.join(hf, 'vault.cv8')) or os.path.isfile(os.path.join(hf, 'vault.idx')) or \
+        (os.path.isfile(hf) and hf.endswith('.cv8'))
+    sd = VaultSource(hf) if is_vault else SafeDir(hf)
+    ok = bad = nq = 0
+    worst = 0.0
     names = set(v.by_name)
     for t in _order(v):
         n = t['name']
@@ -751,6 +840,30 @@ def cmd_compare(v, hf):
             bad += 1
             continue
         src, sdt, sshape = sd.raw(n)
+        if v.is_quant(n):                                   # lossy: within scale/2 of the source, weight by weight
+            blob = v.quant_blob(n)
+            rows, cols = quant_shape(blob)
+            if sdt == 'BF16':
+                sv = np.frombuffer(src, '<u2').reshape(rows, cols)
+            else:
+                sv = np.frombuffer(src, ST_DTYPES[sdt][0]).reshape(rows, cols)
+            within, ratio = rows * cols == int(np.prod(sshape)), 0.0
+            for r0 in range(0, rows, 2048):                 # row slices, float64: exact and bounded memory
+                vals, sc = decode_quant(blob, r0, r0 + 2048)
+                s_ = sv[r0:r0 + 2048]
+                s_ = ((s_.astype(np.uint32) << 16).view(np.float32) if sdt == 'BF16' else s_).astype(np.float64)
+                e = np.abs(s_ - vals)
+                bnd = np.repeat(sc.astype(np.float64), 1 << blob[5], axis=1)[:, :cols] / 2
+                within &= bool((e <= bnd).all())
+                ratio = max(ratio, float((e / np.where(bnd > 0, bnd, 1)).max()))
+            if within:
+                ok += 1
+                nq += 1
+                worst = max(worst, ratio)
+            else:
+                print(f'OUT OF BOUND {n}: worst error/bound {ratio:.3f}')
+                bad += 1
+            continue
         try:
             a, dt = v.tensor(n)
         except VaultError as e:
@@ -767,9 +880,14 @@ def cmd_compare(v, hf):
     missing = sorted(set(sd.index) - names)
     for n in missing:
         print(f'NOT IN VAULT {n}')
-    print(f'compare   {ok} identical, {bad} different, {len(missing)} source tensors not in the vault')
+    if nq:
+        print(f'compare   {ok - nq} identical, {nq} lossy within their bound (worst error/bound {worst:.3f}), '
+              f'{bad} different, {len(missing)} source tensors not in the vault')
+    else:
+        print(f'compare   {ok} identical, {bad} different, {len(missing)} source tensors not in the vault')
     good = bad == 0 and not missing
-    print('COMPARE PASS (every tensor bit-identical to the source)' if good else 'COMPARE FAIL')
+    print(('COMPARE PASS (lossless tensors bit-identical, lossy ones within |error| <= scale/2)' if nq else
+           'COMPARE PASS (every tensor bit-identical to the source)') if good else 'COMPARE FAIL')
     return good
 
 

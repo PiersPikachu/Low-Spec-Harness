@@ -428,7 +428,7 @@ pub fn compress_local(p: &Paths, c: &Config, src: &Path, dst_dir: &Path, repo: O
     if vd.exists() {
         std::fs::remove_dir_all(&vd)?;
     }
-    let opt = cube_pack::Options { codec: cube_vault::Codec::Huff4, convert: false, mxf2: true, repo: repo.map(str::to_string).or(Some(name.clone())) };
+    let opt = cube_pack::Options { codec: cube_vault::Codec::Huff4, convert: false, mxf2: true, repo: repo.map(str::to_string).or(Some(name.clone())), level: None };
     let t0 = Instant::now();
     let last = std::cell::Cell::new(Instant::now());
     let lg = std::cell::RefCell::new(&mut *log);

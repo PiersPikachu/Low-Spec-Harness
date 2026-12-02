@@ -27,12 +27,27 @@ pub struct Options {
     /// MXF2 (packed scales) for gpt-oss experts, else MXF4 as released
     pub mxf2: bool,
     pub repo: Option<String>,
+    /// lossy size level for the matrices ("q8", "q6", "q5", "q4"); None = lossless (`codec`)
+    pub level: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { codec: Codec::Huff4, convert: false, mxf2: true, repo: None }
+        Options { codec: Codec::Huff4, convert: false, mxf2: true, repo: None, level: None }
     }
+}
+
+/// Bits a matrix is quantized to at `level`, or None to keep it lossless. Routers (a few KB, and they pick the experts)
+/// stay lossless; the embedding and the output layer get at least q8 (their errors reach every token directly).
+fn level_bits_for(level: Option<u32>, kind: &str, stem: Option<&str>) -> Option<u32> {
+    let b = level?;
+    if matches!(stem, Some("mlp.gate") | Some("mlp.router")) {
+        return None;
+    }
+    if kind == "embed" || kind == "lm_head" {
+        return Some(b.max(8));
+    }
+    Some(b)
 }
 
 pub struct Report {
@@ -433,35 +448,49 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
     ensure!(ne == nl + 1 + usize::from(has_head), "extra non-layer matrices are not supported");
     ensure!(tie || has_head, "untied model without an lm_head");
     ensure!(streams.get(nl).map(|s| s.kind) == Some("embed"), "no embed_tokens stream after the layers");
-    let mut lossy = false;
+    let level = opt.level.as_deref().map(cube_vault::quant::level_bits).transpose()?;
+    let mut lossy = level.is_some();
     let mut w = Writer::new(&out.join(cube_vault::DATA))?;
     let total = streams.len();
     for (si, s) in streams.iter().enumerate() {
         let infos: Vec<&TensorInfo> = s.mats.iter().map(|n| ck.get(n)).collect::<Result<_>>()?;
         lossy |= infos.iter().any(|t| t.dtype != "BF16");
-        let blobs: Vec<Vec<u8>> = infos
+        let qb: Vec<Option<u32>> = (0..infos.len()).map(|k| level_bits_for(level, s.kind, s.stems.get(k).map(|x| x.as_str()))).collect();
+        let enc: Vec<(Vec<u8>, Option<QuantRef>)> = infos
             .par_iter()
-            .map(|t| {
+            .zip(qb.par_iter())
+            .map(|(t, q)| {
                 let bits = ck.bf16_bits(t, opt.convert)?;
                 let (r, c) = t.matrix();
-                encode(&bits, r, c, opt.codec)
+                Ok(match q {
+                    Some(b) => {
+                        let (blob, st) = cube_vault::quant::encode(&bits, r, c, *b)?;
+                        let qr = QuantRef { bits: *b, group: cube_vault::quant::GROUP, max_abs_err: st.max_abs_err, max_err_over_bound: st.max_err_over_bound, rel_rmse: st.rel_rmse };
+                        (blob, Some(qr))
+                    }
+                    None => (encode(&bits, r, c, opt.codec)?, None),
+                })
             })
             .collect::<Result<_>>()?;
         let raw: u64 = infos.iter().map(|t| 2 * t.numel() as u64).sum();
-        for (k, t) in infos.iter().enumerate() {
+        let mut blobs = Vec::with_capacity(enc.len());
+        for (k, (t, (blob, qr))) in infos.iter().zip(enc).enumerate() {
             tensors.push(TensorRef {
                 name: t.name.clone(),
                 shape: t.shape.clone(),
                 src_dtype: t.dtype.clone(),
-                store: match opt.codec {
-                    Codec::Huff4 => "huff4".into(),
-                    Codec::Rans4 => "rans4".into(),
+                store: match (&qr, opt.codec) {
+                    (Some(q), _) => format!("q{}", q.bits),
+                    (None, Codec::Huff4) => "huff4".into(),
+                    (None, Codec::Rans4) => "rans4".into(),
                 },
                 stream: Some(si),
                 sub: Some(k),
                 resident: None,
                 alias_of: None,
+                quant: qr,
             });
+            blobs.push(blob);
         }
         let role = match s.kind {
             "layer" => Role::Layer,
@@ -476,13 +505,13 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
     let (sinfo, raw, stored) = w.finish()?;
     for (h, e) in aliases {
         let t = ck.get(&h)?;
-        tensors.push(TensorRef { name: h, shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "alias".into(), stream: None, sub: None, resident: None, alias_of: Some(e) });
+        tensors.push(TensorRef { name: h, shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "alias".into(), stream: None, sub: None, resident: None, alias_of: Some(e), quant: None });
     }
     let mut resident = Vec::new();
     for n in &res_names {
         let t = ck.get(n)?;
         let v = ck.f32(t)?;
-        tensors.push(TensorRef { name: n.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "resident".into(), stream: None, sub: None, resident: Some((resident.len(), v.len())), alias_of: None });
+        tensors.push(TensorRef { name: n.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "resident".into(), stream: None, sub: None, resident: Some((resident.len(), v.len())), alias_of: None, quant: None });
         resident.extend(v);
     }
     let meta = ModelMeta {
@@ -507,6 +536,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy,
+        level: opt.level.clone(),
         source: Source { repo: opt.repo.clone(), packer: format!("cube-pack {}", env!("CARGO_PKG_VERSION")), converted_from: None },
         tensors,
     };
@@ -560,6 +590,7 @@ pub fn yarn(tc: &Value, head_dim: usize) -> Result<(Vec<f32>, f64)> {
 
 /// Pack an OpenAI gpt-oss checkpoint (bf16 attention/router/embeddings huffman4, MXFP4 experts as MXF2 or MXF4).
 fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Result<Report> {
+    ensure!(opt.level.is_none(), "size levels are not available for gpt-oss yet (its experts are already MXFP4, 4.25 bits per weight)");
     std::fs::create_dir_all(out)?;
     let c = &ck.config;
     let g = |k: &str| as_usize(c, k).with_context(|| format!("config: {k}"));
@@ -728,6 +759,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy: false,
+        level: None,
         source: Source { repo: opt.repo.clone(), packer: format!("cube-pack {}", env!("CARGO_PKG_VERSION")), converted_from: None },
         tensors: vec![],
     };
@@ -750,13 +782,25 @@ pub fn verify_against_source(vault: &cube_vault::Vault, model: &Path) -> Result<
                 let (o, n) = t.resident.context("resident offset")?;
                 ck.f32(src)?.iter().map(|x| x.to_bits()).eq(vault.resident()[o..o + n].iter().map(|x| x.to_bits()))
             }
-            "huff4" | "rans4" | "alias" => {
+            "huff4" | "rans4" | "alias" | "q8" | "q6" | "q5" | "q4" => {
                 let tr = if t.store == "alias" { m.tensors.iter().find(|x| Some(&x.name) == t.alias_of.as_ref()).context("alias target")? } else { t };
                 let buf = vault.read_stream(tr.stream.context("stream")?)?;
                 let subs = stream::sub_blobs(&buf)?;
                 let blob = subs[tr.sub.context("sub")?];
-                let dec = if m.codec == Codec::Huff4 { huff4::Huff4::parse(blob)?.decode_bits() } else { rans4::Rans4::parse(blob)?.decode_bits() };
-                dec == ck.bf16_bits(src, true)?
+                let want = ck.bf16_bits(src, true)?;
+                if cube_vault::quant::is_quant(blob) {
+                    // lossy: every weight within half its group's scale of the source
+                    let q = cube_vault::quant::Quant::parse(blob)?;
+                    let dec = q.decode();
+                    want.len() == dec.len()
+                        && (0..dec.len()).all(|i| {
+                            let w = f32::from_bits((want[i] as u32) << 16) as f64;
+                            (w - dec[i] as f64).abs() <= q.scale(i / q.cols, (i % q.cols) / cube_vault::quant::GROUP) as f64 / 2.0
+                        })
+                } else {
+                    let dec = if m.codec == Codec::Huff4 { huff4::Huff4::parse(blob)?.decode_bits() } else { rans4::Rans4::parse(blob)?.decode_bits() };
+                    dec == want
+                }
             }
             _ => true,
         };
@@ -767,4 +811,87 @@ pub fn verify_against_source(vault: &cube_vault::Vault, model: &Path) -> Result<
         Ok(())
     })?;
     Ok((m.tensors.len(), bad.into_inner()))
+}
+
+/// Make a size-level vault from a lossless one (`cube level`): every huff4/rans4 matrix is decoded (bit-exact = the
+/// source checkpoint) and quantized with the level policy of `pack --level`; routers, MXFP4 blobs, biases, residents and
+/// all files are carried over. The bound is checked for every weight against the decoded source bits.
+pub fn relevel(src: &Path, out: &Path, level: &str, log: &dyn Fn(&str)) -> Result<Report> {
+    let v = cube_vault::Vault::open(src)?;
+    let m = v.meta().clone();
+    ensure!(m.level.is_none() && !m.lossy, "{} is not a lossless vault (level {:?}, lossy {})", src.display(), m.level, m.lossy);
+    ensure!(m.arch != Arch::Gptoss, "size levels are not available for gpt-oss yet (its experts are already MXFP4, 4.25 bits per weight)");
+    ensure!(!m.tensors.is_empty(), "this vault has no tensor table (packed before v8 kept one): re-pack it from the checkpoint");
+    let bits = cube_vault::quant::level_bits(level)?;
+    std::fs::create_dir_all(out)?;
+    // (stream, sub) -> index in the tensor table
+    let mut at: HashMap<(usize, usize), usize> = HashMap::new();
+    for (i, t) in m.tensors.iter().enumerate() {
+        if let (Some(s), Some(k)) = (t.stream, t.sub) {
+            at.insert((s, k), i);
+        }
+    }
+    let layer_re = Regex::new(r"^.*?(layers|h|blocks)\.\d+\.(?P<rest>.+)$")?;
+    let mut tensors = m.tensors.clone();
+    let mut w = Writer::new(&out.join(cube_vault::DATA))?;
+    let n = v.n_streams();
+    for i in 0..n {
+        let info = v.manifest.streams[i].clone();
+        let buf = v.read_stream_checked(i)?;
+        let subs = stream::sub_blobs(&buf)?;
+        let kind = match info.role {
+            Role::Embed => "embed",
+            Role::LmHead => "lm_head",
+            Role::Expert => "expert",
+            Role::Layer => "layer",
+            Role::Extra => "extra",
+        };
+        let enc: Vec<(Vec<u8>, Option<(usize, QuantRef)>)> = subs
+            .par_iter()
+            .enumerate()
+            .map(|(k, b)| -> Result<(Vec<u8>, Option<(usize, QuantRef)>)> {
+                let ti = at.get(&(i, k)).copied();
+                let stem = ti.and_then(|ti| layer_re.captures(&m.tensors[ti].name).map(|c| stem(&c["rest"])));
+                let lossless = matches!(b.get(0..4), Some(x) if x != b"MXF4" && x != b"MXF2" && x != b"F32 " && x != cube_vault::quant::MAGIC);
+                let qb = if lossless { level_bits_for(Some(bits), kind, stem.as_deref()) } else { None };
+                match qb {
+                    Some(qbits) => {
+                        let (wbits, r, c) = match m.codec {
+                            Codec::Huff4 => {
+                                let h = huff4::Huff4::parse(b)?;
+                                (h.decode_bits(), h.rows, h.cols)
+                            }
+                            Codec::Rans4 => {
+                                let x = rans4::Rans4::parse(b)?;
+                                (x.decode_bits(), x.rows, x.cols)
+                            }
+                        };
+                        let (blob, st) = cube_vault::quant::encode(&wbits, r, c, qbits)?;
+                        let qr = QuantRef { bits: qbits, group: cube_vault::quant::GROUP, max_abs_err: st.max_abs_err, max_err_over_bound: st.max_err_over_bound, rel_rmse: st.rel_rmse };
+                        Ok((blob, ti.map(|t| (t, qr))))
+                    }
+                    None => Ok((b.to_vec(), None)),
+                }
+            })
+            .collect::<Result<_>>()?;
+        let mut blobs = Vec::with_capacity(enc.len());
+        for (blob, q) in enc {
+            if let Some((ti, qr)) = q {
+                tensors[ti].store = format!("q{}", qr.bits);
+                tensors[ti].quant = Some(qr);
+            }
+            blobs.push(blob);
+        }
+        w.put(&blobs, info.e.raw, info.role, (info.layer != u32::MAX).then_some(info.layer as usize), (info.expert != u32::MAX).then_some(info.expert as usize))?;
+        log(&format!("stream {}/{n}", i + 1));
+    }
+    let (sinfo, raw, stored) = w.finish()?;
+    let mut meta = m.clone();
+    meta.lossy = true;
+    meta.level = Some(level.to_string());
+    meta.tensors = tensors;
+    let files: Vec<([u8; 4], Vec<u8>)> = v.manifest.files.clone();
+    let man = Manifest { flags: 0, meta, streams: sinfo, resident: v.manifest.resident.clone(), rope_inv: v.manifest.rope_inv.clone(), files, data: None };
+    man.write(&out.join(MANIFEST))?;
+    Ok(Report { streams: man.streams.len(), raw, stored, lossy: true, arch: m.arch })
 }

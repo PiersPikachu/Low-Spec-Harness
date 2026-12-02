@@ -176,6 +176,7 @@ pub fn read_idx(dir: &Path) -> Result<Legacy> {
         embed_stream: layers,
         lm_head_stream: if tie { layers } else { layers + 1 },
         lossy: false,
+        level: None,
         source: Source { repo: None, packer: format!("legacy WVAULT {ver}"), converted_from: Some(ver) },
         tensors: Vec::new(),
     };
@@ -211,6 +212,7 @@ pub fn read_tensors(dir: &Path) -> Vec<TensorRef> {
                 sub: u("sub"),
                 resident: if store == "resident_f32" { Some((u("res_off")?, u("count")?)) } else { None },
                 alias_of: t.get("alias_of").and_then(|x| x.as_str()).map(String::from),
+                quant: None,
             })
         })
         .collect()
