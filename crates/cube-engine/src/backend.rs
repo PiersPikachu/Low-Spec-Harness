@@ -24,6 +24,16 @@ pub trait Backend: Send {
     fn timing(&self) -> Timing;
     fn pinned_bytes(&self) -> u64;
     fn meta(&self) -> &ModelMeta;
+    /// Tree verification (see `Engine::forward_tree`); backends without it refuse.
+    fn forward_tree(&mut self, _tok: &[u32], _parent: &[Option<usize>]) -> Result<()> {
+        anyhow::bail!("this backend has no tree verification")
+    }
+    fn commit_tree(&mut self, _path: &[usize]) -> Result<()> {
+        anyhow::bail!("this backend has no tree verification")
+    }
+    fn supports_tree(&self) -> bool {
+        false
+    }
     fn expert_stats(&self) -> Option<(u64, u64, usize)> {
         None
     }

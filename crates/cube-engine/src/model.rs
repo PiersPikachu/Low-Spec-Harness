@@ -116,6 +116,8 @@ pub struct Engine {
     pub head: Option<Box<dyn crate::backend::HeadDevice>>,
     /// rank-1 weight patches (--patch)
     pub patches: Option<std::sync::Arc<crate::patch::Patches>>,
+    /// set during `forward_tree`: per token (depth below the first token, parent index in the batch)
+    tree: Option<Vec<(usize, Option<usize>)>>,
 }
 
 impl Engine {
@@ -190,6 +192,7 @@ impl Engine {
             prefix: None,
             head: None,
             patches: None,
+            tree: None,
         })
     }
 
@@ -215,6 +218,65 @@ impl Engine {
         ensure!(p <= self.pos, "setpos {p} beyond position {}", self.pos);
         ensure!(!self.has_ring || self.pos - p <= self.opt.kv_margin, "ring {p} (pos {}, rollback limit {})", self.pos, self.opt.kv_margin);
         self.pos = p;
+        Ok(())
+    }
+
+    /// Tree verification: run a tree of tokens in one weight pass. `parent[i]`: index of token i's parent in `tok`
+    /// (None: it follows the cache directly; must be token 0 only). Token i sits at position pos + depth(i), in a scratch
+    /// KV slot, and attends to the cache plus its ancestors. Logits for every token (`all_logits`). The position does
+    /// not move: `commit_tree` keeps the accepted branch. Not for sliding-window rings or a GPU layer prefix.
+    pub fn forward_tree(&mut self, tok: &[u32], parent: &[Option<usize>]) -> Result<()> {
+        let n = tok.len();
+        ensure!(parent.len() == n && n > 0 && parent[0].is_none(), "tree: token 0 is the root");
+        ensure!(!self.has_ring && self.prefix.is_none(), "tree verification needs a full KV cache on the CPU engine");
+        let mut tr: Vec<(usize, Option<usize>)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = match parent[i] {
+                None => {
+                    ensure!(i == 0, "tree: token {i} has no parent");
+                    0
+                }
+                Some(p) => {
+                    ensure!(p < i, "tree: parent {p} of token {i} must come before it");
+                    tr[p].0 + 1
+                }
+            };
+            tr.push((d, parent[i]));
+        }
+        let pos0 = self.pos;
+        self.tree = Some(tr);
+        let r = self.forward(tok, 2, false);
+        self.tree = None;
+        self.pos = pos0;
+        r
+    }
+
+    /// Keep the branch `path` (indices into the last `forward_tree` batch, root first, each the parent of the next):
+    /// its KV entries move to consecutive slots after the current position, which advances by `path.len()`.
+    pub fn commit_tree(&mut self, path: &[usize]) -> Result<()> {
+        let pos0 = self.pos;
+        ensure!(pos0 + path.len() <= self.opt.ctx, "tree commit beyond the context");
+        let kvd = self.m.kv_heads * self.m.head_dim;
+        for (j, &src) in path.iter().enumerate() {
+            ensure!(src >= j, "tree path out of order");
+            if src == j {
+                continue;
+            }
+            let (s, d) = ((pos0 + src) * kvd, (pos0 + j) * kvd);
+            for kvl in self.kv.iter_mut() {
+                match &mut kvl.kv {
+                    Kv::F32 { k, v } => {
+                        k.copy_within(s..s + kvd, d);
+                        v.copy_within(s..s + kvd, d);
+                    }
+                    Kv::F16 { k, v } => {
+                        k.copy_within(s..s + kvd, d);
+                        v.copy_within(s..s + kvd, d);
+                    }
+                }
+            }
+        }
+        self.pos = pos0 + path.len();
         Ok(())
     }
 
@@ -364,8 +426,11 @@ impl Engine {
         let kvl = &mut self.kv[l];
         let cap = kvl.cap;
         let ring = cap < self.opt.ctx;
+        let tree = self.tree.clone();
         for t in 0..n {
-            let p = pos0 + t;
+            // tree verification: a token sits at position pos0 + its depth (RoPE) but in KV slot pos0 + t, and attends to
+            // the cache before pos0 plus its own ancestors in the batch; otherwise position = slot = pos0 + t
+            let p = pos0 + tree.as_ref().map_or(t, |tr| tr[t].0);
             let qt = &mut q[t * qd..(t + 1) * qd];
             let kt = &mut k[t * kvd..(t + 1) * kvd];
             if let Some(w) = qn {
@@ -386,7 +451,10 @@ impl Engine {
             for hh in 0..nkv {
                 kernels::rope_head(&mut kt[hh * hd..(hh + 1) * hd], cs, sn);
             }
-            let slot = (if ring { p % cap } else { p }) * kvd;
+            let slot = match &tree {
+                Some(_) => (pos0 + t) * kvd,
+                None => (if ring { p % cap } else { p }) * kvd,
+            };
             let vt = &v[t * kvd..(t + 1) * kvd];
             match &mut kvl.kv {
                 Kv::F32 { k: kc, v: vc } => {
@@ -401,6 +469,20 @@ impl Engine {
                 }
             }
             let t0 = if sliding && p + 1 > swin { p + 1 - swin } else { 0 };
+            // KV slots this token attends to, in increasing position order
+            let keys: Vec<usize> = match &tree {
+                Some(tr) => {
+                    let mut anc = vec![t];
+                    let mut c = t;
+                    while let Some(pa) = tr[c].1 {
+                        anc.push(pa);
+                        c = pa;
+                    }
+                    anc.reverse();
+                    (0..pos0).chain(anc.into_iter().map(|a| pos0 + a)).map(|s| s * kvd).collect()
+                }
+                None => (t0..=p).map(|tt| (if ring { tt % cap } else { tt }) * kvd).collect(),
+            };
             let qt: &[f32] = qt;
             let kvref = &kvl.kv;
             let out: Vec<Vec<f32>> = (0..nh)
@@ -408,31 +490,31 @@ impl Engine {
                 .map(|hh| {
                     let qh = &qt[hh * hd..(hh + 1) * hd];
                     let kvh = hh / grp;
-                    let mut sc = vec![0f32; p + 1 - t0];
+                    let mut sc = vec![0f32; keys.len()];
                     let mut mx = -1e30f32;
                     let snk = sinks.map_or(0.0, |s| s[hh]);
                     if sinks.is_some() && snk > mx {
                         mx = snk;
                     }
-                    let idx = |tt: usize| (if ring { tt % cap } else { tt }) * kvd + kvh * hd;
+                    let idx = |i: usize| keys[i] + kvh * hd;
                     match kvref {
                         Kv::F32 { k: kc, .. } => {
-                            for tt in t0..=p {
-                                let kk = &kc[idx(tt)..idx(tt) + hd];
+                            for i in 0..keys.len() {
+                                let kk = &kc[idx(i)..idx(i) + hd];
                                 let mut s = 0f32;
                                 for d in 0..hd {
                                     s += qh[d] * kk[d];
                                 }
                                 s *= scale;
-                                sc[tt - t0] = s;
+                                sc[i] = s;
                                 if s > mx {
                                     mx = s;
                                 }
                             }
                         }
                         Kv::F16 { k: kc, .. } => {
-                            for tt in t0..=p {
-                                let kk = &kc[idx(tt)..idx(tt) + hd];
+                            for i in 0..keys.len() {
+                                let kk = &kc[idx(i)..idx(i) + hd];
                                 let mut a = [0f32; 8];
                                 let mut d = 0;
                                 while d < hd {
@@ -442,7 +524,7 @@ impl Engine {
                                     d += 8;
                                 }
                                 let s = (((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))) * scale;
-                                sc[tt - t0] = s;
+                                sc[i] = s;
                                 if s > mx {
                                     mx = s;
                                 }
@@ -458,18 +540,18 @@ impl Engine {
                     let mut o = vec![0f32; hd];
                     match kvref {
                         Kv::F32 { v: vc, .. } => {
-                            for tt in t0..=p {
-                                let vv = &vc[idx(tt)..idx(tt) + hd];
-                                let w = sc[tt - t0] * inv;
+                            for i in 0..keys.len() {
+                                let vv = &vc[idx(i)..idx(i) + hd];
+                                let w = sc[i] * inv;
                                 for d in 0..hd {
                                     o[d] += w * vv[d];
                                 }
                             }
                         }
                         Kv::F16 { v: vc, .. } => {
-                            for tt in t0..=p {
-                                let vv = &vc[idx(tt)..idx(tt) + hd];
-                                let w = sc[tt - t0] * inv;
+                            for i in 0..keys.len() {
+                                let vv = &vc[idx(i)..idx(i) + hd];
+                                let w = sc[i] * inv;
                                 for d in 0..hd {
                                     o[d] = w.mul_add(f16_to_f32(vv[d]), o[d]);
                                 }
@@ -1224,6 +1306,15 @@ impl Engine {
 impl crate::backend::Backend for Engine {
     fn forward(&mut self, tok: &[u32], logits: u8, dump: bool) -> Result<()> {
         Engine::forward(self, tok, logits, dump)
+    }
+    fn forward_tree(&mut self, tok: &[u32], parent: &[Option<usize>]) -> Result<()> {
+        Engine::forward_tree(self, tok, parent)
+    }
+    fn commit_tree(&mut self, path: &[usize]) -> Result<()> {
+        Engine::commit_tree(self, path)
+    }
+    fn supports_tree(&self) -> bool {
+        !self.has_ring && self.prefix.is_none()
     }
     fn logits(&self) -> &[f32] {
         &self.logits

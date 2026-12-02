@@ -21,6 +21,8 @@ const USAGE: &str = "usage:
                                         precision gate: KL and top-token agreement vs lossless on fixed text
                                         (--write: store the certificate in the level vault; a FAIL is then refused
                                         by the engine unless --allow-failed-gate)
+  cube spec <target> <draft> [--k N] [--tokens N] [--tree W[,W..]]   speculative decoding (--tree: also as a tree, greedy)
+  cube treecheck <vault>                tree verification pass == plain passes along each branch (bit for bit)
   cube draftcheck <target vault> <draft vault>... [--tokens N] [--chunk N] [--text FILE]
                                         how often the target's next token is in each draft's top 1/2/3/4 (fixed text)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
@@ -121,6 +123,7 @@ fn run() -> Result<()> {
         }
         Some("gate") => gate(&a),
         Some("draftcheck") => draftcheck(&a),
+        Some("treecheck") => treecheck(&a),
         Some("yarn") => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(a.get(2).context(USAGE)?)?)?;
             let hd = c["head_dim"].as_u64().context("head_dim")? as usize;
@@ -504,10 +507,29 @@ fn spec(a: &[String]) -> Result<()> {
     println!("SPEC  {} tokens, {:.2} tok/s decode, {spec_s:.1} s total\n  {}", sp.len(), st.tok_s, show(&sp));
     println!("{}", ss.line(k, sp.len()));
     println!("speed-up (decode) x{:.2}", st.tok_s / rs.tok_s.max(1e-9));
+    let same = |x: &[u32]| r.iter().zip(x).position(|(a, b)| a != b).or((r.len() != x.len()).then(|| r.len().min(x.len())));
     if temp <= 0.0 {
-        match r.iter().zip(&sp).position(|(x, y)| x != y).or((r.len() != sp.len()).then(|| r.len().min(sp.len()))) {
+        match same(&sp) {
             None => println!("MATCH: greedy output IDENTICAL to the target alone ({} tokens)", r.len()),
             Some(i) => bail!("MISMATCH at token {i}: plain {:?} spec {:?}", r.get(i), sp.get(i)),
+        }
+    }
+    // --tree W[,W2..]: the same draft as a tree (chain + W-1 side candidates per depth), greedy only
+    if let Some(ws) = opt("--tree") {
+        anyhow::ensure!(temp <= 0.0, "--tree is greedy only (temp 0)");
+        for w in ws.split(',').map(|x| x.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>()? {
+            t.reset();
+            d.reset();
+            let tm = Instant::now();
+            let (tr, _, tt, ts) = cube_engine::spec::generate_tree(&mut t, d.as_mut(), k, w, &prompt, ntok, &eos, &mut |_| false)?;
+            let tree_s = tm.elapsed().as_secs_f64();
+            println!("TREE w={w} {} tokens, {:.2} tok/s decode, {tree_s:.1} s total", tr.len(), tt.tok_s);
+            println!("{}", ts.line(k, tr.len()).replacen("speculative", &format!("tree w={w}"), 1));
+            println!("speed-up (decode) x{:.2} vs plain, x{:.2} vs the chain", tt.tok_s / rs.tok_s.max(1e-9), tt.tok_s / st.tok_s.max(1e-9));
+            match same(&tr) {
+                None => println!("MATCH: tree w={w} output IDENTICAL to the target alone ({} tokens)", r.len()),
+                Some(i) => bail!("MISMATCH (tree w={w}) at token {i}: plain {:?} tree {:?}", r.get(i), tr.get(i)),
+            }
         }
     }
     Ok(())
@@ -1032,5 +1054,52 @@ fn draftcheck(a: &[String]) -> Result<()> {
         );
     }
     println!("time {:.1}s, threads {threads}", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `cube treecheck <vault>`: a tree verification pass must give the same logits as plain passes along each branch
+/// (bit for bit), and after commit_tree the cache must continue exactly like the plain path.
+fn treecheck(a: &[String]) -> Result<()> {
+    let vdir = a.get(2).context(USAGE)?;
+    let mut ex = Vec::new();
+    let (o, _, _) = engine_opts(a, 3, &mut ex)?;
+    let o = cube_engine::Options { ctx: 256, ..o };
+    let mut e = cube_engine::Engine::open(Vault::open(vdir)?, o)?;
+    let v = e.m.vocab;
+    let tk = |i: u32| (1000 + 7919 * i) % v as u32;
+    let prompt: Vec<u32> = (0..10).map(tk).collect();
+    // tree: 0 root, 1-3 chain, 4 sibling of 1 (depth 1), 5 sibling of 2 (depth 2), 6 child of 5 (depth 3)
+    let tok = vec![tk(20), tk(21), tk(22), tk(23), tk(24), tk(25), tk(26)];
+    let parent = vec![None, Some(0), Some(1), Some(2), Some(0), Some(1), Some(5)];
+    let branches: Vec<Vec<usize>> = vec![vec![0, 1, 2, 3], vec![0, 4], vec![0, 1, 5, 6]];
+    e.forward(&prompt, 0, false)?;
+    let p0 = e.pos;
+    e.forward_tree(&tok, &parent)?;
+    anyhow::ensure!(e.pos == p0, "forward_tree moved the position");
+    let tl = e.all_logits.clone();
+    let mut bad = 0;
+    for b in &branches {
+        e.set_pos(p0)?;
+        let seq: Vec<u32> = b.iter().map(|&i| tok[i]).collect();
+        e.forward(&seq, 2, false)?;
+        for (j, &i) in b.iter().enumerate() {
+            let same = e.all_logits[j * v..(j + 1) * v] == tl[i * v..(i + 1) * v];
+            bad += usize::from(!same);
+            println!("branch {b:?} node {i}: {}", if same { "identical" } else { "DIFFERENT" });
+        }
+    }
+    // commit branch [0, 1, 5] then one more token; compare with the plain path [0, 1, 5, 6]
+    e.set_pos(p0)?;
+    e.forward_tree(&tok, &parent)?;
+    e.commit_tree(&[0, 1, 5])?;
+    e.forward(&[tok[6]], 1, false)?;
+    let after = e.logits.clone();
+    e.set_pos(p0)?;
+    e.forward(&[tok[0], tok[1], tok[5], tok[6]], 1, false)?;
+    let same = after == e.logits;
+    bad += usize::from(!same);
+    println!("commit [0, 1, 5] then token 6: {}", if same { "identical to the plain path" } else { "DIFFERENT" });
+    println!("{}", if bad == 0 { "TREE CHECK PASS" } else { "TREE CHECK FAIL" });
+    anyhow::ensure!(bad == 0, "tree check failed");
     Ok(())
 }
