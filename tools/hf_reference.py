@@ -68,6 +68,9 @@ def reference(hf, prompts, gen):
         from transformers import Mxfp4Config
         kw['quantization_config'] = Mxfp4Config(dequantize=True)
     m = AutoModelForCausalLM.from_pretrained(hf, dtype=torch.float32, **kw)
+    # transformers < 5.2x dequantizes MXFP4 experts to bf16 on CPU and runs them in bf16 (relL2 ~5e-3 on its own);
+    # MXFP4 values are exact in bf16 and in f32, so casting back to f32 gives the exact float32 reference
+    m = m.float()
     m.eval()
     logits, toks = [], []
     with torch.no_grad():
