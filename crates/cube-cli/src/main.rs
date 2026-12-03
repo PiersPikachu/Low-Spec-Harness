@@ -515,6 +515,9 @@ fn spec(a: &[String]) -> Result<()> {
     let tok = cube_core::template::Tok::from_vault(&v).ok();
     let mut o = cube_engine::Options { ctx, resident_mb: -1.0, threads, ..Default::default() };
     auto_ram(&v, &mut o);
+    // a tree pass is one target batch: room for the largest --tree-budget (the app uses 512 with GPU products)
+    let maxb = opt("--tree-budget").map_or(0, |b| b.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).max().unwrap_or(0));
+    o.batch = if flag("--gpu-offload") { 512 } else { o.batch.max(maxb + 1) };
     let mut t = cube_engine::Engine::open(v, o.clone())?;
     if let Some(p) = cli_patches(a, &t.m.clone())? {
         t.attach_patches(p);

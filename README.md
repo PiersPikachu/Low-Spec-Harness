@@ -193,7 +193,8 @@ branch is compacted afterwards). A tree pass gives bit-identical logits to plain
 * Config *Draft tree: candidates per node* (`tree_w`, 3; 1 = chain), *nodes per pass* (`tree_budget`, 24; 0 = the
   chain with w-1 side leaves per depth): best-first, the node the draft rates most likely to be reached is expanded next,
   side branches included, every branch at most k deep (uncapped, the 14B kept 3.22 tokens per pass instead of 5.80:
-  the draft rates its own long chains too likely).
+  the draft rates its own long chains too likely). Up to 128 nodes (and at most the target's prompt batch: 512 with GPU
+  products); `scripts\checks\tree_size_bench.bat` measures 24-64 nodes at depth 8 and 12.
 * Greedy: the target's argmax picks the branch - output identical to the target alone.
 * Sampling, `tree_verify`: `match` (default) - children are the draft's top tokens and the target draws each token with
   its own sampler and random numbers: the same output as the target alone for the same seed. `rrs` - children drawn from

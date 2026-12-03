@@ -1439,7 +1439,7 @@ const FIELDS: [(&str, &str, &str); 30] = [
     ("draft", "Speculative draft (auto, none, or a vault name)", "str"),
     ("k", "Draft tokens per round (k)", "int"),
     ("tree_w", "Draft tree: candidates per node (1 = chain)", "int"),
-    ("tree_budget", "Draft tree: nodes per pass (0 = chain + side leaves, max 31)", "int"),
+    ("tree_budget", "Draft tree: nodes per pass (0 = chain + side leaves, max 128; at most the prompt batch)", "int"),
     ("tree_verify", "Draft tree when sampling: match (same output as without a draft) or rrs", "str"),
     ("prefill_batch", "Prompt tokens per weight pass (0 = auto: 64 when the model streams, 512 with GPU products)", "int"),
     ("gpu_offload", "Streamed dense model: matrix products on the GPU (auto, on, off)", "str"),
