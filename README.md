@@ -160,8 +160,8 @@ patches) and the exact tokens; a file is used only if it holds exactly those tok
 saved and loaded the same way (on the GPU, or the CPU engine); without one the draft reads the prefix itself.
 The loaded cache is a byte copy, so the reply is the same as without it (`cube kvcheck <vault>`: logits bit-identical
 to one pass; checked here on Qwen3-0.6B with three tools, 1031 tokens: 41.7 s -> 1.5 s, the same reply). Measured, the
-14B with six tools: 3374 shared tokens saved in 0.8 s; next session 337 s -> 57 s (most of it the draft reading the
-prefix, before the draft's own cache), the same reply.
+14B with six tools (RTX 3060 draft): 3374 shared tokens saved in 0.8 s; a new session loads the 14B's and the draft's
+caches in 0.9 s instead of reading for 337 s - the whole 23-token reply 42.4 s instead of 428.7 s, the same reply.
 
 * Config *kv_cache_mb* (4096): the least recently used files beyond it are removed after a save; 0 = off. Dense
   models on the CPU engine (with or without the GPU matrix offload); not MoE, rings, GPU-resident or split.
