@@ -68,8 +68,8 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 21] = [
-    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32", "mvb_tile",
+const NAMES: [&str; 25] = [
+    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32", "mvb_tile", "tile64r32", "tile64r64", "tile32r64", "tile16r64",
 ];
 
 /// tokens per product at which the matrix offload decodes a huffman4 matrix once into bf16 and multiplies all tokens
@@ -1248,7 +1248,9 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
             unsafe { cu::memcpy_htod_sync(self.xb, &x[t0c * cols..(t0c + m) * cols]) }.map_err(|e| anyhow!("{e:?}"))?;
             let mut t = 0;
             while t < m {
-                if dense && cols % 16 == 0 {
+                // mvb_tile measured slower than mvb_dense32 on the 14B (products 28.4 s vs 22.1 s per 512-token pass);
+                // `cube gpubench` times the variants before one replaces mvb_dense32 here
+                if dense && cols % 16 == 0 && false {
                     let c = (m - t).min(64);
                     launch_k(&self.k, "mvb_tile", (w.rows as u32).div_ceil(32), 128, args![self.wdense, w.rows, w.cols, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, c as i32])?;
                     t += c;
@@ -1313,4 +1315,104 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
             self.att_calls
         )
     }
+}
+
+
+/// `cube gpubench`: one layer's largest huffman4 matrix and `n` tokens through every prompt kernel - time per call
+/// (synchronized) and whether its output is bit-identical to the fused kernel; and host-to-VRAM copy speed from
+/// pageable and from page-locked memory.
+pub fn kernel_bench(v: &Vault, layer: usize, n: usize) -> Result<String> {
+    use std::fmt::Write as _;
+    let g = gpu().context("no CUDA device")?;
+    g.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+    let k = kernels(&g)?;
+    let m = v.meta();
+    ensure!(m.codec == Codec::Huff4 && m.arch == Arch::Dense && m.level.is_none(), "gpubench needs a lossless dense huffman4 vault");
+    let mut mem = Mem { ptrs: Vec::new(), bytes: 0 };
+    let mats = upload_stream(&mut mem, v, layer, m.codec)?;
+    let w = *mats.iter().max_by_key(|d| d.rows as i64 * d.cols as i64).unwrap();
+    let (rows, cols) = (w.rows as usize, w.cols as usize);
+    let mut out = String::new();
+    writeln!(out, "layer {layer}: {rows} x {cols} matrix, {n} tokens")?;
+    let mut rng = 12345u64;
+    let x: Vec<f32> = (0..n * cols).map(|_| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; ((rng >> 40) as f32 / (1u64 << 24) as f32) - 0.5 }).collect();
+    let xb = mem.upload(&x)?;
+    let yb = mem.alloc(4 * n * rows)?;
+    let wd = mem.alloc(2 * rows * cols)?;
+    let sync = || unsafe { cudarc::driver::sys::cuCtxSynchronize() };
+    let get = |p: u64| -> Result<Vec<f32>> {
+        let mut h = vec![0f32; n * rows];
+        unsafe { cu::memcpy_dtoh_sync(&mut h, p) }.map_err(|e| anyhow!("{e:?}"))?;
+        Ok(h)
+    };
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        f()?;
+        sync();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            f()?;
+        }
+        sync();
+        Ok(t0.elapsed().as_secs_f64() * 1e3 / 3.0)
+    };
+    let fused_ms = time(&mut || {
+        let mut t = 0;
+        while t < n {
+            let c = (n - t).min(NBMAX);
+            mvb_k(&k, &w, xb + (4 * t * cols) as u64, yb + (4 * t * rows) as u64, 0, false, c)?;
+            t += c;
+        }
+        Ok(())
+    })?;
+    let reference = get(yb)?;
+    let flops = 2.0 * rows as f64 * cols as f64 * n as f64;
+    writeln!(out, "  fused mvb_huff16 (decode per 16 tokens): {fused_ms:8.2} ms  {:6.0} GFLOP/s", flops / fused_ms / 1e6)?;
+    let unpack_ms = time(&mut || launch_k(&k, "unpack_huff", (w.rows as u32).div_ceil(16), 64, args![w.es, w.off, w.sm, w.tab, w.rows, w.cols, wd]))?;
+    writeln!(out, "  unpack_huff (once per matrix):           {unpack_ms:8.2} ms")?;
+    let variants: [(&str, usize, u32); 6] = [("mvb_dense32", 32, 0), ("mvb_tile", 64, 32), ("tile64r32", 64, 32), ("tile64r64", 64, 64), ("tile32r64", 32, 64), ("tile16r64", 16, 64)];
+    for (name, per, rb) in variants {
+        if rb > 0 && cols % 16 != 0 {
+            continue;
+        }
+        unsafe { cu::memset_d8_sync(yb, 0, 4 * n * rows) }.map_err(|e| anyhow!("{e:?}"))?;
+        let ms = time(&mut || {
+            let mut t = 0;
+            while t < n {
+                let c = (n - t).min(per);
+                let (xo, yo) = (xb + (4 * t * cols) as u64, yb + (4 * t * rows) as u64);
+                if rb == 0 {
+                    launch_k(&k, name, (w.rows as u32).div_ceil(16), 64, args![wd, w.rows, w.cols, xo, yo, 0u64, 0i32, c as i32])?;
+                } else {
+                    launch_k(&k, name, (w.rows as u32).div_ceil(rb), rb * 4, args![wd, w.rows, w.cols, xo, yo, c as i32])?;
+                }
+                t += c;
+            }
+            Ok(())
+        })?;
+        let same = get(yb)?.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits());
+        writeln!(out, "  {name:<12} ({per:>2} tokens per launch):     {ms:8.2} ms  {:6.0} GFLOP/s  {}", flops / ms / 1e6, if same { "bit-identical" } else { "DIFFERS" })?;
+    }
+    // copies to VRAM: 256 MB from pageable and page-locked host memory
+    let nb = 256usize << 20;
+    let dst = mem.alloc(nb)?;
+    let pageable = vec![1u8; nb];
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        unsafe { cu::memcpy_htod_sync(dst, &pageable) }.map_err(|e| anyhow!("{e:?}"))?;
+    }
+    let pg = 3.0 * nb as f64 / t0.elapsed().as_secs_f64() / 1e9;
+    let mut locked = cube_engine::abuf::AlignedBuf::zeroed(nb);
+    let reg = unsafe { cudarc::driver::sys::cuMemHostRegister_v2(locked.as_mut_ptr() as *mut c_void, nb, 1) } == cudarc::driver::sys::CUresult::CUDA_SUCCESS;
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        unsafe { cu::memcpy_htod_sync(dst, &locked[..]) }.map_err(|e| anyhow!("{e:?}"))?;
+    }
+    let lk = 3.0 * nb as f64 / t0.elapsed().as_secs_f64() / 1e9;
+    if reg {
+        unsafe {
+            let _ = cudarc::driver::sys::cuMemHostUnregister(locked.as_mut_ptr() as *mut c_void);
+        }
+    }
+    writeln!(out, "  copy to VRAM: pageable {pg:.1} GB/s, page-locked {lk:.1} GB/s{}", if reg { "" } else { " (lock failed)" })?;
+    Ok(out)
 }

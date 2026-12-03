@@ -28,6 +28,9 @@ const USAGE: &str = "usage:
                                         rejection sampling (exact in distribution; check with --dist N)
   cube treecheck <vault>                tree verification pass == plain passes along each branch (bit for bit)
                                         (--gpu-offload / --host-offload: on that path)
+  cube gpubench <vault> [--tokens N] [--layer L]
+                                        prompt kernels on one layer's largest matrix: ms, GFLOP/s, bit-identity to the
+                                        fused kernel; copy speed to VRAM (pageable / page-locked)
   cube kvcheck <vault> [--gpu-offload|--host-offload] [engine options]
                                         saved prompt cache: 30 tokens saved, loaded into a new engine, 10 more tokens -
                                         logits bit-identical to one 40-token pass; other tokens refused
@@ -137,6 +140,13 @@ fn run() -> Result<()> {
         Some("treecheck") => treecheck(&a),
         Some("offloadcheck") => offloadcheck(&a),
         Some("kvcheck") => kvcheck(&a),
+        Some("gpubench") => {
+            let v = Vault::open(a.get(2).context(USAGE)?)?;
+            let n = a.iter().position(|x| x == "--tokens").and_then(|i| a.get(i + 1)).map_or(Ok(512), |x| x.parse())?;
+            let l = a.iter().position(|x| x == "--layer").and_then(|i| a.get(i + 1)).map_or(Ok(0), |x| x.parse())?;
+            print!("{}", cube_gpu::kernel_bench(&v, l, n)?);
+            Ok(())
+        }
         Some("yarn") => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(a.get(2).context(USAGE)?)?)?;
             let hd = c["head_dim"].as_u64().context("head_dim")? as usize;

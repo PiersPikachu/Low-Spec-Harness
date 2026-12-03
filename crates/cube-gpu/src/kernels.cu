@@ -125,6 +125,50 @@ extern "C" __global__ void __launch_bounds__(128) mvb_tile(const u16 *W, int row
     }
 }
 
+// Variants of mvb_tile for `cube gpubench` (same arithmetic, same bits): RB rows per block (RB*4 threads), up to T tokens
+// per launch; each lane's column block padded by 4 floats so the 4 lanes' 16-byte loads fall in different banks.
+template <int T, int RB> __device__ void mvb_tilev(const u16 *W, int rows, int cols, const float *__restrict__ x, float *__restrict__ y, int n) {
+    __shared__ __align__(16) float xs[4 * (T * (TC / 4) + 4)];
+    const int LS = T * (TC / 4) + 4;
+    int r = blockIdx.x * RB + (threadIdx.x >> 2), k = threadIdx.x & 3, L = cols >> 2; bool live = r < rows; float s[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) s[t] = 0.f;
+    const u16 *wr = W + ((u64)(live ? r : 0) * 4 + k) * L;
+    for (int jc = 0; jc < cols; jc += TC) {
+        int w = min(TC, cols - jc);
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < T * TC; idx += blockDim.x) {
+            int t = idx / TC, c = idx % TC;
+            xs[(c & 3) * LS + t * (TC / 4) + (c >> 2)] = (t < n && c < w) ? x[(u64)t * cols + jc + c] : 0.f;
+        }
+        __syncthreads();
+        if (live) {
+            int cnt = w >> 2, i0 = jc >> 2;
+            const float *xl = xs + k * LS;
+            for (int i = 0; i < cnt; i += 4) {
+                float w0 = __uint_as_float((u32)wr[i0 + i] << 16), w1 = __uint_as_float((u32)wr[i0 + i + 1] << 16);
+                float w2 = __uint_as_float((u32)wr[i0 + i + 2] << 16), w3 = __uint_as_float((u32)wr[i0 + i + 3] << 16);
+#pragma unroll
+                for (int t = 0; t < T; t++) {
+                    if (t < n) {
+                        float4 xv = *(const float4 *)&xl[t * (TC / 4) + i];
+                        s[t] += w0 * xv.x; s[t] += w1 * xv.y; s[t] += w2 * xv.z; s[t] += w3 * xv.w;
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        float v = s[t]; v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (live && k == 0 && t < n) y[(u64)t * rows + r] = v;
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) tile64r32(const u16 *W, int rows, int cols, const float *x, float *y, int n) { mvb_tilev<64, 32>(W, rows, cols, x, y, n); }
+extern "C" __global__ void __launch_bounds__(256) tile64r64(const u16 *W, int rows, int cols, const float *x, float *y, int n) { mvb_tilev<64, 64>(W, rows, cols, x, y, n); }
+extern "C" __global__ void __launch_bounds__(256) tile32r64(const u16 *W, int rows, int cols, const float *x, float *y, int n) { mvb_tilev<32, 64>(W, rows, cols, x, y, n); }
+extern "C" __global__ void __launch_bounds__(256) tile16r64(const u16 *W, int rows, int cols, const float *x, float *y, int n) { mvb_tilev<16, 64>(W, rows, cols, x, y, n); }
+
 // one embedding row, 4 threads (one per stream)
 extern "C" __global__ void embed_huff(const u8 *es, const u32 *off, const u8 *sm, const u16 *lut, int cols, int tok, float *out) {
     int k = threadIdx.x; u32 pos = off[4 * (u64)tok + k]; u64 a = 0; int nb = 0; const u8 *smr = sm + (u64)tok * cols;
