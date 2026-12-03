@@ -141,12 +141,14 @@ branch is compacted afterwards). A tree pass gives bit-identical logits to plain
 
 * Config *Draft tree: candidates per node* (`tree_w`, 3; 1 = chain), *nodes per pass* (`tree_budget`, 24; 0 = the
   chain with w-1 side leaves per depth): best-first, the node the draft rates most likely to be reached is expanded next,
-  side branches included, as deep as the budget allows.
+  side branches included, every branch at most k deep (uncapped, the 14B kept 3.22 tokens per pass instead of 5.80:
+  the draft rates its own long chains too likely).
 * Greedy: the target's argmax picks the branch - output identical to the target alone.
-* Sampling, `tree_verify`: `rrs` (default) - children drawn from the draft without replacement, recursive rejection
-  sampling over them (SpecInfer's multi-candidate speculative sampling); every token distributed exactly as the target's
-  sampler. `match` - children are the draft's top tokens and the target draws each token with its own sampler and random
-  numbers: the same output as the target alone for the same seed.
+* Sampling, `tree_verify`: `match` (default) - children are the draft's top tokens and the target draws each token with
+  its own sampler and random numbers: the same output as the target alone for the same seed. `rrs` - children drawn from
+  the draft without replacement, recursive rejection sampling over them (SpecInfer's multi-candidate speculative
+  sampling); every token distributed exactly as the target's sampler. 14B at temp 0.7, 24 nodes: match 4.43 tokens per
+  pass, rrs 3.22.
 * `cube spec ... --tree W[,..] [--tree-budget N[,..]] [--tree-verify match,rrs]`; `--dist N` with `--tree` tests a tree's
   distribution.
 * Measured, lossless Hermes 14B (C: NVMe) + Qwen3-1.7B draft on the RTX 3060, greedy, k=8: target alone 0.19 tok/s; chain

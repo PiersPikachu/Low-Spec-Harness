@@ -239,7 +239,7 @@ pub enum TreeVerify {
 pub struct TreeOpts {
     /// children per expanded node
     pub w: usize,
-    /// static tree: the chain's length (dynamic trees are limited by the budget only)
+    /// maximum depth of every branch (static tree: the chain's length)
     pub depth: usize,
     /// 0: static tree (the draft's chain of `depth` tokens, each depth with w-1 side leaves); N: dynamic tree of up to N
     /// nodes, best-first: the node the draft rates most likely to be reached is expanded next, side branches included
@@ -384,8 +384,9 @@ pub fn generate_tree(
             break;
         }
         // node i uses KV slot pos+i: at most ctx-pos nodes, and the target's batch
-        // static: the chain is `depth` long; dynamic: branches may run as deep as the budget allows
-        let maxd = if o.budget > 0 { o.budget } else { o.depth }.min(max_new - out.len()).min(ctx - pos - 1).max(1);
+        // every branch at most `depth` deep. Measured (14B + 1.7B, greedy, w=3, 24 nodes): capped at 8, 5.80 tokens per
+        // pass; uncapped, 3.22 - the draft rates its own long chains too likely and the nodes go to depth, not breadth
+        let maxd = o.depth.min(max_new - out.len()).min(ctx - pos - 1).max(1);
         let want = if o.budget > 0 { o.budget } else { o.depth * o.w } + 1;
         let cap = want.min(t.batch().max(2)).min(ctx - pos).max(2);
         // build the tree

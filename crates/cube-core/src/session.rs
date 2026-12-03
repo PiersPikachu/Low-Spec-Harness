@@ -64,7 +64,7 @@ impl Spec {
     pub fn configure(&mut self, cfg: &Config) {
         self.tree_w = cfg.i64("tree_w").clamp(1, 8) as usize;
         self.tree_budget = cfg.i64("tree_budget").clamp(0, 31) as usize;
-        self.tree_rrs = cfg.str("tree_verify").trim() != "match";
+        self.tree_rrs = cfg.str("tree_verify").trim() == "rrs";
     }
 }
 

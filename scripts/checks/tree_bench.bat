@@ -1,9 +1,10 @@
 @echo off
 REM tree_bench.bat - draft trees on the lossless 14B + Qwen3-1.7B draft (GPU), 48 tokens, k=8.
-REM   1. greedy: best-first trees w=3 with 16, 24 and 31 nodes          - must print MATCH
-REM   2. temp 0.7, seed 7: w=3, 24 nodes, "match" (same output as the 14B alone, must print MATCH) and "rrs"
-REM      (exact in distribution; its proposal now keeps w candidates where top-p left one)
-REM   3. the app path: cube chat with the default Config (draft auto, tree_w 3, tree_budget 24) - stats line shows the tree
+REM Best-first trees, every branch at most k=8 deep (as in the 5.80 tokens/pass run; uncapped gave 3.22).
+REM   1. greedy: w=3 with 16, 24 and 31 nodes                              - must print MATCH
+REM   2. temp 0.7, seed 7: w=3, 24 nodes, "match" (must print MATCH) and "rrs"
+REM   3. the app path: cube chat with your Config but --draft auto --ctx 4096 (your Config has draft none and ctx 40960:
+REM      40960 tokens of KV for the 14B is ~13.4 GB of RAM) - the banner must name the draft, the stats line the tree
 REM Every spec run starts with the 14B alone (PLAIN, ~2.7 min). Time: ~20 min. Log: data\logs\tree_bench_log.txt
 setlocal EnableDelayedExpansion
 cd /d "%~dp0..\.."
@@ -23,9 +24,9 @@ echo [!time!] 1/3 greedy, best-first trees w=3: 16, 24, 31 nodes
 echo [!time!] 2/3 temp 0.7: match and rrs, w=3, 24 nodes
 >> "%LOG%" echo === temp 0.7
 "%CUBE%" spec "%T%" "%D%" --tokens 48 --k 8 --temp 0.7 --seed 7 --tree 3 --tree-budget 24 --tree-verify match,rrs >> "%LOG%" 2>&1
-echo [!time!] 3/3 the app path: cube chat, default Config, 48 tokens
+echo [!time!] 3/3 the app path: cube chat --draft auto --ctx 4096, 48 tokens
 >> "%LOG%" echo === cube chat (app path)
-"%CUBE%" chat "%T%" --prompt "In one sentence, what is lossless compression?" --max-new 48 >> "%LOG%" 2>&1
+"%CUBE%" chat "%T%" --prompt "In one sentence, what is lossless compression?" --max-new 48 --draft auto --ctx 4096 >> "%LOG%" 2>&1
 echo [!time!] done
 findstr /C:"===" /C:"tok/s" /C:"per target pass" /C:"MATCH" /C:"speculative decoding" /C:"rror" "%LOG%"
 :done

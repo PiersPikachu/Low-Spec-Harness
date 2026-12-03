@@ -1440,7 +1440,7 @@ const FIELDS: [(&str, &str, &str); 26] = [
     ("k", "Draft tokens per round (k)", "int"),
     ("tree_w", "Draft tree: candidates per node (1 = chain)", "int"),
     ("tree_budget", "Draft tree: nodes per pass (0 = chain + side leaves, max 31)", "int"),
-    ("tree_verify", "Draft tree when sampling: rrs (higher acceptance) or match (same output as without draft)", "str"),
+    ("tree_verify", "Draft tree when sampling: match (same output as without a draft) or rrs", "str"),
     ("moe_prefetch", "MoE: next-layer experts to prefetch per token (-1 = auto, 0 = off)", "int"),
     ("patch", "Weight patch file (.wpat rank-1 patches, blank = none)", "str"),
     ("artifact_run_by_model", "Model may run artifact code (off, ask, auto)", "runmode"),
