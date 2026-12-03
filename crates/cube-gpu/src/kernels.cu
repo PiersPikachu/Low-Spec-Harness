@@ -44,6 +44,44 @@ extern "C" __global__ void __launch_bounds__(64) mvb_huff1(const u8 *es, const u
 extern "C" __global__ void __launch_bounds__(64) mvb_huff4(const u8 *es, const u32 *off, const u8 *sm, const u16 *lut, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_huff<4>(es, off, sm, lut, rows, cols, x, y, bias, acc, n); }
 extern "C" __global__ void __launch_bounds__(64) mvb_huff16(const u8 *es, const u32 *off, const u8 *sm, const u16 *lut, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_huff<NBMAX>(es, off, sm, lut, rows, cols, x, y, bias, acc, n); }
 
+// Prompts through the matrix offload: a huffman4 matrix decoded once into bf16 (exact: the vault's weights are bf16),
+// then multiplied by many tokens. mvb_dense runs mvb_huff's arithmetic step for step (same 4 threads per row, same column
+// order, same products and lane sums), so its results are bit-identical to mvb_huff for any number of tokens.
+extern "C" __global__ void __launch_bounds__(64) unpack_huff(const u8 *es, const u32 *off, const u8 *sm, const u16 *glut, int rows, int cols, u16 *W) {
+    __shared__ u16 lut[1 << LMAX];
+    for (int i = threadIdx.x; i < (1 << LMAX); i += blockDim.x) lut[i] = glut[i];
+    __syncthreads();
+    int r = blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2), k = threadIdx.x & 3;
+    if (r >= rows) return;
+    u32 pos = off[4 * (u64)r + k]; u64 a = 0; int nb = 0; const u8 *smr = sm + (u64)r * cols; u32 nxt = ld4(es + pos); pos += 4;
+    u16 *wr = W + (u64)r * cols;
+    for (int j = k; j < cols; j += 4) {
+        if (nb < 12) { a |= (u64)nxt << nb; nb += 32; nxt = ld4(es + pos); pos += 4; }
+        u32 e = lut[a & 4095]; int l = e >> 8; a >>= l; nb -= l;
+        u32 sy = smr[j];
+        wr[j] = (u16)(((sy & 0x80u) << 8) | ((e & 255u) << 7) | (sy & 0x7Fu));
+    }
+}
+template <int NB> __device__ void mvb_dense(const u16 *W, int rows, int cols, const float *__restrict__ x, float *__restrict__ y, const float *__restrict__ bias, int acc, int n) {
+    int r = blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2), k = threadIdx.x & 3; bool live = r < rows; float s[NB];
+#pragma unroll
+    for (int t = 0; t < NB; t++) s[t] = 0.f;
+    if (live) {
+        const u16 *wr = W + (u64)r * cols;
+        for (int j = k; j < cols; j += 4) {
+            float w = __uint_as_float((u32)wr[j] << 16);
+#pragma unroll
+            for (int t = 0; t < NB; t++) if (t < n) s[t] += w * x[(u64)t * cols + j];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        float v = s[t]; v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (live && k == 0 && t < n) { float o = v + (bias ? bias[r] : 0.f); u64 yi = (u64)t * rows + r; if (acc) y[yi] += o; else y[yi] = o; }
+    }
+}
+extern "C" __global__ void __launch_bounds__(64) mvb_dense32(const u16 *W, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_dense<32>(W, rows, cols, x, y, bias, acc, n); }
+
 // one embedding row, 4 threads (one per stream)
 extern "C" __global__ void embed_huff(const u8 *es, const u32 *off, const u8 *sm, const u16 *lut, int cols, int tok, float *out) {
     int k = threadIdx.x; u32 pos = off[4 * (u64)tok + k]; u64 a = 0; int nb = 0; const u8 *smr = sm + (u64)tok * cols;

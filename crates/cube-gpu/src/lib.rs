@@ -68,9 +68,13 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 18] = [
-    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list",
+const NAMES: [&str; 20] = [
+    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32",
 ];
+
+/// tokens per product at which the matrix offload decodes a huffman4 matrix once into bf16 and multiplies all tokens
+/// against it (prompts); tree passes (<= 32 nodes) and decoding keep the fused kernel. Both give the same bits.
+const DENSE_MIN: usize = 33;
 
 /// keys per token the `attn_list` kernel holds (its scores live in 32 KB of shared memory)
 const ATT_MAXK: usize = 8192;
@@ -1075,6 +1079,10 @@ pub struct GpuOffload {
     buf_cap: usize,
     /// attention: K, V slabs, queries, outputs, slot lists (growable)
     att: [(u64, usize); 6],
+    /// one decoded matrix (bf16) for prompts (`DENSE_MIN` tokens or more)
+    wdense: u64,
+    wdense_cap: usize,
+    pub dense_calls: usize,
     pub bytes_up: u64,
     pub ms_up: f64,
     pub ms_mv: f64,
@@ -1093,13 +1101,21 @@ impl GpuOffload {
         let m = v.meta();
         ensure!(m.level.is_none(), "size-level vaults ({}) have no GPU kernels yet", m.level.as_deref().unwrap_or(""));
         ensure!(m.arch == Arch::Dense, "GPU matrix offload runs dense models (this vault is {:?})", m.arch);
-        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0 };
+        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], wdense: 0, wdense_cap: 0, dense_calls: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0 };
         for t in o.tabs.iter_mut() {
             *t = unsafe { cu::malloc_sync(TAB_MAX as usize) }.map_err(|e| anyhow!("{e:?}"))?;
         }
         let biggest = (0..m.layers).map(|l| v.stream(l).padded as usize).max().unwrap_or(0);
         o.ensure_stage(biggest)?;
-        o.ensure_bufs(64 * m.inter.max(m.hidden).max(m.heads * m.head_dim))?;
+        o.ensure_bufs(128 * m.inter.max(m.hidden).max(m.heads * m.head_dim))?;
+        // the largest matrix as bf16, for prompts; without the VRAM, prompts use the fused kernel (same bits, slower)
+        if m.codec == Codec::Huff4 {
+            let big = 2 * m.hidden.max(m.heads * m.head_dim) * m.inter.max(m.hidden).max(m.heads * m.head_dim);
+            if let Ok(p) = unsafe { cu::malloc_sync(big) } {
+                o.wdense = p;
+                o.wdense_cap = big;
+            }
+        }
         Ok(o)
     }
 
@@ -1107,7 +1123,7 @@ impl GpuOffload {
     pub fn vram_needed(v: &Vault) -> u64 {
         let m = v.meta();
         let biggest = (0..m.layers).map(|l| v.stream(l).padded).max().unwrap_or(0);
-        biggest + 7 * TAB_MAX + 2 * 4 * 64 * m.inter.max(m.hidden).max(m.heads * m.head_dim) as u64
+        biggest + 7 * TAB_MAX + 2 * 4 * 128 * m.inter.max(m.hidden).max(m.heads * m.head_dim) as u64
     }
 
     fn ensure_stage(&mut self, n: usize) -> Result<()> {
@@ -1157,7 +1173,7 @@ impl GpuOffload {
 impl Drop for GpuOffload {
     fn drop(&mut self) {
         let _ = self.gpu.ctx.bind_to_thread();
-        for p in [self.stage, self.xb, self.yb].into_iter().chain(self.tabs).chain(self.att.iter().map(|x| x.0)) {
+        for p in [self.stage, self.xb, self.yb, self.wdense].into_iter().chain(self.tabs).chain(self.att.iter().map(|x| x.0)) {
             if p != 0 {
                 unsafe {
                     let _ = cu::free_sync(p);
@@ -1192,15 +1208,33 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
         let w = self.mats.get(i).copied().context("matrix offload: no layer loaded")?;
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         ensure!(x.len() >= n * cols && y.len() >= n * rows, "matrix offload: buffers too small");
-        self.ensure_bufs(n * rows.max(cols))?;
-        unsafe { cu::memcpy_htod_sync(self.xb, &x[..n * cols]) }.map_err(|e| anyhow!("{e:?}"))?;
-        let mut t = 0;
-        while t < n {
-            let c = (n - t).min(NBMAX);
-            mvb_k(&self.k, &w, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, 0, false, c)?;
-            t += c;
+        // prompts: decode the matrix once into bf16 and run every token over it (bit-identical to the fused kernel)
+        let dense = n >= DENSE_MIN && w.r == 0 && self.wdense != 0 && rows * cols * 2 <= self.wdense_cap;
+        if dense {
+            launch_k(&self.k, "unpack_huff", (w.rows as u32).div_ceil(16), 64, args![w.es, w.off, w.sm, w.tab, w.rows, w.cols, self.wdense])?;
+            self.dense_calls += 1;
         }
-        unsafe { cu::memcpy_dtoh_sync(&mut y[..n * rows], self.yb) }.map_err(|e| anyhow!("{e:?}"))?;
+        // tokens in chunks that fit the activation buffers
+        let per = (self.buf_cap / rows.max(cols)).max(1);
+        let mut t0c = 0;
+        while t0c < n {
+            let m = (n - t0c).min(per);
+            unsafe { cu::memcpy_htod_sync(self.xb, &x[t0c * cols..(t0c + m) * cols]) }.map_err(|e| anyhow!("{e:?}"))?;
+            let mut t = 0;
+            while t < m {
+                if dense {
+                    let c = (m - t).min(32);
+                    launch_k(&self.k, "mvb_dense32", (w.rows as u32).div_ceil(16), 64, args![self.wdense, w.rows, w.cols, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, 0u64, 0i32, c as i32])?;
+                    t += c;
+                } else {
+                    let c = (m - t).min(NBMAX);
+                    mvb_k(&self.k, &w, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, 0, false, c)?;
+                    t += c;
+                }
+            }
+            unsafe { cu::memcpy_dtoh_sync(&mut y[t0c * rows..(t0c + m) * rows], self.yb) }.map_err(|e| anyhow!("{e:?}"))?;
+            t0c += m;
+        }
         self.ms_mv += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
@@ -1212,12 +1246,11 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
         }
         let t0 = Instant::now();
         let f = std::mem::size_of::<f32>();
-        let kb = self.att_buf(0, k.len() * f)?;
-        let vb = self.att_buf(1, v.len() * f)?;
-        let qb = self.att_buf(2, q.len() * f)?;
-        let ob = self.att_buf(3, n * nh * hd * f)?;
-        let lb = self.att_buf(4, keys.len() * 4)?;
-        let fb = self.att_buf(5, koff.len() * 4)?;
+        // without the VRAM for these buffers the engine computes the attention (Ok(false))
+        let bufs = (|| -> Result<[u64; 6]> {
+            Ok([self.att_buf(0, k.len() * f)?, self.att_buf(1, v.len() * f)?, self.att_buf(2, q.len() * f)?, self.att_buf(3, n * nh * hd * f)?, self.att_buf(4, keys.len() * 4)?, self.att_buf(5, koff.len() * 4)?])
+        })();
+        let Ok([kb, vb, qb, ob, lb, fb]) = bufs else { return Ok(false) };
         unsafe {
             cu::memcpy_htod_sync(kb, k).map_err(|e| anyhow!("{e:?}"))?;
             cu::memcpy_htod_sync(vb, v).map_err(|e| anyhow!("{e:?}"))?;
@@ -1238,11 +1271,13 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
 
     fn describe(&self) -> String {
         format!(
-            "{}: {:.1} GB uploaded in {:.1} s, products {:.1} s, attention {:.1} s ({} layer calls)",
+            "{}: {:.1} GB uploaded in {:.1} s, products {:.1} s ({} decoded once for prompts{}), attention {:.1} s ({} layer calls)",
             self.gpu.name,
             self.bytes_up as f64 / 1e9,
             self.ms_up / 1e3,
             self.ms_mv / 1e3,
+            self.dense_calls,
+            if self.wdense == 0 { ", no VRAM for that" } else { "" },
             self.ms_att / 1e3,
             self.att_calls
         )
