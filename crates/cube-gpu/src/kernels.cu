@@ -137,6 +137,35 @@ extern "C" __global__ void attn(const float *Q, const float *kc, const float *vc
     for (int d = threadIdx.x; d < hd; d += blockDim.x) { float a = 0.f; for (int t = 0; t < npos; t++) a += sc[t] * vc[(u64)t * kvd + kvh * hd + d]; ATT[h * hd + d] = a * inv; }
 }
 
+// Attention of n tokens over listed KV slots (prefill, plain decode and tree passes of the matrix offload): block = one
+// (token, head), 128 threads. K, V: slots x kvd; klist[koff[t]..koff[t+1]): token t's slots in order (the cache, then its
+// own ancestors / earlier tokens). Every step runs in an order fixed by that list alone (strided per-thread sums, the same
+// block reductions), so a token's result does not depend on the other tokens of the launch. At most ATT_MAXK keys.
+#define ATT_MAXK 8192
+extern "C" __global__ void __launch_bounds__(128) attn_list(const float *Q, const float *K, const float *V, const u32 *klist, const u32 *koff, float *O, int nh, int nkv, int hd, float scale) {
+    __shared__ float sc[ATT_MAXK];
+    __shared__ float qs[256];
+    __shared__ float red[32];
+    int t = blockIdx.x / nh, h = blockIdx.x % nh, kvh = h / (nh / nkv), kvd = nkv * hd;
+    const float *q = Q + ((u64)t * nh + h) * hd;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[d] = q[d];
+    __syncthreads();
+    u32 k0 = koff[t], nk = koff[t + 1] - k0; float mx = -1e30f;
+    for (u32 i = threadIdx.x; i < nk; i += blockDim.x) {
+        const float *kk = K + (u64)klist[k0 + i] * kvd + kvh * hd; float s = 0.f;
+        for (int d = 0; d < hd; d++) s += qs[d] * kk[d];
+        s *= scale; sc[i] = s; mx = fmaxf(mx, s);
+    }
+    mx = block_max(mx, red); float sum = 0.f;
+    for (u32 i = threadIdx.x; i < nk; i += blockDim.x) { float e = expf(sc[i] - mx); sc[i] = e; sum += e; }
+    sum = block_sum(sum, red); __syncthreads(); float inv = 1.0f / sum;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float a = 0.f;
+        for (u32 i = 0; i < nk; i++) a += sc[i] * V[(u64)klist[k0 + i] * kvd + kvh * hd + d];
+        O[((u64)t * nh + h) * hd + d] = a * inv;
+    }
+}
+
 extern "C" __global__ void silu_mul(float *g, const float *u, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) { float a = g[i]; g[i] = a / (1.0f + expf(-a)) * u[i]; } }
 
 // ---------------------------------------------------------------- gpt-oss MXFP4 experts (VRAM tier)

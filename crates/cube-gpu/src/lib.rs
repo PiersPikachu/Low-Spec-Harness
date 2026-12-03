@@ -68,9 +68,12 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 17] = [
-    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy",
+const NAMES: [&str; 18] = [
+    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list",
 ];
+
+/// keys per token the `attn_list` kernel holds (its scores live in 32 KB of shared memory)
+const ATT_MAXK: usize = 8192;
 
 static KER: OnceLock<std::result::Result<Arc<Kernels>, String>> = OnceLock::new();
 
@@ -1033,9 +1036,13 @@ pub struct GpuOffload {
     xb: u64,
     yb: u64,
     buf_cap: usize,
+    /// attention: K, V slabs, queries, outputs, slot lists (growable)
+    att: [(u64, usize); 6],
     pub bytes_up: u64,
     pub ms_up: f64,
     pub ms_mv: f64,
+    pub ms_att: f64,
+    pub att_calls: usize,
 }
 
 // the device buffers are owned by this struct and used from one thread at a time (the session's)
@@ -1049,7 +1056,7 @@ impl GpuOffload {
         let m = v.meta();
         ensure!(m.level.is_none(), "size-level vaults ({}) have no GPU kernels yet", m.level.as_deref().unwrap_or(""));
         ensure!(m.arch == Arch::Dense, "GPU matrix offload runs dense models (this vault is {:?})", m.arch);
-        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0 };
+        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0 };
         for t in o.tabs.iter_mut() {
             *t = unsafe { cu::malloc_sync(TAB_MAX as usize) }.map_err(|e| anyhow!("{e:?}"))?;
         }
@@ -1093,10 +1100,27 @@ impl GpuOffload {
     }
 }
 
+impl GpuOffload {
+    /// device buffer `i` of the attention set with at least `bytes`
+    fn att_buf(&mut self, i: usize, bytes: usize) -> Result<u64> {
+        let (p, cap) = self.att[i];
+        if bytes <= cap && p != 0 {
+            return Ok(p);
+        }
+        if p != 0 {
+            unsafe { cu::free_sync(p) }.map_err(|e| anyhow!("{e:?}"))?;
+        }
+        let want = bytes.max(4).next_power_of_two();
+        let q = unsafe { cu::malloc_sync(want) }.map_err(|e| anyhow!("VRAM for attention ({:.0} MB): {e:?}", want as f64 / 1e6))?;
+        self.att[i] = (q, want);
+        Ok(q)
+    }
+}
+
 impl Drop for GpuOffload {
     fn drop(&mut self) {
         let _ = self.gpu.ctx.bind_to_thread();
-        for p in [self.stage, self.xb, self.yb].into_iter().chain(self.tabs) {
+        for p in [self.stage, self.xb, self.yb].into_iter().chain(self.tabs).chain(self.att.iter().map(|x| x.0)) {
             if p != 0 {
                 unsafe {
                     let _ = cu::free_sync(p);
@@ -1144,7 +1168,42 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
         Ok(())
     }
 
+    fn attn(&mut self, q: &[f32], k: &[f32], v: &[f32], keys: &[u32], koff: &[u32], out: &mut [f32], nh: usize, nkv: usize, hd: usize, scale: f32) -> Result<bool> {
+        let n = koff.len() - 1;
+        if hd > 256 || nh % nkv != 0 || (0..n).any(|t| (koff[t + 1] - koff[t]) as usize > ATT_MAXK) {
+            return Ok(false);
+        }
+        let t0 = Instant::now();
+        let f = std::mem::size_of::<f32>();
+        let kb = self.att_buf(0, k.len() * f)?;
+        let vb = self.att_buf(1, v.len() * f)?;
+        let qb = self.att_buf(2, q.len() * f)?;
+        let ob = self.att_buf(3, n * nh * hd * f)?;
+        let lb = self.att_buf(4, keys.len() * 4)?;
+        let fb = self.att_buf(5, koff.len() * 4)?;
+        unsafe {
+            cu::memcpy_htod_sync(kb, k).map_err(|e| anyhow!("{e:?}"))?;
+            cu::memcpy_htod_sync(vb, v).map_err(|e| anyhow!("{e:?}"))?;
+            cu::memcpy_htod_sync(qb, &q[..n * nh * hd]).map_err(|e| anyhow!("{e:?}"))?;
+            cu::memcpy_htod_sync(lb, keys).map_err(|e| anyhow!("{e:?}"))?;
+            cu::memcpy_htod_sync(fb, koff).map_err(|e| anyhow!("{e:?}"))?;
+        }
+        launch_k(&self.k, "attn_list", (n * nh) as u32, 128, args![qb, kb, vb, lb, fb, ob, nh as i32, nkv as i32, hd as i32, scale])?;
+        unsafe { cu::memcpy_dtoh_sync(&mut out[..n * nh * hd], ob) }.map_err(|e| anyhow!("{e:?}"))?;
+        self.ms_att += t0.elapsed().as_secs_f64() * 1e3;
+        self.att_calls += 1;
+        Ok(true)
+    }
+
     fn describe(&self) -> String {
-        format!("{}: {:.1} GB uploaded in {:.1} s, products {:.1} s", self.gpu.name, self.bytes_up as f64 / 1e9, self.ms_up / 1e3, self.ms_mv / 1e3)
+        format!(
+            "{}: {:.1} GB uploaded in {:.1} s, products {:.1} s, attention {:.1} s ({} layer calls)",
+            self.gpu.name,
+            self.bytes_up as f64 / 1e9,
+            self.ms_up / 1e3,
+            self.ms_mv / 1e3,
+            self.ms_att / 1e3,
+            self.att_calls
+        )
     }
 }

@@ -63,6 +63,13 @@ pub trait LayerOffload: Send {
     fn load(&mut self, layer: usize, stream: &[u8]) -> Result<()>;
     /// y (n x rows) = x (n x cols) W^T for matrix `i` (0-6: q k v o gate up down) of the loaded layer
     fn mv(&mut self, i: usize, x: &[f32], y: &mut [f32], n: usize) -> Result<()>;
+    /// Attention of n tokens: `q` n x (nh*hd) rotated queries, `k`/`v` the layer's KV slots (slots x nkv*hd), token t's
+    /// slots `keys[koff[t]..koff[t+1]]`; `out` n x (nh*hd). Ok(false): not done here (the engine computes it). A token's
+    /// result must depend on its own query and slots only.
+    #[allow(clippy::too_many_arguments)]
+    fn attn(&mut self, _q: &[f32], _k: &[f32], _v: &[f32], _keys: &[u32], _koff: &[u32], _out: &mut [f32], _nh: usize, _nkv: usize, _hd: usize, _scale: f32) -> Result<bool> {
+        Ok(false)
+    }
     fn describe(&self) -> String;
 }
 
@@ -162,11 +169,12 @@ pub struct HostOffload {
     blob: Vec<u8>,
     pub loads: usize,
     pub products: usize,
+    pub attns: usize,
 }
 
 impl HostOffload {
     pub fn new(codec: cube_vault::Codec) -> HostOffload {
-        HostOffload { codec, blob: Vec::new(), loads: 0, products: 0 }
+        HostOffload { codec, blob: Vec::new(), loads: 0, products: 0, attns: 0 }
     }
 }
 
@@ -184,7 +192,49 @@ impl LayerOffload for HostOffload {
         self.products += 1;
         Ok(())
     }
+    /// the engine's own f32 attention, in its order, from the flattened slot lists (checks the lists, not a device)
+    fn attn(&mut self, q: &[f32], k: &[f32], v: &[f32], keys: &[u32], koff: &[u32], out: &mut [f32], nh: usize, nkv: usize, hd: usize, scale: f32) -> Result<bool> {
+        let (qd, kvd, grp) = (nh * hd, nkv * hd, nh / nkv);
+        for t in 0..koff.len() - 1 {
+            let ks = &keys[koff[t] as usize..koff[t + 1] as usize];
+            for hh in 0..nh {
+                let qh = &q[t * qd + hh * hd..t * qd + (hh + 1) * hd];
+                let kvh = hh / grp;
+                let mut sc = vec![0f32; ks.len()];
+                let mut mx = -1e30f32;
+                for (i, &sl) in ks.iter().enumerate() {
+                    let kk = &k[sl as usize * kvd + kvh * hd..sl as usize * kvd + (kvh + 1) * hd];
+                    let mut s = 0f32;
+                    for d in 0..hd {
+                        s += qh[d] * kk[d];
+                    }
+                    s *= scale;
+                    sc[i] = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                let mut sum = 0f32;
+                for s in sc.iter_mut() {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                let inv = 1.0f32 / sum;
+                let o = &mut out[t * qd + hh * hd..t * qd + (hh + 1) * hd];
+                o.fill(0.0);
+                for (i, &sl) in ks.iter().enumerate() {
+                    let vv = &v[sl as usize * kvd + kvh * hd..sl as usize * kvd + (kvh + 1) * hd];
+                    let w = sc[i] * inv;
+                    for d in 0..hd {
+                        o[d] += w * vv[d];
+                    }
+                }
+            }
+        }
+        self.attns += 1;
+        Ok(true)
+    }
     fn describe(&self) -> String {
-        format!("host stand-in offload ({} layer loads, {} products)", self.loads, self.products)
+        format!("host stand-in offload ({} layer loads, {} products, {} attention calls)", self.loads, self.products, self.attns)
     }
 }

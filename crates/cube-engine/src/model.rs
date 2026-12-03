@@ -464,65 +464,9 @@ impl Engine {
         let cap = kvl.cap;
         let ring = cap < self.opt.ctx;
         let tree = self.tree.clone();
-        for t in 0..n {
-            // tree verification: a token sits at position pos0 + its depth (RoPE) but in KV slot pos0 + t, and attends to
-            // the cache before pos0 plus its own ancestors in the batch; otherwise position = slot = pos0 + t
-            let p = pos0 + tree.as_ref().map_or(t, |tr| tr[t].0);
-            let qt = &mut q[t * qd..(t + 1) * qd];
-            let kt = &mut k[t * kvd..(t + 1) * kvd];
-            if let Some(w) = qn {
-                for hh in 0..nh {
-                    kernels::rmsnorm_inplace(&mut qt[hh * hd..(hh + 1) * hd], w, eps);
-                }
-            }
-            if let Some(w) = kn {
-                for hh in 0..nkv {
-                    kernels::rmsnorm_inplace(&mut kt[hh * hd..(hh + 1) * hd], w, eps);
-                }
-            }
-            let cs = &self.cos[p * self.half..(p + 1) * self.half];
-            let sn = &self.sin[p * self.half..(p + 1) * self.half];
-            for hh in 0..nh {
-                kernels::rope_head(&mut qt[hh * hd..(hh + 1) * hd], cs, sn);
-            }
-            for hh in 0..nkv {
-                kernels::rope_head(&mut kt[hh * hd..(hh + 1) * hd], cs, sn);
-            }
-            let slot = match &tree {
-                Some(_) => (pos0 + t) * kvd,
-                None => (if ring { p % cap } else { p }) * kvd,
-            };
-            let vt = &v[t * kvd..(t + 1) * kvd];
-            match &mut kvl.kv {
-                Kv::F32 { k: kc, v: vc } => {
-                    kc[slot..slot + kvd].copy_from_slice(kt);
-                    vc[slot..slot + kvd].copy_from_slice(vt);
-                }
-                Kv::F16 { k: kc, v: vc } => {
-                    for d in 0..kvd {
-                        kc[slot + d] = f32_to_f16(kt[d]);
-                        vc[slot + d] = f32_to_f16(vt[d]);
-                    }
-                }
-            }
-            let t0 = if sliding && p + 1 > swin { p + 1 - swin } else { 0 };
-            // KV slots this token attends to, in increasing position order
-            let keys: Vec<usize> = match &tree {
-                Some(tr) => {
-                    let mut anc = vec![t];
-                    let mut c = t;
-                    while let Some(pa) = tr[c].1 {
-                        anc.push(pa);
-                        c = pa;
-                    }
-                    anc.reverse();
-                    (0..pos0).chain(anc.into_iter().map(|a| pos0 + a)).map(|s| s * kvd).collect()
-                }
-                None => (t0..=p).map(|tt| (if ring { tt % cap } else { tt }) * kvd).collect(),
-            };
-            let qt: &[f32] = qt;
-            let kvref = &kvl.kv;
-            let out: Vec<Vec<f32>> = (0..nh)
+        // attention of one token (rotated query `qt`) over the KV slots `keys` (offsets, increasing position), per head
+        let attend = |qt: &[f32], keys: &[usize], kvref: &Kv| -> Vec<Vec<f32>> {
+            (0..nh)
                 .into_par_iter()
                 .map(|hh| {
                     let qh = &qt[hh * hd..(hh + 1) * hd];
@@ -597,9 +541,93 @@ impl Engine {
                     }
                     o
                 })
-                .collect();
+                .collect()
+        };
+        // with a matrix offload (GPU) every pass's attention runs there too, so plain decoding, prompts and tree passes stay
+        // on one path; positions first (all K/V stored), then attention. Not with a ring or sinks (gpt-oss).
+        let gpu_att = off.is_some() && !ring && sinks.is_none() && matches!(kvl.kv, Kv::F32 { .. });
+        let (mut gkeys, mut goff, mut tkeys): (Vec<u32>, Vec<u32>, Vec<Vec<usize>>) = (Vec::new(), vec![0u32], Vec::new());
+        for t in 0..n {
+            // tree verification: a token sits at position pos0 + its depth (RoPE) but in KV slot pos0 + t, and attends to
+            // the cache before pos0 plus its own ancestors in the batch; otherwise position = slot = pos0 + t
+            let p = pos0 + tree.as_ref().map_or(t, |tr| tr[t].0);
+            let qt = &mut q[t * qd..(t + 1) * qd];
+            let kt = &mut k[t * kvd..(t + 1) * kvd];
+            if let Some(w) = qn {
+                for hh in 0..nh {
+                    kernels::rmsnorm_inplace(&mut qt[hh * hd..(hh + 1) * hd], w, eps);
+                }
+            }
+            if let Some(w) = kn {
+                for hh in 0..nkv {
+                    kernels::rmsnorm_inplace(&mut kt[hh * hd..(hh + 1) * hd], w, eps);
+                }
+            }
+            let cs = &self.cos[p * self.half..(p + 1) * self.half];
+            let sn = &self.sin[p * self.half..(p + 1) * self.half];
+            for hh in 0..nh {
+                kernels::rope_head(&mut qt[hh * hd..(hh + 1) * hd], cs, sn);
+            }
+            for hh in 0..nkv {
+                kernels::rope_head(&mut kt[hh * hd..(hh + 1) * hd], cs, sn);
+            }
+            let slot = match &tree {
+                Some(_) => (pos0 + t) * kvd,
+                None => (if ring { p % cap } else { p }) * kvd,
+            };
+            let vt = &v[t * kvd..(t + 1) * kvd];
+            match &mut kvl.kv {
+                Kv::F32 { k: kc, v: vc } => {
+                    kc[slot..slot + kvd].copy_from_slice(kt);
+                    vc[slot..slot + kvd].copy_from_slice(vt);
+                }
+                Kv::F16 { k: kc, v: vc } => {
+                    for d in 0..kvd {
+                        kc[slot + d] = f32_to_f16(kt[d]);
+                        vc[slot + d] = f32_to_f16(vt[d]);
+                    }
+                }
+            }
+            let t0 = if sliding && p + 1 > swin { p + 1 - swin } else { 0 };
+            // KV slots this token attends to, in increasing position order
+            let keys: Vec<usize> = match &tree {
+                Some(tr) => {
+                    let mut anc = vec![t];
+                    let mut c = t;
+                    while let Some(pa) = tr[c].1 {
+                        anc.push(pa);
+                        c = pa;
+                    }
+                    anc.reverse();
+                    (0..pos0).chain(anc.into_iter().map(|a| pos0 + a)).map(|s| s * kvd).collect()
+                }
+                None => (t0..=p).map(|tt| (if ring { tt % cap } else { tt }) * kvd).collect(),
+            };
+            if gpu_att {
+                gkeys.extend(keys.iter().map(|&x| (x / kvd) as u32));
+                goff.push(gkeys.len() as u32);
+                tkeys.push(keys);
+                continue;
+            }
+            let qt: &[f32] = qt;
+            let out = attend(qt, &keys, &kvl.kv);
             for (hh, o) in out.into_iter().enumerate() {
                 att[t * qd + hh * hd..t * qd + (hh + 1) * hd].copy_from_slice(&o);
+            }
+        }
+        if gpu_att {
+            let slots = pos0 + n;
+            let done = match (&kvl.kv, off.as_deref_mut()) {
+                (Kv::F32 { k: kc, v: vc }, Some(o)) => o.attn(&q, &kc[..slots * kvd], &vc[..slots * kvd], &gkeys, &goff, &mut att, nh, nkv, hd, scale)?,
+                _ => false,
+            };
+            if !done {
+                for (t, keys) in tkeys.iter().enumerate() {
+                    let out = attend(&q[t * qd..(t + 1) * qd], keys, &kvl.kv);
+                    for (hh, o) in out.into_iter().enumerate() {
+                        att[t * qd + hh * hd..t * qd + (hh + 1) * hd].copy_from_slice(&o);
+                    }
+                }
             }
         }
         self.timing.attn_ms += ta.elapsed().as_secs_f64() * 1e3;
