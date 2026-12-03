@@ -93,6 +93,13 @@ def ccs_layout(d):
         return ccs_layout_decode(d)[1]
 
 
+def _other_writer(d):
+    try:
+        return ccs_layout(d) is not None
+    except Exception:
+        return False
+
+
 def recover(family, d):
     """Verified canonical recovery. -> (values|None, raw bytes, notes). Raises on integrity failure."""
     notes = []
@@ -144,7 +151,8 @@ def trial_ccs_v1_min(d, vals):
     wr, oks = ccs_writer_replay(back)            # the ORIGINAL Hermes trim logic
     ok = wr == vals and all(oks) and len(oks) == d['compression_depth']
     return {'bytes': len(text.encode()), 'ok': ok, 'decode_ms': _ms(t0),
-            'note': 'Hermes decompress() lossless' if ok else 'Hermes replay FAILED'}
+            'note': 'Hermes decompress() lossless' if ok else
+            'n/a: another writer\'s layout (Hermes would re-pad it)' if _other_writer(d) else 'Hermes replay FAILED'}
 
 
 def depth_meta(d):
@@ -329,10 +337,19 @@ def cross_file(recs):
                              note='same canonical content; regenerate via inverse edge')
 
 
-def walk(roots):
+def _under(path, d):
+    path, d = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(d))
+    return path == d or path.startswith(d.rstrip(os.sep) + os.sep)
+
+
+def walk(roots, skip=()):
+    """Cube files under the roots. Never the optimizer's own state folder (plans, backups) or `skip` (a trial
+    temp dir): those can sit inside a scanned root (the harness lives under Hermes) and would show up as
+    duplicates. A root that is itself inside one of them is still walked (tests run on temp copies)."""
     for root in roots:
+        cut = [d for d in (env.STATE, *skip) if d and not _under(root, d)]
         for dp, dns, fns in os.walk(root):
-            dns[:] = [x for x in dns if x not in SKIP_DIRS]
+            dns[:] = [x for x in dns if x not in SKIP_DIRS and not any(_under(os.path.join(dp, x), d) for d in cut)]
             for fn in fns:
                 if fn.endswith('.skill') or (fn.startswith('cube') and fn.endswith('.json')):
                     yield os.path.join(dp, fn)
@@ -363,9 +380,17 @@ def collection_pass(recs):
             bsize = os.path.getsize(bpath)
             for r in loose:
                 r.update(next_step='rebundle', best_step='rebundle', edge=f"{r['step']} -> bundle_s5")
-            stale = not loose and open(bpath, 'rb').read() != bundle     # older codec settings
-            action = f'{len(loose)} new files -> bundle.bat apply (rebundle)' if loose else \
-                'bundle format changed -> bundle.bat apply (rebundle)' if stale else 'up to date'
+            stale = not loose and open(bpath, 'rb').read() != bundle     # older codec settings or lineage
+            if loose:
+                action = f'{len(loose)} new files -> bundle.bat apply (rebundle)'
+            elif stale:
+                try:
+                    why = cb.describe_diff(cb.bundle_diff(bpath, bundle))
+                except Exception as e:
+                    why = f'{type(e).__name__}: {e}'
+                action = f'differs from a fresh build ({why}) -> bundle.bat apply (rebundle)'
+            else:
+                action = 'up to date'
             out[folder] = {'state': 'BUNDLED', 'members': len(stubs) + len(loose), 'now_bytes': now + bsize,
                            's5_bytes': s5, 'bundle_bytes': bsize, 'action': action}
         else:
@@ -387,7 +412,7 @@ def main():
 
     recs = []
     with tempfile.TemporaryDirectory() as tmp:
-        for p in walk(args.roots):
+        for p in walk(args.roots, skip=[tmp]):
             r = plan_file(p, args, tmp)
             if r:
                 recs.append(r)
@@ -405,7 +430,8 @@ def main():
               f'{os.path.basename(os.path.dirname(r["path"]))[:20]:<20} {os.path.basename(r["path"])}{extra}')
 
     bad = [(os.path.basename(r['path']), rung, c['note']) for r in recs
-           for rung, c in r.get('candidates', {}).items() if not c['ok']]
+           for rung, c in r.get('candidates', {}).items() if not c['ok'] and not c['note'].startswith('n/a')]
+    n_na = sum(not c['ok'] and c['note'].startswith('n/a') for r in recs for c in r.get('candidates', {}).values())
     bundles_disk = sum(c['bundle_bytes'] for c in collection.values())
     disk = sum(r['disk'] for r in recs) + bundles_disk
     print('\n=== TOTALS (all scanned files, min_gain=%.0f%%) ===' % (args.min_gain * 100))
@@ -423,7 +449,7 @@ def main():
     for r in recs:
         st[r['status']] = st.get(r['status'], 0) + 1
     print(f'  status counts: {st}')
-    print(f'  failed trials: {len(bad)}')
+    print(f'  failed trials: {len(bad)}' + (f'  (+{n_na} not applicable: S1 on other writers\' files)' if n_na else ''))
     for b in bad[:10]:
         print(f'    {b}')
     print('  collection (S5) per folder:')

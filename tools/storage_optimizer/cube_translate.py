@@ -343,9 +343,7 @@ def main():
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         for root in args.roots:
-            for p in walk([root]):
-                if os.path.abspath(p).startswith(HERE + os.sep) and STATE == HERE:   # never our own test/backup files
-                    continue
+            for p in walk([root], skip=[tmp]):                 # never our own state/backups or trial files
                 r = translate_file(p, args.to, tmp)
                 if not r:
                     continue

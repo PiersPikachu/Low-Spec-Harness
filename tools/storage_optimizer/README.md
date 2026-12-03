@@ -176,6 +176,12 @@ gates on the reader in `hermes_patch\staging` (`CUBE_OPT_HERMES_CCS_DIR`; nothin
 temp files and the plan in `data\optimizer`, and only reads the cubes. Run from the harness, the scripts default
 to `data\optimizer` for state and to `vendor` for the encoder.
 
+The scan never enters the state folder (plans, backups) or the planner's own trial temp folder. The harness sits
+under the Hermes root, so the first run on Windows listed a trial file (`tmp...\trial.compact.skill`) as
+DERIVABLE and counted it in the totals. A bundle that differs from a fresh build is now explained in the plan
+(xz dictionary, members added or removed, text or lineage changed, both sizes). S1 (`ccs_v1_min`) on another
+writer's file is reported as not applicable, not as a failed trial: Hermes' writer would re-pad its layers.
+
 ## 5. The cost of reading
 
 Measured over the same 43 cubes, through the installed Hermes module, with the full

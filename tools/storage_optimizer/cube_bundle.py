@@ -156,6 +156,39 @@ def read_bundle(path):
     return header, stream
 
 
+def bundle_diff(bpath, fresh):
+    """Why an existing bundle differs from a fresh build (read-only): codec settings, sizes, and which members'
+    text or lineage bytes changed. -> dict"""
+    oh, ost = read_bundle(bpath)
+    nh, npay = header_of(fresh)
+    nst = lzma.decompress(npay)
+
+    def parts(h, st):
+        return {fn: (st[m['off']:m['off'] + m['len']], st[m['skel_off']:m['skel_off'] + m['skel_len']])
+                for fn, m in h['members'].items()}
+    op, np_ = parts(oh, ost), parts(nh, nst)
+    return {'same_stream': ost == nst, 'old_dict': oh.get('xz_dict') or XZ_DICT_MAX, 'new_dict': nh['xz_dict'],
+            'old_bytes': os.path.getsize(bpath), 'new_bytes': len(fresh),
+            'added': sorted(set(np_) - set(op)), 'removed': sorted(set(op) - set(np_)),
+            'text_changed': sorted(f for f in op.keys() & np_.keys() if op[f][0] != np_[f][0]),
+            'lineage_changed': sorted(f for f in op.keys() & np_.keys() if op[f][1] != np_[f][1]),
+            'order_changed': list(op) != list(np_)}
+
+
+def describe_diff(x):
+    why = []
+    if x['old_dict'] != x['new_dict']:
+        why.append(f"xz dictionary {x['old_dict']:,} -> {x['new_dict']:,} B (decoder RAM)")
+    for k in ('added', 'removed', 'text_changed', 'lineage_changed'):
+        if x[k]:
+            why.append(f"{k.replace('_', ' ')}: {len(x[k])} ({', '.join(x[k][:3])}{', ...' if len(x[k]) > 3 else ''})")
+    if x['order_changed']:
+        why.append('member order changed')
+    if x['same_stream']:
+        why.append('member data identical')
+    return '; '.join(why) + f"; bundle {x['old_bytes']:,} -> {x['new_bytes']:,} B"
+
+
 def unbundle_v1(stub_path, bundle_cache=None):
     """Stub -> exact original v1 bytes (verified against src_sha)."""
     stub = json.load(open(stub_path, encoding='utf-8'))
@@ -312,9 +345,8 @@ def main():
             print('nothing to rebundle.')
             return
         if not new:
-            old = read_bundle(bpath)[0].get('xz_dict')
-            print(f'bundle format changed: a fresh build differs from {BUNDLE_NAME} '
-                  f'(xz dictionary {old or XZ_DICT_MAX:,} -> {header_of(bundle)[0]["xz_dict"]:,} B)')
+            print(f'bundle format changed: a fresh build differs from {BUNDLE_NAME}: '
+                  f'{describe_diff(bundle_diff(bpath, bundle))}')
     before = sum(os.path.getsize(p) for p in stubs) + \
         (os.path.getsize(os.path.join(folder, BUNDLE_NAME)) if has_bundle else 0)
     after = len(bundle) + sum(len(s) for s in stubs.values())

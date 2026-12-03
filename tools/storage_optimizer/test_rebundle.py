@@ -62,7 +62,9 @@ limit = cb.xz_dict(len(stream)) + cb.XZ_MEM_SLACK
 check('old-format bundle needs > dict + 1 MiB to decode (liblzma refuses it)',
       not cb.decodes_within(p_old, stream, limit), f'limit {limit:,} B')
 recs, col = plan([copy])
-check('planner: old-format bundle -> rebundle', 'format changed' in col[copy]['action'], col[copy]['action'])
+check('planner: old-format bundle -> rebundle', 'differs from a fresh build' in col[copy]['action'] and
+      'xz dictionary 67,108,864' in col[copy]['action'] and 'member data identical' in col[copy]['action'],
+      col[copy]['action'])
 bundle, stubs, _ = cb.build(copy)
 h2, p2 = cb.header_of(bundle)
 check('fresh build: xz_dict = stream rounded up to 2^k, decodes within the limit',
