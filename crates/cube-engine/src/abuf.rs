@@ -6,6 +6,53 @@ use std::ptr::NonNull;
 
 pub const ALIGN: usize = 4096;
 
+/// Page-locks host memory for a device (the GPU matrix offload copies every layer's bytes to VRAM each pass; from
+/// page-locked memory the copy is a direct DMA instead of the driver's staged copy). Installed once per process; from
+/// then on every buffer of at least `LOCK_MIN` bytes is locked when allocated (up to `LOCK_LIMIT` in total) and unlocked
+/// before it is freed.
+pub trait PageLock: Send + Sync {
+    fn lock(&self, p: *mut u8, n: usize) -> bool;
+    fn unlock(&self, p: *mut u8);
+}
+
+pub const LOCK_MIN: usize = 16 << 20;
+pub const LOCK_LIMIT: usize = 12 << 30;
+static LOCKER: std::sync::OnceLock<Box<dyn PageLock>> = std::sync::OnceLock::new();
+/// (address, bytes) of the locked allocations
+static LOCKED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn install_page_lock(l: Box<dyn PageLock>) -> bool {
+    LOCKER.set(l).is_ok()
+}
+
+/// bytes currently page-locked
+pub fn locked_bytes() -> usize {
+    LOCKED.lock().map(|g| g.iter().map(|x| x.1).sum()).unwrap_or(0)
+}
+
+fn try_lock(p: *mut u8, n: usize) {
+    let Some(l) = LOCKER.get() else { return };
+    if n < LOCK_MIN {
+        return;
+    }
+    let Ok(mut g) = LOCKED.lock() else { return };
+    if g.iter().map(|x| x.1).sum::<usize>() + n > LOCK_LIMIT {
+        return;
+    }
+    if l.lock(p, n) {
+        g.push((p as usize, n));
+    }
+}
+
+fn unlock_if(p: *mut u8) {
+    let Some(l) = LOCKER.get() else { return };
+    let Ok(mut g) = LOCKED.lock() else { return };
+    if let Some(i) = g.iter().position(|x| x.0 == p as usize) {
+        g.swap_remove(i);
+        l.unlock(p);
+    }
+}
+
 /// Owned, 4096-aligned bytes. Every allocation is zeroed, so no byte is ever uninitialised; a buffer reused with
 /// [`AlignedBuf::resize`] keeps whatever it held before (readers overwrite all of it).
 pub struct AlignedBuf {
@@ -43,6 +90,7 @@ impl AlignedBuf {
             self.release();
             self.ptr = p;
             self.cap = cap;
+            try_lock(p.as_ptr(), cap);
         }
         self.len = n;
     }
@@ -53,6 +101,7 @@ impl AlignedBuf {
 
     fn release(&mut self) {
         if self.cap > 0 {
+            unlock_if(self.ptr.as_ptr());
             // SAFETY: allocated in resize with exactly this size and alignment.
             unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, ALIGN)) };
             self.cap = 0;
@@ -135,5 +184,42 @@ mod tests {
         assert!(e.is_empty());
         let v: AlignedBuf = vec![1u8, 2, 3].into();
         assert_eq!(&v[..], &[1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LOCKS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCKS: AtomicUsize = AtomicUsize::new(0);
+    struct Count;
+    impl PageLock for Count {
+        fn lock(&self, _p: *mut u8, _n: usize) -> bool {
+            LOCKS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn unlock(&self, _p: *mut u8) {
+            UNLOCKS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn large_buffers_are_locked_and_unlocked_before_free() {
+        install_page_lock(Box::new(Count));
+        let (l0, u0) = (LOCKS.load(Ordering::SeqCst), UNLOCKS.load(Ordering::SeqCst));
+        let small = AlignedBuf::zeroed(1 << 20);
+        assert_eq!(LOCKS.load(Ordering::SeqCst), l0, "small buffers are not locked");
+        let mut b = AlignedBuf::zeroed(LOCK_MIN);
+        assert_eq!(LOCKS.load(Ordering::SeqCst), l0 + 1);
+        b.resize(LOCK_MIN / 2); // no reallocation
+        assert_eq!(LOCKS.load(Ordering::SeqCst), l0 + 1);
+        b.resize(2 * LOCK_MIN); // grows: old one unlocked, new one locked
+        assert_eq!((LOCKS.load(Ordering::SeqCst), UNLOCKS.load(Ordering::SeqCst)), (l0 + 2, u0 + 1));
+        drop(b);
+        assert_eq!(UNLOCKS.load(Ordering::SeqCst), u0 + 2);
+        drop(small);
+        assert_eq!(UNLOCKS.load(Ordering::SeqCst), u0 + 2);
     }
 }

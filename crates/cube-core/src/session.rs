@@ -904,7 +904,8 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     }
     let mut o = o;
     if offload.is_some() && cfg.i64("prefill_batch") <= 0 {
-        o.batch = 128; // measured: 128 prompt tokens per pass 10.9 tok/s vs 8.5 at 64 with the products on the GPU
+        // measured, 14B, 512-token prompt, products decoded once per pass: 128 per pass 13.3 tok/s, 256 16.6, 512 18.7
+        o.batch = 512;
     }
     let mut e = Engine::open(vault, o)?;
     if let Some(p) = &pt {

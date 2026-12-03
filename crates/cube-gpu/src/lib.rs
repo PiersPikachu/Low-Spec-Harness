@@ -68,8 +68,8 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 20] = [
-    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32",
+const NAMES: [&str; 21] = [
+    "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32", "mvb_tile",
 ];
 
 /// tokens per product at which the matrix offload decodes a huffman4 matrix once into bf16 and multiplies all tokens
@@ -1061,6 +1061,31 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
     Ok(format!("{} in VRAM on {}", parts.join(" + "), g.name))
 }
 
+struct GpuLocker(Arc<Gpu>);
+
+impl cube_engine::abuf::PageLock for GpuLocker {
+    fn lock(&self, p: *mut u8, n: usize) -> bool {
+        // CU_MEMHOSTREGISTER_PORTABLE: usable from every context
+        self.0.ctx.bind_to_thread().is_ok() && unsafe { cudarc::driver::sys::cuMemHostRegister_v2(p as *mut std::ffi::c_void, n, 1) } == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+    }
+    fn unlock(&self, p: *mut u8) {
+        if self.0.ctx.bind_to_thread().is_ok() {
+            unsafe {
+                let _ = cudarc::driver::sys::cuMemHostUnregister(p as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+/// Page-lock the engine's large host buffers from now on (layer streams, read buffers), so the matrix offload's copies
+/// to VRAM are direct DMA. Call before the engine opens (its RAM-resident layers are allocated then). Once per process.
+pub fn install_page_lock() -> bool {
+    match gpu() {
+        Some(g) => cube_engine::abuf::install_page_lock(Box::new(GpuLocker(g))),
+        None => false,
+    }
+}
+
 /// Dense layers' matrix products on the GPU while the layers stream through RAM (`LayerOffload`): each layer's compressed
 /// stream is copied to VRAM as it arrives and decoded there by the same kernels as the GPU-resident engine (up to 16
 /// tokens per weight decode); norms, RoPE, attention over the KV cache (tree masks included) stay on the CPU. VRAM: the
@@ -1101,6 +1126,7 @@ impl GpuOffload {
         let m = v.meta();
         ensure!(m.level.is_none(), "size-level vaults ({}) have no GPU kernels yet", m.level.as_deref().unwrap_or(""));
         ensure!(m.arch == Arch::Dense, "GPU matrix offload runs dense models (this vault is {:?})", m.arch);
+        install_page_lock();
         let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], wdense: 0, wdense_cap: 0, dense_calls: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0 };
         for t in o.tabs.iter_mut() {
             *t = unsafe { cu::malloc_sync(TAB_MAX as usize) }.map_err(|e| anyhow!("{e:?}"))?;
@@ -1209,7 +1235,7 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
         let (rows, cols) = (w.rows as usize, w.cols as usize);
         ensure!(x.len() >= n * cols && y.len() >= n * rows, "matrix offload: buffers too small");
         // prompts: decode the matrix once into bf16 and run every token over it (bit-identical to the fused kernel)
-        let dense = n >= DENSE_MIN && w.r == 0 && self.wdense != 0 && rows * cols * 2 <= self.wdense_cap;
+        let dense = n >= DENSE_MIN && w.r == 0 && cols % 4 == 0 && self.wdense != 0 && rows * cols * 2 <= self.wdense_cap;
         if dense {
             launch_k(&self.k, "unpack_huff", (w.rows as u32).div_ceil(16), 64, args![w.es, w.off, w.sm, w.tab, w.rows, w.cols, self.wdense])?;
             self.dense_calls += 1;
@@ -1222,7 +1248,11 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
             unsafe { cu::memcpy_htod_sync(self.xb, &x[t0c * cols..(t0c + m) * cols]) }.map_err(|e| anyhow!("{e:?}"))?;
             let mut t = 0;
             while t < m {
-                if dense {
+                if dense && cols % 16 == 0 {
+                    let c = (m - t).min(64);
+                    launch_k(&self.k, "mvb_tile", (w.rows as u32).div_ceil(32), 128, args![self.wdense, w.rows, w.cols, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, c as i32])?;
+                    t += c;
+                } else if dense {
                     let c = (m - t).min(32);
                     launch_k(&self.k, "mvb_dense32", (w.rows as u32).div_ceil(16), 64, args![self.wdense, w.rows, w.cols, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, 0u64, 0i32, c as i32])?;
                     t += c;
@@ -1271,10 +1301,11 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
 
     fn describe(&self) -> String {
         format!(
-            "{}: {:.1} GB uploaded in {:.1} s, products {:.1} s ({} decoded once for prompts{}), attention {:.1} s ({} layer calls)",
+            "{}: {:.1} GB uploaded in {:.1} s ({:.1} GB page-locked), products {:.1} s ({} decoded once for prompts{}), attention {:.1} s ({} layer calls)",
             self.gpu.name,
             self.bytes_up as f64 / 1e9,
             self.ms_up / 1e3,
+            cube_engine::abuf::locked_bytes() as f64 / 1e9,
             self.ms_mv / 1e3,
             self.dense_calls,
             if self.wdense == 0 { ", no VRAM for that" } else { "" },
