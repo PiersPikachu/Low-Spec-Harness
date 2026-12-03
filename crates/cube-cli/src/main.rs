@@ -395,11 +395,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--io-buffered" => o.io_mode = cube_engine::model::IoMode::Buffered,
             "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
             "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
-            "--gpu-offload" => {
-                // page-lock the engine's buffers before it opens (the offload copies every layer to VRAM each pass)
-                cube_gpu::install_page_lock();
-            }
-            "--cpu-head" | "--dev-head-cpu" | "--host-offload" => {}
+            "--cpu-head" | "--dev-head-cpu" | "--gpu-offload" | "--host-offload" => {}
             "--allow-failed-gate" => o.allow_failed_gate = true,
             "--prefetch" => {
                 o.prefetch = 2;

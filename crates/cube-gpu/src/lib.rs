@@ -1126,7 +1126,8 @@ impl GpuOffload {
         let m = v.meta();
         ensure!(m.level.is_none(), "size-level vaults ({}) have no GPU kernels yet", m.level.as_deref().unwrap_or(""));
         ensure!(m.arch == Arch::Dense, "GPU matrix offload runs dense models (this vault is {:?})", m.arch);
-        install_page_lock();
+        // page-locked host memory measured no faster here (gpubench: 5.9-6.2 GB/s locked, 6.6 pageable - the link sets
+        // it), so the offload does not lock RAM; install_page_lock stays available
         let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], wdense: 0, wdense_cap: 0, dense_calls: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0 };
         for t in o.tabs.iter_mut() {
             *t = unsafe { cu::malloc_sync(TAB_MAX as usize) }.map_err(|e| anyhow!("{e:?}"))?;
@@ -1248,11 +1249,11 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
             unsafe { cu::memcpy_htod_sync(self.xb, &x[t0c * cols..(t0c + m) * cols]) }.map_err(|e| anyhow!("{e:?}"))?;
             let mut t = 0;
             while t < m {
-                // mvb_tile measured slower than mvb_dense32 on the 14B (products 28.4 s vs 22.1 s per 512-token pass);
-                // `cube gpubench` times the variants before one replaces mvb_dense32 here
-                if dense && cols % 16 == 0 && false {
-                    let c = (m - t).min(64);
-                    launch_k(&self.k, "mvb_tile", (w.rows as u32).div_ceil(32), 128, args![self.wdense, w.rows, w.cols, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, c as i32])?;
+                // tile32r64: measured on the 14B's 5120 x 17408 matrix (gpubench): 65.9 ms for 512 tokens vs 135.4 ms
+                // mvb_dense32, 163.0 ms fused - bit-identical to all of them
+                if dense && cols % 16 == 0 {
+                    let c = (m - t).min(32);
+                    launch_k(&self.k, "tile32r64", (w.rows as u32).div_ceil(64), 256, args![self.wdense, w.rows, w.cols, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, c as i32])?;
                     t += c;
                 } else if dense {
                     let c = (m - t).min(32);
