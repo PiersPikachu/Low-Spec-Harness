@@ -14,6 +14,11 @@ Patched 2026-11-28 (storage_optimizer Phase 4). Public API and the v1 save forma
     cube_context_store (step S4); every block, the full text and each layer are verified
   - load_skill(): also follows cube_bundle_ref stubs into a folder's _bundle.cvb (step S5);
     payload, stream, member and every layer are verified; one decode per bundle per process
+  - (2026-12-03) S4 / S5 files from other cube_context_store writers (layers zero-padded into cubes, own
+    lengths and bases) carry a lineage 'layout': every layer is rebuilt as that writer stored it and checked
+    against its original hashes, then held in this module's own convention (char_count = layer length,
+    hashes over whole layers) so decompress() / integrity_check() verify it; snapshot fields this class
+    does not have (e.g. flat_data_len) no longer stop load_skill
 Original: JEPA\\storage_optimizer\\backup\\hermes_src\\cube_context_store.py.orig
 """
 
@@ -38,6 +43,14 @@ class Snapshot:
     char_count: int
     hash: str
     flat_data: List[int]
+
+
+_SNAP_FIELDS = ("depth", "label", "side", "char_count", "hash", "flat_data")
+
+
+def _snapshot(s: dict) -> 'Snapshot':
+    """A Snapshot from a stored dict; fields this class does not have are left out, a missing side is None."""
+    return Snapshot(**{k: s.get(k) for k in _SNAP_FIELDS})
 
 
 class CubeIntegrityError(Exception):
@@ -237,9 +250,9 @@ class CubeContextStore:
         store = cls(label=data["label"])
         store.compression_depth = data["compression_depth"]
         store.compression_bases = data["compression_bases"]
-        store.snapshots = [Snapshot(**s) for s in data["snapshots"]]
+        store.snapshots = [_snapshot(s) for s in data["snapshots"]]
         store.current_flat_data = data["current"]["flat_data"]
-        store.current_side = data["current"]["side"]
+        store.current_side = data["current"].get("side")
         store.current_hash = data["current"].get("hash")
         store.source_format = "cube_context_store/ccs_v1_min" if data.get("_translate") \
             else "cube_context_store"
@@ -274,6 +287,8 @@ class CubeContextStore:
     def _from_lineage(cls, lin: dict, raw: bytes, fmt: str) -> 'CubeContextStore':
         """Re-pack every depth from canonical bytes and verify each layer against the v1 hashes."""
         skel = json.loads(json.dumps(lin["skeleton"]))
+        if lin.get("layout"):
+            return cls._from_layout(skel, lin["layout"], raw, fmt)
         bases = skel["compression_bases"]
         per = {0: [ord(c) for c in raw.decode("utf-8", "surrogatepass")]}
         for k in range(skel["compression_depth"]):
@@ -293,6 +308,38 @@ class CubeContextStore:
         store.current_hash = skel["current"].get("hash")
         if store.current_hash and not store._verify_hash(store.current_flat_data, store.current_hash):
             raise CubeIntegrityError("rebuilt current layer hash mismatch")
+        store.source_format = fmt
+        return store
+
+
+    @classmethod
+    def _from_layout(cls, skel: dict, lay: dict, raw: bytes, fmt: str) -> 'CubeContextStore':
+        """Another writer's padded layers (lineage 'layout'): rebuild each stored list exactly, verify it
+        against that writer's hash, then keep it in this class's convention (char_count = layer length)."""
+        D, bases = skel["compression_depth"], [int(b) for b in skel["compression_bases"]]
+        text = [ord(c) for c in raw.decode("utf-8", "surrogatepass")]
+        if len(text) != lay["text_len"]:
+            raise CubeIntegrityError("layout text length does not match the text")
+        per = {0: text + [0] * ((lay["layer_len"][0] if D else len(text)) - len(text))}
+        for k in range(D):
+            p = _pack_layer(per[k], bases[k])
+            n = lay["layer_len"][k + 1] if k + 1 < D else len(p)
+            per[k + 1] = p + [0] * (n - len(p))
+        store = cls(label=skel["label"])
+        store.compression_depth = D
+        store.compression_bases = list(bases)
+        store.snapshots = []
+        for s, n in zip(skel["snapshots"], lay["stored_len"]["snapshots"]):
+            cells = per[s["depth"]] + [0] * (n - len(per[s["depth"]]))
+            if store._compute_hash(cells) != s["hash"]:
+                raise CubeIntegrityError(f"rebuilt layer {s['depth']} ('{s['label']}') hash mismatch")
+            store.snapshots.append(_snapshot(dict(s, flat_data=cells, char_count=len(cells))))
+        top = per[D] + [0] * (lay["stored_len"]["current"] - len(per[D]))
+        if store._compute_hash(top[:lay["current_hash_len"]]) != skel["current"].get("hash"):
+            raise CubeIntegrityError("rebuilt current layer hash mismatch")
+        store.current_flat_data = top
+        store.current_side = skel["current"].get("side")
+        store.current_hash = store._compute_hash(top)      # verified above; held over the whole layer
         store.source_format = fmt
         return store
 

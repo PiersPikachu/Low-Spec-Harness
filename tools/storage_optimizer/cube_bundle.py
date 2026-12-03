@@ -91,9 +91,7 @@ def lineage_of(v1):
     for s in skel['snapshots']:
         s['flat_data'] = None
     skel['current']['flat_data'] = None
-    return raw, {'source_family': 'cube_context_store', 'skeleton': skel,
-                 'serializer': ct.find_serializer(d, v1), 'src_sha': sha(v1),
-                 'canonical_hash': canon_hash(raw), 'value_space': 'unicode_codepoints'}
+    return raw, ct.lineage_dict(d, v1, raw, skel)
 
 
 def build(folder):
@@ -168,13 +166,7 @@ def unbundle_v1(stub_path, bundle_cache=None):
     if canon_hash(raw) != m['raw_hash'] or m['raw_hash'] != stub['canonical_hash']:
         raise ValueError(f'{stub["member"]}: member hash mismatch')
     lin = json.loads(stream[m['skel_off']:m['skel_off'] + m['skel_len']])
-    d = lin['skeleton']
-    per = {0: [ord(c) for c in raw.decode('utf-8', 'surrogatepass')]}
-    for k in range(d['compression_depth']):
-        per[k + 1] = ct.pack(per[k], d['compression_bases'][k])
-    for s in d['snapshots']:
-        s['flat_data'] = list(per[s['depth']])
-    d['current']['flat_data'] = per[d['compression_depth']]
+    d = ct.fill_skeleton(lin['skeleton'], raw, lin.get('layout'))
     v1 = ct.SERIALIZERS[lin['serializer'] or 'compact'](d)
     if sha(v1) != lin['src_sha'] or sha(v1) != stub['src_sha']:
         raise ValueError(f'{stub["member"]}: rebuilt v1 is not the original')
@@ -212,7 +204,13 @@ def gate(folder, bundle, stubs, hermes):
                 if unbundle_v1(sp, cache) != v1:
                     raise ValueError('inverse differs')
                 a = hermes.CubeContextStore.load_skill(sp)
-                b = hermes.CubeContextStore.load_skill(vp)
+                raw, lin = lineage_of(v1)
+                if lin.get('layout'):
+                    # another writer's file: Hermes reads its original only in that writer's terms, so compare the
+                    # stub with the same lineage rebuilt directly (the exact inverse above covers the bytes)
+                    b = hermes.CubeContextStore._from_lineage(lin, raw, 'cube_bundle')
+                else:
+                    b = hermes.CubeContextStore.load_skill(vp)
                 if state(a) != state(b):
                     raise ValueError('Hermes state from stub != from original')
                 L = a.decompress_all()

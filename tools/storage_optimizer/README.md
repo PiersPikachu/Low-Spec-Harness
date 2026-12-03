@@ -150,6 +150,26 @@ that: they compare the decoded data itself.
 If a step is refused (no gain, or no reader for the target), the tool exits 2. If a gate
 fails, it exits 1 and the file is left untouched.
 
+### 4.1 Files from other writers (quarantine fix, 2026-12-03)
+
+Three files were quarantined although their text is intact: two other programs wrote `cube_context_store`
+files by rules of their own.
+
+| Writer | File | Its rules |
+|---|---|---|
+| padded layers | `polykv_shared_pool.skill` (2 byte-identical copies) | every layer zero-padded to a cube (15^3 = 3,375 and 11^3 = 1,331 cells); the current layer's hash covers only its 844 packed cells |
+| own lengths | `test_context_d2.skill` | base 122 (`122^4 = 221,533,456` one level up); layers 1,000 / 250 / 63 cells; `char_count` is the text length (280), not the layer length |
+
+The reader now tries Hermes' layout first and then this one: every stored layer must be exactly the packing
+of the stored layer below it followed only by zeros, every snapshot hash must cover its stored list, and the
+current hash must cover the whole list or its packed cells. The text is depth 0 up to `char_count`. A file
+that fits neither is still quarantined (`test_variants.py`: one changed cell in any layer is refused).
+S4 and S5 targets of such a file carry a lineage `layout` (text length, layer lengths, stored lengths, how much
+of the current layer its hash covers), so the inverse rebuilds the original byte for byte, and the patched
+Hermes reader rebuilds each layer as that writer stored it, checks it against the original hash, then holds it
+in its own convention (`char_count` = layer length) so `decompress()` and `integrity_check()` verify it.
+Files in Hermes' own layout get no `layout` key: their lineage, stubs and bundles are byte-identical to before.
+
 ## 5. The cost of reading
 
 Measured over the same 43 cubes, through the installed Hermes module, with the full

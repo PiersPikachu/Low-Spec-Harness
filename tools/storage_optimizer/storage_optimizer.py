@@ -29,7 +29,7 @@ SCRIPTS = env.CTE_DIR
 sys.path.insert(0, HERE)
 sys.path.insert(0, SCRIPTS)
 import cube_text_encoder as cte                                   # deployed v2/v3 encoder
-from phase1_inventory import ccs_decode, ccs_writer_replay, h_cells, unpack, SKIP_DIRS
+from phase1_inventory import ccs_decode, ccs_writer_replay, h_cells, unpack, SKIP_DIRS, ccs_layout_decode
 
 LADDER = {
     'cube_context_store': ['ccs_v1', 'ccs_v1_min', 'ccs_v2_lean', 'text_compact_v3'],
@@ -71,19 +71,41 @@ def detect(d):
     return None, None
 
 
+def ccs_hermes_values(d):
+    """Hermes' own layout: stored lists are exact layers, char_count = layer length. -> depth-0 values."""
+    if h_cells(d['current']['flat_data']) != d['current'].get('hash'):
+        raise ValueError('current hash mismatch (QUARANTINE)')
+    per, conflicts = ccs_decode(d)
+    if conflicts:
+        raise ValueError(f'snapshot length conflicts {conflicts} (QUARANTINE)')
+    bad = [s['label'] for s in d['snapshots'] if h_cells(per[s['depth']]) != s['hash']]
+    if bad:
+        raise ValueError(f'snapshot hash mismatch {bad} (QUARANTINE)')
+    return per[0]
+
+
+def ccs_layout(d):
+    """None for a file in Hermes' own layout; the padded-layer layout (lineage 'layout') for another writer's."""
+    try:
+        ccs_hermes_values(d)
+        return None
+    except Exception:
+        return ccs_layout_decode(d)[1]
+
+
 def recover(family, d):
     """Verified canonical recovery. -> (values|None, raw bytes, notes). Raises on integrity failure."""
     notes = []
     if family == 'cube_context_store':
-        if h_cells(d['current']['flat_data']) != d['current'].get('hash'):
-            raise ValueError('current hash mismatch (QUARANTINE)')
-        per, conflicts = ccs_decode(d)
-        if conflicts:
-            raise ValueError(f'snapshot length conflicts {conflicts} (QUARANTINE)')
-        bad = [s['label'] for s in d['snapshots'] if h_cells(per[s['depth']]) != s['hash']]
-        if bad:
-            raise ValueError(f'snapshot hash mismatch {bad} (QUARANTINE)')
-        vals = per[0]
+        try:
+            vals = ccs_hermes_values(d)
+        except Exception as e:
+            try:                                      # another writer's layout, verified by its own rules
+                vals, layout = ccs_layout_decode(d)
+            except Exception as e2:
+                raise ValueError(f'{e}; not the padded-layer writer either: {e2}') from None
+            notes.append(f'writer variant: padded layers ({layout["text_len"]} code points, layers '
+                         f'{layout["layer_len"]} + current {layout["stored_len"]["current"]}); exact via lineage layout')
         if any(0xD800 <= v <= 0xDFFF for v in vals):
             notes.append('lone surrogates: v3 decode_text() strict UTF-8 will fail; bytes still lossless')
         return vals, canon_bytes(vals), notes
@@ -126,6 +148,9 @@ def trial_ccs_v1_min(d, vals):
 
 
 def depth_meta(d):
+    lay = ccs_layout(d)
+    if lay:
+        return lay['layer_len'], [None] * d['compression_depth']
     per, _ = ccs_decode(d)
     D = d['compression_depth']
     sides = {s['depth']: s['side'] for s in d['snapshots']}

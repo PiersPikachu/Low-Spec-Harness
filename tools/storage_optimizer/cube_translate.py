@@ -23,8 +23,8 @@ sys.path.insert(0, HERE)
 import optimizer_env as env
 HERMES_CCS = env.HERMES_CCS_DIR
 sys.path.insert(0, HERE)
-from storage_optimizer import recover, detect, canon_hash, canon_bytes, walk, cte
-from phase1_inventory import h_cells
+from storage_optimizer import recover, detect, canon_hash, canon_bytes, walk, cte, ccs_layout
+from phase1_inventory import h_cells, layout_fill
 
 sys.path.insert(0, HERMES_CCS)
 import cube_context_store as hermes_ccs                       # the real consumer
@@ -130,10 +130,34 @@ def fwd_ccs_compact(d, src, raw, tmp):
     for s in skel['snapshots']:
         s['flat_data'] = None
     skel['current']['flat_data'] = None
-    sk['lineage'] = {'source_family': 'cube_context_store', 'skeleton': skel,
-                     'serializer': find_serializer(d, src), 'src_sha': sha(src),
-                     'canonical_hash': canon_hash(raw), 'value_space': 'unicode_codepoints'}
+    sk['lineage'] = lineage_dict(d, src, raw, skel)
     return SERIALIZERS['compact'](sk)
+
+
+def lineage_dict(d, src, raw, skel):
+    """The lineage every S4 / S5 target carries: data-free v1 skeleton, serializer, source sha, and - for a file
+    from another writer - the layout that says how its layers were padded and hashed."""
+    lin = {'source_family': 'cube_context_store', 'skeleton': skel,
+           'serializer': find_serializer(d, src), 'src_sha': sha(src),
+           'canonical_hash': canon_hash(raw), 'value_space': 'unicode_codepoints'}
+    lay = ccs_layout(d)
+    if lay:
+        lin['layout'] = lay
+    return lin
+
+
+def fill_skeleton(d, raw, layout=None):
+    """Every stored list of a data-free skeleton, rebuilt from the canonical text (Hermes layout, or `layout`)."""
+    cp = [ord(c) for c in raw.decode('utf-8', 'surrogatepass')]
+    if layout:
+        return layout_fill(d, cp, layout)
+    per = {0: cp}
+    for k in range(d['compression_depth']):
+        per[k + 1] = pack(per[k], d['compression_bases'][k])
+    for s in d['snapshots']:
+        s['flat_data'] = list(per[s['depth']])
+    d['current']['flat_data'] = per[d['compression_depth']]
+    return d
 
 
 def inv_compact_ccs(out):
@@ -142,13 +166,7 @@ def inv_compact_ccs(out):
     if lin.get('source_family') != 'cube_context_store':
         raise ValueError('compact file has no cube_context_store lineage')
     raw = cte._compact_raw(sk)                            # verified decode
-    per = {0: [ord(c) for c in raw.decode('utf-8', 'surrogatepass')]}
-    d = lin['skeleton']
-    for k in range(d['compression_depth']):
-        per[k + 1] = pack(per[k], d['compression_bases'][k])
-    for s in d['snapshots']:
-        s['flat_data'] = list(per[s['depth']])
-    d['current']['flat_data'] = per[d['compression_depth']]
+    d = fill_skeleton(lin['skeleton'], raw, lin.get('layout'))
     return SERIALIZERS[lin['serializer'] or 'compact'](d), lin
 
 
@@ -264,7 +282,7 @@ def translate_file(path, to, tmp):
             g['pass'] = g['canonical'] and g['inverse_exact']
         else:
             before_ok, before = gate_hermes(src, vals, tmp)
-            if not before_ok and 'load/decompress raised' in before:
+            if not before_ok and 'load/decompress raised' in before and not ccs_layout(d):
                 raise NotDerivable(f'source not readable by Hermes (other writer?): {before[:60]}')
             g = run_gates(blob, to, vals, raw, src, tmp)
             g['consumer_before'] = before

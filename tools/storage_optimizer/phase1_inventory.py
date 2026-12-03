@@ -62,6 +62,84 @@ def ccs_decode(d):
     return per_depth, conflicts
 
 
+def pack(values, B):
+    """Hermes CubeContextStore.compress(): groups of 4, zero-padded, a*B^3+b*B^2+c*B+d."""
+    v = list(values) + [0] * (-len(values) % 4)
+    return [v[i] * B**3 + v[i + 1] * B**2 + v[i + 2] * B + v[i + 3] for i in range(0, len(v), 4)]
+
+
+def ccs_layout_decode(d):
+    """Other cube_context_store writers (not Hermes): layers zero-padded to fill a cube (side^3 cells; the
+    polykv writer) or carrying their own lengths and a small base (the cube-local-agent writer). Their rule:
+    every stored layer is the packing of the stored layer below it, followed only by zeros; each snapshot's
+    hash covers its whole stored list; the current layer's hash covers the whole list or just the packed
+    cells (before the cube padding); depth 0 is the text followed by zero padding.
+    -> (text code points, layout). Raises ValueError where any of that does not hold exactly."""
+    D, bases = d['compression_depth'], [int(b) for b in d['compression_bases']]
+    snaps, cur = d['snapshots'], d['current']['flat_data']
+    if len(bases) < D:
+        raise ValueError(f'{len(bases)} bases for depth {D}')
+    by_depth = {}
+    for s in snaps:
+        if h_cells(s['flat_data']) != s['hash']:
+            raise ValueError(f'snapshot {s["label"]!r}: hash does not cover its stored cells')
+        if s['depth'] in by_depth and s['flat_data'] != by_depth[s['depth']]:
+            raise ValueError(f'two different layers stored at depth {s["depth"]}')
+        by_depth.setdefault(s['depth'], s['flat_data'])
+    if 0 not in by_depth:
+        raise ValueError('no depth-0 layer stored')
+    L = {0: by_depth[0]}
+    hl = None
+    for k in range(D):
+        p = pack(L[k], bases[k])
+        stored = cur if k + 1 == D else by_depth.get(k + 1)
+        if stored is None:
+            raise ValueError(f'no layer stored at depth {k + 1}')
+        if stored[:len(p)] != p or any(stored[len(p):]):
+            raise ValueError(f'depth {k + 1} is not the packing of depth {k} followed by zeros')
+        L[k + 1] = stored
+        if k + 1 == D:
+            hl = len(stored) if h_cells(stored) == d['current'].get('hash') else \
+                len(p) if h_cells(stored[:len(p)]) == d['current'].get('hash') else None
+    if D == 0:
+        hl = len(cur) if h_cells(cur) == d['current'].get('hash') else None
+    if hl is None:
+        raise ValueError('current hash covers neither the whole layer nor its packed cells')
+    s0 = next(s for s in snaps if s['depth'] == 0)
+    T = s0.get('char_count')
+    if not isinstance(T, int) or T > len(L[0]):
+        T = d.get('char_count') if isinstance(d.get('char_count'), int) else len(L[0])
+    if T > len(L[0]) or any(L[0][T:]):
+        raise ValueError(f'text length {T} leaves non-zero cells after the text')
+    layout = {'writer': 'padded_layers', 'text_len': T, 'layer_len': [len(L[k]) for k in range(D)],
+              'stored_len': {'current': len(cur), 'snapshots': [len(s['flat_data']) for s in snaps]},
+              'current_hash_len': hl}
+    return L[0][:T], layout
+
+
+def layout_layers(text_cp, bases, D, layout):
+    """Inverse of ccs_layout_decode: every layer, as that writer stored it, from the text alone."""
+    L = {0: list(text_cp) + [0] * (layout['layer_len'][0] - len(text_cp))} if D else {0: list(text_cp)}
+    for k in range(D):
+        p = pack(L[k], int(bases[k]))
+        n = layout['layer_len'][k + 1] if k + 1 < D else len(p)
+        L[k + 1] = p + [0] * (n - len(p))
+    return L
+
+
+def layout_fill(skel, text_cp, layout):
+    """Put every stored list back into a data-free skeleton (flat_data None), padded as the writer stored it."""
+    D = skel['compression_depth']
+    L = layout_layers(text_cp, skel['compression_bases'], D, layout)
+    if D == 0:
+        L[0] = list(text_cp) + [0] * (layout['stored_len']['current'] - len(text_cp))
+    for s, n in zip(skel['snapshots'], layout['stored_len']['snapshots']):
+        s['flat_data'] = L[s['depth']] + [0] * (n - len(L[s['depth']]))
+    top = L[D]
+    skel['current']['flat_data'] = top + [0] * (layout['stored_len']['current'] - len(top))
+    return skel
+
+
 def ccs_writer_replay(d):
     """Replays CubeContextStore.decompress(): trims to snapshots.pop().char_count."""
     D, bases = d['compression_depth'], d['compression_bases']
