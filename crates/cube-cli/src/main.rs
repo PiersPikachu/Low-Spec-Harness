@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -809,6 +809,7 @@ fn chat(a: &[String]) -> Result<()> {
             "--patch" => { cfg.set("patch", serde_json::json!(v)); i += 1; }
             "--prefill-batch" => { cfg.set("prefill_batch", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--count" => count = true,
+            "--tool-rounds" => { cfg.set("max_tool_rounds", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             x => bail!("unknown option {x}"),
         }
         i += 1;
@@ -839,6 +840,9 @@ fn chat(a: &[String]) -> Result<()> {
             Event::AssistantNext => println!(),
             Event::Tool(t) => eprint!("\x1b[33m{t}\x1b[0m"),
             Event::Act(j) => {
+                if j["ev"] == "prefill" {
+                    eprintln!("\n[round: prompt {} tokens, {} read in {:.1} s; {:.3} tok/s decode]", j["tokens"], j["new"], j["s"].as_f64().unwrap_or(0.0), j["tok_s"].as_f64().unwrap_or(0.0));
+                }
                 if j["ev"] == "prompt" {
                     eprintln!("[prompt {} tokens]", j["tokens"]);
                     if count {

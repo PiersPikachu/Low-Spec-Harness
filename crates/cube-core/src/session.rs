@@ -68,6 +68,29 @@ impl Spec {
     }
 }
 
+/// Templates that, with thinking on, rebuild each earlier assistant turn as `'<think> </think>' + content.split('</think>',
+/// 1)[1]` (Hermes 4) fail on a turn whose content has no `</think>` - the harness keeps the reasoning apart, so every
+/// assistant turn after the first (a tool round, the next question) stopped the reply with a template error. Such turns
+/// get their reasoning back in front (`<think>...</think>`, which the template then drops as it intends).
+pub fn think_shape(template: &str, think: bool, msgs: &[J]) -> Vec<J> {
+    let splits = template.contains("split('</think>'") || template.contains("split(\"</think>\"");
+    if !(think && splits) {
+        return msgs.to_vec();
+    }
+    msgs.iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if m["role"] == "assistant" {
+                if let Some(c) = m["content"].as_str().filter(|c| !c.contains("</think>")) {
+                    let th = m["thinking"].as_str().unwrap_or("").trim().to_string();
+                    m["content"] = J::String(format!("<think>\n{th}\n</think>\n\n{c}"));
+                }
+            }
+            m
+        })
+        .collect()
+}
+
 fn kw_think(think: bool) -> Map<String, J> {
     let mut m = Map::new();
     m.insert("enable_thinking".into(), J::Bool(think));
@@ -180,7 +203,9 @@ impl Session {
 
     fn ids(&self, msgs: &[J], tools: &[J]) -> Result<Vec<u32>> {
         let t = if tools.is_empty() { None } else { Some(J::Array(tools.to_vec())) };
-        self.tok.apply(&J::Array(msgs.to_vec()), t.as_ref(), &kw_think(self.cfg.bool("think")))
+        let think = self.cfg.bool("think");
+        let msgs = think_shape(self.tok.chat_template.as_deref().unwrap_or(""), think, msgs);
+        self.tok.apply(&J::Array(msgs), t.as_ref(), &kw_think(think))
     }
 
     fn decode(&self, out: &[u32]) -> String {
@@ -361,6 +386,7 @@ impl Session {
                 let (eng, fed, stp, eosv, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &mut self.spec);
                 self.pool.install(|| gen_with(eng, sp, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
             };
+            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s})));
             let mut out_all = pre.clone();
             out_all.extend_from_slice(&out);
             cont.clear();
@@ -836,5 +862,22 @@ pub fn fmt_int(n: i64) -> String {
         format!("-{out}")
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod think_shape_tests {
+    use super::*;
+
+    #[test]
+    fn hermes_style_split_gets_a_think_block() {
+        let tpl = "{%- set content = '<think> </think>' + content.split('</think>', 1)[1] -%}";
+        let msgs = vec![json!({"role": "user", "content": "q"}), json!({"role": "assistant", "content": "a", "thinking": "t"}), json!({"role": "assistant", "content": "<think>x</think>b"})];
+        let out = think_shape(tpl, true, &msgs);
+        assert_eq!(out[0], msgs[0]);
+        assert_eq!(out[1]["content"], "<think>\nt\n</think>\n\na");
+        assert_eq!(out[2], msgs[2]);
+        assert_eq!(think_shape(tpl, false, &msgs), msgs);
+        assert_eq!(think_shape("{{ content }}", true, &msgs), msgs);
     }
 }
