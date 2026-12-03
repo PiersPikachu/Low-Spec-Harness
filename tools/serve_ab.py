@@ -50,13 +50,14 @@ def main():
     runs = [rest[i + 1].split() for i in range(len(rest)) if rest[i] == '--b-args'] or [[]]
     ok, refs = True, {}
     for extra in runs:
-        # A gets the same options except the --io-* ones (an engine without them rejects --io-direct / --io-buffered)
+        # A gets the same options except the --io-* ones (an engine without them rejects --io-direct / --io-buffered) and
+        # the matrix offload ones (where the products run must not change a result: A is the plain engine)
         ax, i = [], 0
         while i < len(extra):
             if extra[i] in ('--io-threads', '--io-chunk', '--io-ahead'):
                 i += 2
                 continue
-            if extra[i] not in ('--io-direct', '--io-buffered'):
+            if extra[i] not in ('--io-direct', '--io-buffered', '--host-offload', '--gpu-offload'):
                 ax.append(extra[i])
             i += 1
         key = ' '.join(ax)

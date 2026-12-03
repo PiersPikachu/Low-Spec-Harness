@@ -114,6 +114,8 @@ pub struct Engine {
     pub prefix: Option<Box<dyn crate::backend::LayerPrefix>>,
     /// the output layer runs on another device
     pub head: Option<Box<dyn crate::backend::HeadDevice>>,
+    /// dense layers' matrix products on another device (`attach_offload`)
+    offload: Option<Box<dyn crate::backend::LayerOffload>>,
     /// rank-1 weight patches (--patch)
     pub patches: Option<std::sync::Arc<crate::patch::Patches>>,
     /// set during `forward_tree`: per token (depth below the first token, parent index in the batch)
@@ -191,6 +193,7 @@ impl Engine {
             timing: Timing::default(),
             prefix: None,
             head: None,
+            offload: None,
             patches: None,
             tree: None,
         })
@@ -386,7 +389,30 @@ impl Engine {
         crate::kernels::mat_of(self.m.codec, blob)
     }
 
+    /// Run every dense layer's matrix products through `o` (the GPU). Dense models only; not with a GPU prefix.
+    pub fn attach_offload(&mut self, o: Box<dyn crate::backend::LayerOffload>) -> Result<()> {
+        ensure!(self.m.arch == Arch::Dense, "matrix offload runs dense models only");
+        ensure!(self.prefix.is_none(), "matrix offload and a GPU prefix do not mix");
+        self.offload = Some(o);
+        Ok(())
+    }
+
+    pub fn offload_describe(&self) -> Option<String> {
+        self.offload.as_ref().map(|o| o.describe())
+    }
+
     fn layer(&mut self, l: usize, blob: &[u8], h: &mut [f32], n: usize, pos0: usize) -> Result<()> {
+        let mut off = self.offload.take();
+        let r = match off.as_mut() {
+            Some(o) => o.load(l, blob),
+            None => Ok(()),
+        }
+        .and_then(|_| self.layer_with(l, blob, h, n, pos0, off.as_deref_mut()));
+        self.offload = off;
+        r
+    }
+
+    fn layer_with(&mut self, l: usize, blob: &[u8], h: &mut [f32], n: usize, pos0: usize, mut off: Option<&mut (dyn crate::backend::LayerOffload + 'static)>) -> Result<()> {
         let m = &self.m;
         let (hid, hd, nh, nkv) = (m.hidden, m.head_dim, m.heads, m.kv_heads);
         let (qd, kvd) = (nh * hd, nkv * hd);
@@ -398,15 +424,26 @@ impl Engine {
         let (lni, lnp) = (&rl[lr.ln_in..lr.ln_in + hid], &rl[lr.ln_post..lr.ln_post + hid]);
         let (qn, kn) = (sl(lr.q_norm, hd), sl(lr.k_norm, hd));
         let (bq, bk, bv, bo) = (sl(lr.bq, qd), sl(lr.bk, kvd), sl(lr.bv, kvd), sl(lr.bo, hid));
+        let codec = m.codec;
+        // matrix i: on the offload device when there is one (dense layers), else decoded here
+        let mm = |off: &mut Option<&mut (dyn crate::backend::LayerOffload + 'static)>, i: usize, x: &[f32], y: &mut [f32]| -> Result<()> {
+            match off.as_deref_mut() {
+                Some(o) => o.mv(i, x, y, n),
+                None => {
+                    crate::kernels::mat_of(codec, subs[i])?.mv(x, y, n);
+                    Ok(())
+                }
+            }
+        };
         let mut xn = vec![0f32; n * hid];
         for t in 0..n {
             kernels::rmsnorm(&mut xn[t * hid..(t + 1) * hid], &h[t * hid..(t + 1) * hid], lni, eps);
         }
         let (mut q, mut k, mut v) = (vec![0f32; n * qd], vec![0f32; n * kvd], vec![0f32; n * kvd]);
         let pt = self.patches.clone();
-        self.mat(subs[0])?.mv(&xn, &mut q, n);
-        self.mat(subs[1])?.mv(&xn, &mut k, n);
-        self.mat(subs[2])?.mv(&xn, &mut v, n);
+        mm(&mut off, 0, &xn, &mut q)?;
+        mm(&mut off, 1, &xn, &mut k)?;
+        mm(&mut off, 2, &xn, &mut v)?;
         if let Some(p) = &pt {
             p.apply(l, 0, &xn, &mut q, n);
             p.apply(l, 1, &xn, &mut k, n);
@@ -567,7 +604,7 @@ impl Engine {
         }
         self.timing.attn_ms += ta.elapsed().as_secs_f64() * 1e3;
         let mut o = vec![0f32; n * hid];
-        self.mat(subs[3])?.mv(&att, &mut o, n);
+        mm(&mut off, 3, &att, &mut o)?;
         if let Some(p) = &pt {
             p.apply(l, 3, &att, &mut o, n);
         }
@@ -593,8 +630,8 @@ impl Engine {
                 let inter = m.inter;
                 let (bg, bu, bd) = (sl(lr.bg, inter), sl(lr.bu, inter), sl(lr.bd, hid));
                 let (mut g, mut u) = (vec![0f32; n * inter], vec![0f32; n * inter]);
-                self.mat(subs[4])?.mv(&xn, &mut g, n);
-                self.mat(subs[5])?.mv(&xn, &mut u, n);
+                mm(&mut off, 4, &xn, &mut g)?;
+                mm(&mut off, 5, &xn, &mut u)?;
                 if let Some(p) = &pt {
                     p.apply(l, 4, &xn, &mut g, n);
                     p.apply(l, 5, &xn, &mut u, n);
@@ -605,7 +642,7 @@ impl Engine {
                     let x = g[i];
                     g[i] = x / (1.0f32 + (-x).exp()) * u[i];
                 }
-                self.mat(subs[6])?.mv(&g, &mut o, n);
+                mm(&mut off, 6, &g, &mut o)?;
                 if let Some(p) = &pt {
                     p.apply(l, 6, &g, &mut o, n);
                 }

@@ -27,6 +27,10 @@ const USAGE: &str = "usage:
                                         Sampling: match = identical to the target alone (same seed), rrs = multi-candidate
                                         rejection sampling (exact in distribution; check with --dist N)
   cube treecheck <vault>                tree verification pass == plain passes along each branch (bit for bit)
+                                        (--gpu-offload / --host-offload: on that path)
+  cube offloadcheck <vault> [--host-offload] [engine options]
+                                        dense matrix products on the GPU (or the host stand-in) vs the CPU engine:
+                                        logits relL2 over a prompt, greedy tokens, time per pass
   cube draftcheck <target vault> <draft vault>... [--tokens N] [--chunk N] [--text FILE]
                                         how often the target's next token is in each draft's top 1/2/3/4 (fixed text)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
@@ -128,6 +132,7 @@ fn run() -> Result<()> {
         Some("gate") => gate(&a),
         Some("draftcheck") => draftcheck(&a),
         Some("treecheck") => treecheck(&a),
+        Some("offloadcheck") => offloadcheck(&a),
         Some("yarn") => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(a.get(2).context(USAGE)?)?)?;
             let hd = c["head_dim"].as_u64().context("head_dim")? as usize;
@@ -376,7 +381,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--io-buffered" => o.io_mode = cube_engine::model::IoMode::Buffered,
             "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
             "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
-            "--cpu-head" | "--dev-head-cpu" => {}
+            "--cpu-head" | "--dev-head-cpu" | "--gpu-offload" | "--host-offload" => {}
             "--allow-failed-gate" => o.allow_failed_gate = true,
             "--prefetch" => {
                 o.prefetch = 2;
@@ -401,6 +406,21 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
 
 /// gpt-oss: put a device expert tier under the RAM cache. `--gpu` (VRAM, budget `--vram-mb` or free VRAM - 600 MB) or
 /// `--dev-experts-cpu N` (N slots in host memory, the same tiering without a GPU, for tests). Returns a description.
+/// --gpu-offload: dense layers' matrix products on the GPU as the layers stream; --host-offload: the same plumbing computed
+/// on the CPU (a stand-in that must match the plain engine bit for bit).
+fn attach_offload(a: &[String], e: &mut cube_engine::Engine) -> Result<Option<String>> {
+    if a.iter().any(|x| x == "--gpu-offload") {
+        let o = cube_gpu::GpuOffload::open(&e.vault)?;
+        e.attach_offload(Box::new(o))?;
+        return Ok(Some("matrix products on the GPU (--gpu-offload)".into()));
+    }
+    if a.iter().any(|x| x == "--host-offload") {
+        e.attach_offload(Box::new(cube_engine::backend::HostOffload::new(e.m.codec)))?;
+        return Ok(Some("matrix products through the host stand-in offload (--host-offload)".into()));
+    }
+    Ok(None)
+}
+
 fn attach_dev_experts(a: &[String], e: &mut cube_engine::Engine) -> Result<Option<String>> {
     if a.iter().any(|x| x == "--dev-head-cpu") {
         let h = cube_engine::model::HostHead::new(&e.vault)?;
@@ -463,6 +483,9 @@ fn spec(a: &[String]) -> Result<()> {
     let mut t = cube_engine::Engine::open(v, o.clone())?;
     if let Some(p) = cli_patches(a, &t.m.clone())? {
         t.attach_patches(p);
+    }
+    if let Some(d) = attach_offload(a, &mut t)? {
+        println!("target: {d}");
     }
     let dvault = Vault::open(dv)?;
     let dpatch = match opt("--draft-patch") {
@@ -546,6 +569,9 @@ fn spec(a: &[String]) -> Result<()> {
                 Some(i) => bail!("MISMATCH (tree {name}) at token {i}: plain {:?} tree {:?}", r.get(i), tr.get(i)),
             }
         }
+    }
+    if let Some(d) = t.offload_describe() {
+        println!("offload: {d}");
     }
     Ok(())
 }
@@ -677,6 +703,9 @@ fn serve(a: &[String]) -> Result<()> {
         if let Some(d) = attach_dev_experts(a, &mut e)? {
             eprintln!("expert tier: {d}");
         }
+        if let Some(d) = attach_offload(a, &mut e)? {
+            eprintln!("{d}");
+        }
         if gpu_layers > 0 {
             let mut g = cube_gpu::GpuDense::open(&e.vault, e.opt.ctx, Some(gpu_layers))?;
             if let Some(p) = &pt {
@@ -712,6 +741,9 @@ fn bench(a: &[String]) -> Result<()> {
     if let Some(p) = pt {
         e.attach_patches(p);
     }
+    if let Some(d) = attach_offload(a, &mut e)? {
+        println!("{d}");
+    }
     if let Some(d) = attach_dev_experts(a, &mut e)? {
         println!("expert tier: {d}");
     }
@@ -740,6 +772,9 @@ fn bench(a: &[String]) -> Result<()> {
     println!("S prompt={np} prefill_ms={pms:.0} prefill_tok_s={:.2} tok_s={:.3} ms_tok={:.1} p50_ms={:.1} stall_pct={:.0} read_MBps={:.0} attn_pct={:.1} streamed_MB_tok={:.0}",
         np as f64 * 1e3 / pms, nt as f64 * 1e3 / tot, tot / nt as f64, ms[ms.len() / 2], 100.0 * w / tot, if r > 0.0 { by as f64 / 1e3 / r } else { 0.0 }, 100.0 * at / tot, by as f64 / 1e6 / nt as f64);
     println!("D comp_ms_tok={:.1} lm_ms_tok={:.1} wait_ms_tok={:.1} second_half_tok_s={late_tok_s:.3}", cm / nt as f64, lm / nt as f64, w / nt as f64);
+    if let Some(d) = e.offload_describe() {
+        println!("O {d}");
+    }
     if let Some(l) = tiers_line(&e) { println!("{l}"); }
     if let Some((pi, pu)) = e.prefetch_stats().filter(|_| e.opt.prefetch > 0) {
         println!("P prefetch={} issued={pi} used={pu} ({:.0}% of prefetches used)", e.opt.prefetch, 100.0 * pu as f64 / pi.max(1) as f64);
@@ -1116,6 +1151,58 @@ fn draftcheck(a: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `cube offloadcheck <vault>`: the CPU engine vs the same engine with its dense matrix products offloaded (GPU, or the
+/// host stand-in with --host-offload): logits over a 24-token prompt (relL2 per position), 24 greedy tokens, pass times.
+fn offloadcheck(a: &[String]) -> Result<()> {
+    let vdir = a.get(2).context(USAGE)?;
+    let mut ex = Vec::new();
+    let (o, _, _) = engine_opts(a, 3, &mut ex)?;
+    let o = cube_engine::Options { ctx: 512, ..o };
+    let mut cpu = cube_engine::Engine::open(Vault::open(vdir)?, o.clone())?;
+    let mut off = cube_engine::Engine::open(Vault::open(vdir)?, o)?;
+    let mut args = a.to_vec();
+    if !args.iter().any(|x| x == "--host-offload") {
+        args.push("--gpu-offload".into());
+    }
+    let what = attach_offload(&args, &mut off)?.unwrap_or_default();
+    println!("{what}");
+    let v = cpu.m.vocab;
+    let prompt: Vec<u32> = (0..24u32).map(|i| (1000 + 7919 * i) % v as u32).collect();
+    let mut worst = 0f64;
+    let mut times = [0f64; 2];
+    for (i, e) in [&mut cpu, &mut off].into_iter().enumerate() {
+        let t0 = Instant::now();
+        e.forward(&prompt, 2, false)?;
+        times[i] = t0.elapsed().as_secs_f64();
+    }
+    for t in 0..prompt.len() {
+        let (x, y) = (&cpu.all_logits[t * v..(t + 1) * v], &off.all_logits[t * v..(t + 1) * v]);
+        let d: f64 = x.iter().zip(y).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt();
+        let n: f64 = x.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+        worst = worst.max(d / n.max(1e-30));
+    }
+    let same_top = (0..prompt.len()).filter(|&t| cube_engine::sample::argmax(&cpu.all_logits[t * v..(t + 1) * v]) == cube_engine::sample::argmax(&off.all_logits[t * v..(t + 1) * v])).count();
+    println!("prompt pass (24 tokens): CPU {:.2} s, offload {:.2} s; logits worst relL2 {worst:.2e}; top token same at {same_top}/24 positions", times[0], times[1]);
+    let mut outs = Vec::new();
+    for e in [&mut cpu, &mut off] {
+        cube_engine::Backend::reset(e);
+        let t0 = Instant::now();
+        let (o, _, st) = cube_engine::backend::generate(e, &prompt, 24, 0.0, 1.0, 1, 1, &[], &mut |_| false)?;
+        println!("  greedy 24 tokens in {:.1} s ({:.2} tok/s decode)", t0.elapsed().as_secs_f64(), st.tok_s);
+        outs.push(o);
+    }
+    let same = outs[0].iter().zip(&outs[1]).take_while(|(a, b)| a == b).count();
+    println!("greedy tokens identical: {same}/{}", outs[0].len());
+    if let Some(d) = off.offload_describe() {
+        println!("offload: {d}");
+    }
+    let host = a.iter().any(|x| x == "--host-offload");
+    let ok = if host { worst == 0.0 && same == outs[0].len() } else { worst < 1e-4 };
+    println!("OFFLOAD CHECK {}", if ok { "PASS" } else { "FAIL" });
+    anyhow::ensure!(ok, "offload check failed");
+    Ok(())
+}
+
 /// `cube treecheck <vault>`: a tree verification pass must give the same logits as plain passes along each branch
 /// (bit for bit), and after commit_tree the cache must continue exactly like the plain path.
 fn treecheck(a: &[String]) -> Result<()> {
@@ -1124,6 +1211,9 @@ fn treecheck(a: &[String]) -> Result<()> {
     let (o, _, _) = engine_opts(a, 3, &mut ex)?;
     let o = cube_engine::Options { ctx: 256, ..o };
     let mut e = cube_engine::Engine::open(Vault::open(vdir)?, o)?;
+    if let Some(d) = attach_offload(a, &mut e)? {
+        println!("{d}");
+    }
     let v = e.m.vocab;
     let tk = |i: u32| (1000 + 7919 * i) % v as u32;
     let prompt: Vec<u32> = (0..10).map(tk).collect();

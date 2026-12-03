@@ -1016,3 +1016,135 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
     }
     Ok(format!("{} in VRAM on {}", parts.join(" + "), g.name))
 }
+
+/// Dense layers' matrix products on the GPU while the layers stream through RAM (`LayerOffload`): each layer's compressed
+/// stream is copied to VRAM as it arrives and decoded there by the same kernels as the GPU-resident engine (up to 16
+/// tokens per weight decode); norms, RoPE, attention over the KV cache (tree masks included) stay on the CPU. VRAM: the
+/// largest layer stream + activation buffers, so it runs next to a GPU draft. Each token's result does not depend on how
+/// many tokens share a launch, so tree passes and plain decoding agree bit for bit on this path.
+pub struct GpuOffload {
+    gpu: Arc<Gpu>,
+    k: Arc<Kernels>,
+    codec: Codec,
+    stage: u64,
+    stage_cap: usize,
+    tabs: [u64; 7],
+    mats: Vec<DMat>,
+    xb: u64,
+    yb: u64,
+    buf_cap: usize,
+    pub bytes_up: u64,
+    pub ms_up: f64,
+    pub ms_mv: f64,
+}
+
+// the device buffers are owned by this struct and used from one thread at a time (the session's)
+unsafe impl Send for GpuOffload {}
+
+impl GpuOffload {
+    pub fn open(v: &Vault) -> Result<GpuOffload> {
+        let g = gpu().context("no CUDA device")?;
+        g.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let k = kernels(&g)?;
+        let m = v.meta();
+        ensure!(m.level.is_none(), "size-level vaults ({}) have no GPU kernels yet", m.level.as_deref().unwrap_or(""));
+        ensure!(m.arch == Arch::Dense, "GPU matrix offload runs dense models (this vault is {:?})", m.arch);
+        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0 };
+        for t in o.tabs.iter_mut() {
+            *t = unsafe { cu::malloc_sync(TAB_MAX as usize) }.map_err(|e| anyhow!("{e:?}"))?;
+        }
+        let biggest = (0..m.layers).map(|l| v.stream(l).padded as usize).max().unwrap_or(0);
+        o.ensure_stage(biggest)?;
+        o.ensure_bufs(64 * m.inter.max(m.hidden).max(m.heads * m.head_dim))?;
+        Ok(o)
+    }
+
+    /// VRAM this offload needs for a vault (the largest layer stream, tables, and buffers for 64 tokens)
+    pub fn vram_needed(v: &Vault) -> u64 {
+        let m = v.meta();
+        let biggest = (0..m.layers).map(|l| v.stream(l).padded).max().unwrap_or(0);
+        biggest + 7 * TAB_MAX + 2 * 4 * 64 * m.inter.max(m.hidden).max(m.heads * m.head_dim) as u64
+    }
+
+    fn ensure_stage(&mut self, n: usize) -> Result<()> {
+        if n > self.stage_cap {
+            if self.stage != 0 {
+                unsafe { cu::free_sync(self.stage) }.map_err(|e| anyhow!("{e:?}"))?;
+                self.stage = 0;
+            }
+            self.stage = unsafe { cu::malloc_sync(n.max(4)) }.map_err(|e| anyhow!("VRAM for a {:.0} MB layer: {e:?}", n as f64 / 1e6))?;
+            self.stage_cap = n;
+        }
+        Ok(())
+    }
+
+    fn ensure_bufs(&mut self, floats: usize) -> Result<()> {
+        if floats > self.buf_cap {
+            for p in [&mut self.xb, &mut self.yb] {
+                if *p != 0 {
+                    unsafe { cu::free_sync(*p) }.map_err(|e| anyhow!("{e:?}"))?;
+                    *p = 0;
+                }
+                *p = unsafe { cu::malloc_sync(4 * floats) }.map_err(|e| anyhow!("VRAM for {floats} floats: {e:?}"))?;
+            }
+            self.buf_cap = floats;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GpuOffload {
+    fn drop(&mut self) {
+        let _ = self.gpu.ctx.bind_to_thread();
+        for p in [self.stage, self.xb, self.yb].into_iter().chain(self.tabs) {
+            if p != 0 {
+                unsafe {
+                    let _ = cu::free_sync(p);
+                }
+            }
+        }
+    }
+}
+
+impl cube_engine::backend::LayerOffload for GpuOffload {
+    fn load(&mut self, _layer: usize, s: &[u8]) -> Result<()> {
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let t0 = Instant::now();
+        self.ensure_stage(s.len())?;
+        unsafe { cu::memcpy_htod_sync(self.stage, s) }.map_err(|e| anyhow!("{e:?}"))?;
+        let subs = stream::sub_blobs(s)?;
+        ensure!(subs.len() == 7, "a dense layer has {} matrices, the offload needs 7", subs.len());
+        self.mats.clear();
+        for (i, b) in subs.iter().enumerate() {
+            let (mut d, tab) = mat_layout(b, self.stage + stream::sub_offset(s, i), self.codec)?;
+            unsafe { cu::memcpy_htod_sync(self.tabs[i], &tab) }.map_err(|e| anyhow!("{e:?}"))?;
+            d.tab = self.tabs[i];
+            self.mats.push(d);
+        }
+        self.bytes_up += s.len() as u64;
+        self.ms_up += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn mv(&mut self, i: usize, x: &[f32], y: &mut [f32], n: usize) -> Result<()> {
+        let t0 = Instant::now();
+        let w = self.mats.get(i).copied().context("matrix offload: no layer loaded")?;
+        let (rows, cols) = (w.rows as usize, w.cols as usize);
+        ensure!(x.len() >= n * cols && y.len() >= n * rows, "matrix offload: buffers too small");
+        self.ensure_bufs(n * rows.max(cols))?;
+        unsafe { cu::memcpy_htod_sync(self.xb, &x[..n * cols]) }.map_err(|e| anyhow!("{e:?}"))?;
+        let mut t = 0;
+        while t < n {
+            let c = (n - t).min(NBMAX);
+            mvb_k(&self.k, &w, self.xb + (4 * t * cols) as u64, self.yb + (4 * t * rows) as u64, 0, false, c)?;
+            t += c;
+        }
+        unsafe { cu::memcpy_dtoh_sync(&mut y[..n * rows], self.yb) }.map_err(|e| anyhow!("{e:?}"))?;
+        self.ms_mv += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        format!("{}: {:.1} GB uploaded in {:.1} s, products {:.1} s", self.gpu.name, self.bytes_up as f64 / 1e9, self.ms_up / 1e3, self.ms_mv / 1e3)
+    }
+}

@@ -56,6 +56,16 @@ pub trait LayerPrefix: Send {
     fn run(&mut self, h: &mut [f32], n: usize, pos0: usize, dump: Option<&mut Vec<f32>>) -> Result<()>;
 }
 
+/// Runs a dense layer's seven matrix products on another device (the GPU) while everything else (norms, RoPE, attention
+/// over the KV cache, tree masks, patches, biases) stays on the CPU. `load` gets the layer's stream bytes (exactly the
+/// vault's, as the CPU engine would decode them) before its products are asked for.
+pub trait LayerOffload: Send {
+    fn load(&mut self, layer: usize, stream: &[u8]) -> Result<()>;
+    /// y (n x rows) = x (n x cols) W^T for matrix `i` (0-6: q k v o gate up down) of the loaded layer
+    fn mv(&mut self, i: usize, x: &[f32], y: &mut [f32], n: usize) -> Result<()>;
+    fn describe(&self) -> String;
+}
+
 /// Prefill `prompt` at the current position (chunks of the batch size, logits for the last one).
 pub fn prefill(b: &mut dyn Backend, prompt: &[u32]) -> Result<()> {
     let bs = b.batch().max(1);
@@ -142,4 +152,39 @@ pub fn generate(
         st.streamed_mb_tok = sb / 1e6 / nd as f64;
     }
     Ok((out, end, st))
+}
+
+/// A stand-in for a device offload that computes on the CPU with the vault's own kernels: the same plumbing as the GPU
+/// offload (the layer's stream copied at `load`, products asked by index), so the engine side can be checked without a
+/// GPU - its output must be bit-identical to the plain CPU engine.
+pub struct HostOffload {
+    codec: cube_vault::Codec,
+    blob: Vec<u8>,
+    pub loads: usize,
+    pub products: usize,
+}
+
+impl HostOffload {
+    pub fn new(codec: cube_vault::Codec) -> HostOffload {
+        HostOffload { codec, blob: Vec::new(), loads: 0, products: 0 }
+    }
+}
+
+impl LayerOffload for HostOffload {
+    fn load(&mut self, _layer: usize, stream: &[u8]) -> Result<()> {
+        self.blob.clear();
+        self.blob.extend_from_slice(stream);
+        self.loads += 1;
+        Ok(())
+    }
+    fn mv(&mut self, i: usize, x: &[f32], y: &mut [f32], n: usize) -> Result<()> {
+        let subs = cube_vault::stream::sub_blobs(&self.blob)?;
+        ensure!(i < subs.len(), "matrix {i} of {}", subs.len());
+        crate::kernels::mat_of(self.codec, subs[i])?.mv(x, y, n);
+        self.products += 1;
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        format!("host stand-in offload ({} layer loads, {} products)", self.loads, self.products)
+    }
 }
