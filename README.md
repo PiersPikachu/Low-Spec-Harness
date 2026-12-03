@@ -156,9 +156,12 @@ The part of the prompt every conversation shares - system prompt and tool descri
 the 14B, ~5.5 min to read) - is saved after its first reading: its KV cache goes to `data/kv_cache/<key>.ckv` (~1.1 GB
 for the 14B) and a later session (another chat, the app reopened) loads it instead of reading it again. The key covers
 the vault (path, file sizes and dates), the compute path (CPU, or the GPU device for the matrix offload; f32 / f16 KV;
-patches) and the exact tokens; a file is used only if it holds exactly those tokens. The draft reads the prefix itself.
+patches) and the exact tokens; a file is used only if it holds exactly those tokens. The draft's cache of the prefix is
+saved and loaded the same way (on the GPU, or the CPU engine); without one the draft reads the prefix itself.
 The loaded cache is a byte copy, so the reply is the same as without it (`cube kvcheck <vault>`: logits bit-identical
-to one pass; checked here on Qwen3-0.6B with three tools, 1031 tokens: 41.7 s -> 1.5 s, the same reply).
+to one pass; checked here on Qwen3-0.6B with three tools, 1031 tokens: 41.7 s -> 1.5 s, the same reply). Measured, the
+14B with six tools: 3374 shared tokens saved in 0.8 s; next session 337 s -> 57 s (most of it the draft reading the
+prefix, before the draft's own cache), the same reply.
 
 * Config *kv_cache_mb* (4096): the least recently used files beyond it are removed after a save; 0 = off. Dense
   models on the CPU engine (with or without the GPU matrix offload); not MoE, rings, GPU-resident or split.

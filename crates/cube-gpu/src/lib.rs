@@ -581,6 +581,43 @@ impl Backend for GpuDense {
     fn reset(&mut self) {
         self.pos = 0;
     }
+    fn kv_tag(&self) -> Option<String> {
+        (self.emb.is_some() && self.patches.is_empty()).then(|| format!("CKV1|f32|gpu-dense:{}", self.gpu.name))
+    }
+    fn save_kv(&self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        ensure!(Backend::kv_tag(self).is_some(), "this GPU model's KV cache cannot be saved");
+        let n = tokens.len();
+        ensure!(n <= self.pos, "save_kv: {n} tokens but the cache holds {}", self.pos);
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let kvd = self.m.kv_heads * self.m.head_dim;
+        let mut buf = vec![0f32; n * kvd];
+        cube_engine::model::write_kv_file(path, tokens, self.m.layers, kvd, false, &mut |l, w| {
+            for base in [self.kc, self.vc] {
+                unsafe { cu::memcpy_dtoh_sync(&mut buf, base + (l * self.ctx * kvd * 4) as u64) }.map_err(|e| anyhow!("{e:?}"))?;
+                w.write_all(cube_engine::model::as_bytes(&buf))?;
+            }
+            Ok(())
+        })
+    }
+    fn load_kv(&mut self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        ensure!(Backend::kv_tag(self).is_some(), "this GPU model's KV cache cannot be loaded");
+        let n = tokens.len();
+        ensure!(n < self.ctx, "cached prompt of {n} tokens does not fit the context {}", self.ctx);
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        let kvd = self.m.kv_heads * self.m.head_dim;
+        let mut buf = vec![0f32; n * kvd];
+        self.pos = 0;
+        let (kc, vc, ctx) = (self.kc, self.vc, self.ctx);
+        cube_engine::model::read_kv_file(path, tokens, self.m.layers, kvd, false, &mut |l, r| {
+            for base in [kc, vc] {
+                r.read_exact(cube_engine::model::as_bytes_mut(&mut buf))?;
+                unsafe { cu::memcpy_htod_sync(base + (l * ctx * kvd * 4) as u64, &buf) }.map_err(|e| anyhow!("{e:?}"))?;
+            }
+            Ok(())
+        })?;
+        self.pos = n;
+        Ok(())
+    }
     fn ctx(&self) -> usize {
         self.ctx
     }

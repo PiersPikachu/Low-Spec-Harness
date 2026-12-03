@@ -58,6 +58,8 @@ pub struct Spec {
     pub tree_w: usize,
     pub tree_budget: usize,
     pub tree_rrs: bool,
+    /// the draft's vault (its prompt cache key)
+    pub draft_dir: Option<PathBuf>,
     /// the saved prompt cache this round may load or save (set by `reply`)
     pub pcache: Option<PromptCache>,
     /// what the prompt cache did in the last round
@@ -70,6 +72,8 @@ pub struct Spec {
 #[derive(Clone, Debug)]
 pub struct PromptCache {
     pub file: PathBuf,
+    /// the draft's cache of the same prefix (None: the draft cannot save one; it then reads the prefix itself)
+    pub draft_file: Option<PathBuf>,
     pub prefix: Vec<u32>,
     /// total size of data/kv_cache kept (MB): the oldest files beyond it are removed after a save
     pub cap_mb: f64,
@@ -178,13 +182,13 @@ impl Session {
         let draft = pool.install(|| open_draft(p, cfg, &vp, &vault, &o, streams))?;
         let (eng, mut how) = pool.install(|| open_backend(vault, o, cfg, how))?;
         let k = cfg.i64("k").clamp(1, 16) as usize;
-        let draft = match draft {
-            Some((d, dhow)) => {
+        let (draft, draft_dir) = match draft {
+            Some((d, dhow, dir)) => {
                 let tree = if eng.supports_tree() { ", draft trees" } else { "" };
                 how = format!("{how}; speculative decoding, k={k}{tree}: {dhow}");
-                Some(d)
+                (Some(d), Some(dir))
             }
-            _ => None,
+            _ => (None, None),
         };
         Ok(Session {
             name: vp.file_name().unwrap().to_string_lossy().into_owned(),
@@ -199,7 +203,7 @@ impl Session {
             fed: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             pool,
-            spec: Spec { draft, k, ..Default::default() },
+            spec: Spec { draft, k, draft_dir, ..Default::default() },
         })
     }
 
@@ -236,14 +240,21 @@ impl Session {
             return None;
         }
         let prefix = a[..n].to_vec();
-        let vf = ["vault.bin", "vault.cv8", "vault.idx"].iter().filter_map(|f| std::fs::metadata(self.vault_path.join(f)).ok()).map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).collect::<Vec<_>>().join(",");
-        let mut h = sha1_smol::Sha1::new();
-        h.update(format!("{}|{vf}|{tag}|{}|", self.vault_path.display(), cfg.bool("kv16")).as_bytes());
-        for t in &prefix {
-            h.update(&t.to_le_bytes());
-        }
-        let file = p.data.join("kv_cache").join(format!("{}.ckv", &h.digest().to_string()[..16]));
-        Some(PromptCache { file, prefix, cap_mb })
+        let key = |dir: &std::path::Path, tag: &str| {
+            let vf = ["vault.bin", "vault.cv8", "vault.idx"].iter().filter_map(|f| std::fs::metadata(dir.join(f)).ok()).map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).collect::<Vec<_>>().join(",");
+            let mut h = sha1_smol::Sha1::new();
+            h.update(format!("{}|{vf}|{tag}|{}|", dir.display(), cfg.bool("kv16")).as_bytes());
+            for t in &prefix {
+                h.update(&t.to_le_bytes());
+            }
+            p.data.join("kv_cache").join(format!("{}.ckv", &h.digest().to_string()[..16]))
+        };
+        let file = key(&self.vault_path, &tag);
+        let draft_file = match (self.spec.draft.as_ref().and_then(|d| d.kv_tag()), self.spec.draft_dir.as_ref()) {
+            (Some(dt), Some(dd)) => Some(key(dd, &format!("draft|{dt}"))),
+            _ => None,
+        };
+        Some(PromptCache { file, draft_file, prefix, cap_mb })
     }
 
     fn ids(&self, msgs: &[J], tools: &[J]) -> Result<Vec<u32>> {
@@ -686,8 +697,12 @@ fn gen_with(
         let before = lcp;
         match eng.load_kv(&c.file, &c.prefix) {
             Ok(()) => {
-                // the draft reads the prefix itself (small model, on the GPU)
-                if let Some(d) = draft.as_mut() {
+                // the draft: its own saved cache of the prefix, else it reads the prefix itself
+                let dloaded = match (draft.as_mut(), c.draft_file.as_ref().filter(|f| f.exists())) {
+                    (Some(d), Some(f)) => d.load_kv(f, &c.prefix).is_ok(),
+                    _ => false,
+                };
+                if let (Some(d), false) = (draft.as_mut(), dloaded) {
                     let r = d.set_pos(before).and_then(|_| {
                         let bs = d.batch().max(1);
                         for ch in c.prefix[before..].chunks(bs) {
@@ -706,7 +721,12 @@ fn gen_with(
                     lcp = c.prefix.len();
                     loaded = true;
                     let _ = std::fs::File::options().append(true).open(&c.file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                    sp.pcache_note = Some(format!("prompt cache: {} tokens loaded in {:.1} s", lcp, t0.elapsed().as_secs_f64()));
+                    let dn = match (draft.is_some(), dloaded) {
+                        (false, _) => "",
+                        (true, true) => ", the draft's too",
+                        (true, false) => ", the draft read it",
+                    };
+                    sp.pcache_note = Some(format!("prompt cache: {} tokens loaded in {:.1} s{dn}", lcp, t0.elapsed().as_secs_f64()));
                 }
             }
             Err(e) => {
@@ -755,6 +775,13 @@ fn gen_with(
         }
     };
     st.prefill_tokens = new.len();
+    if let (Some(c), Some(d)) = (pc.as_ref(), draft.as_ref()) {
+        if let Some(f) = c.draft_file.as_ref().filter(|f| !f.exists() && d.pos() >= c.prefix.len()) {
+            if std::fs::create_dir_all(f.parent().unwrap()).is_ok() {
+                let _ = d.save_kv(f, &c.prefix);
+            }
+        }
+    }
     if let Some(c) = pc.as_ref().filter(|c| !loaded && !c.file.exists() && eng.pos() >= c.prefix.len()) {
         let t0 = Instant::now();
         let r = std::fs::create_dir_all(c.file.parent().unwrap()).map_err(anyhow::Error::from).and_then(|_| eng.save_kv(&c.file, &c.prefix));
@@ -895,7 +922,7 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
 /// target's size, that fits in free VRAM (the largest such: on the 14B, Qwen3-1.7B kept more tokens per pass than
 /// Qwen3-0.6B, chain and trees). On the GPU when it fits (with 600 MB to spare), else (named
 /// drafts only) on the CPU, all of it pinned.
-pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target: &Vault, o: &Options, streams: bool) -> Result<Option<(Box<dyn Backend>, String)>> {
+pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target: &Vault, o: &Options, streams: bool) -> Result<Option<(Box<dyn Backend>, String, PathBuf)>> {
     use cube_vault::meta::Arch;
     let choice = match cfg.str("draft").trim() {
         "" => "auto".to_string(),
@@ -954,13 +981,14 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
         v
     };
     let name = dv.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = dv.dir.clone();
     if let Some(g) = gpu.as_ref().filter(|_| on_gpu(&dv)) {
         let d = cube_gpu::GpuDense::open(&dv, o.ctx, None)?;
         let mb = d.vram_bytes() as f64 / 1e6;
-        return Ok(Some((Box::new(d), format!("draft {name} on {} ({mb:.0} MB VRAM)", g.name))));
+        return Ok(Some((Box::new(d), format!("draft {name} on {} ({mb:.0} MB VRAM)", g.name), dir)));
     }
     let e = Engine::open(dv, Options { ctx: o.ctx, resident_mb: 1e9, threads: o.threads, ..Default::default() })?;
-    Ok(Some((Box::new(e), format!("draft {name} on the CPU"))))
+    Ok(Some((Box::new(e), format!("draft {name} on the CPU"), dir)))
 }
 
 /// RAM (MB) for pinned weights + the expert cache when the config leaves it automatic: free RAM minus a 1.5 GB reserve
