@@ -160,7 +160,13 @@ layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
   `off` holds none. `cube offloadcheck <vault> --host-offload --hold N` (no GPU) and `--gpu-offload --hold auto` compare
   it with the same offload holding nothing. Checked (container, host stand-in, Qwen3-0.6B, 14 of 28 layers held, 150 MB
   pinned): prompt logits and 24 greedy tokens bit-identical, 655.2 -> 357.9 MB read per token (297 MB held), tree
-  check PASS; a stand-in holding the wrong layer's bytes fails the check. Not yet measured on the GPU.
+  check PASS; a stand-in holding the wrong layer's bytes fails the check. Measured (RTX 3060 Laptop, `gpu_hold_check.bat`):
+  Qwen3-0.6B all 28 layers held 4.36 -> 16.45 tok/s, bit-identical; lossless 14B + 1.7B draft, 24-node trees: 3 layers
+  (1.31 GB) held, 6.17 -> 5.33 s per pass, 0.96 -> 1.09 tok/s, MATCH.
+* Memory plan ("model cube", Optimizer tab > Model cubes > Plan memory, or `scripts\checks\cube_plan.bat`): for a dense
+  model that streams with a GPU the Models-tab tuner tries each draft that fits with layers held in VRAM, then the
+  largest draft with none held (baseline); every candidate must give the same greedy text or it is rejected; the fastest
+  goes to the vault's `tuned.json` with the baseline and gain, and selecting the model applies it. Weights unchanged.
 
 ### Saved prompt cache
 

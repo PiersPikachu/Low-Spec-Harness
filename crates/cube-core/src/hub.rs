@@ -515,12 +515,45 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
             log(format!("RAM budget {mb:.0} MB for every candidate (from {free:.0} MB free now), so only the settings under test change"));
         }
     }
+    // A dense model that streams from disk with a GPU: the memory plan ("cube"). What decides speed there is what RAM
+    // and VRAM hold, so the candidates are the drafts that fit (each takes VRAM the target's resident layers could
+    // use) with gpu_hold auto, then the largest draft with no layers held (the baseline). Threads stay at n - 2.
+    let mut plan_mode = false;
+    if let Ok(v) = cube_vault::Vault::open(vault) {
+        let m = v.meta();
+        let total: u64 = (0..v.n_streams()).map(|i| v.stream(i).padded).sum();
+        let streams = (cfg.f64("resident_mb") * 1e6) < total as f64;
+        let ctx = cfg.i64("ctx").max(64) as usize;
+        let gpu_fits_all = cube_gpu::vram().map_or(false, |f| cube_gpu::vram_needed(&v, ctx, None) + 400_000_000 < f.0 as u64);
+        if m.arch == cube_vault::meta::Arch::Dense && m.level.is_none() && streams && cube_gpu::gpu().is_some() && !gpu_fits_all && cfg.str("mode") != "cpu" {
+            plan_mode = true;
+            let th = n.saturating_sub(2).max(1);
+            let ds = crate::session::draft_candidates(p, &cfg, vault, &v, ctx);
+            let name = |d: &PathBuf| d.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            cands = ds.iter().take(3).map(|d| json!({"threads": th, "draft": name(d), "gpu_hold": "auto"})).collect();
+            match ds.first() {
+                Some(d) => cands.push(json!({"threads": th, "draft": name(d), "gpu_hold": "off"})),
+                None => {
+                    cands = vec![json!({"threads": th, "draft": "none", "gpu_hold": "auto"}), json!({"threads": th, "draft": "none", "gpu_hold": "off"})];
+                }
+            }
+            log(format!(
+                "memory plan: {} streams {:.1} GB per token from disk with {:.0} MB pinned in RAM; trying {} draft(s) with layers held in VRAM, \
+                 then no layers held. Every candidate must reply with exactly the same greedy text.",
+                vault.file_name().unwrap_or_default().to_string_lossy(),
+                total as f64 / 1e9,
+                cfg.f64("resident_mb"),
+                ds.len().min(3)
+            ));
+        }
+    }
     log(format!("{} configuration(s) to test: {}", cands.len(), cands.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("; ")));
     let tools = crate::tools::Tools { list: Vec::new(), artifacts: std::sync::Arc::new(crate::tools::artifact::Artifacts::new(p.artifacts())) };
     // each candidate runs twice, in order then in reverse (A B C C B A): whatever drifts during tuning (the OS file
     // cache warming, other programs, heat) then weighs on every candidate alike, and the two runs measure the noise
     let mut runs: Vec<Vec<J>> = vec![Vec::new(); cands.len()];
     let mut best = 0.0f64;
+    let mut reference: Option<Vec<String>> = None;
     let order: Vec<(usize, usize)> = (0..cands.len()).map(|i| (1, i)).chain((0..cands.len()).rev().map(|i| (2, i))).collect();
     for (pass, ci) in order {
         let cd = &cands[ci];
@@ -550,9 +583,26 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
             }
             let sane = texts.iter().all(|t| !t.trim().is_empty()) && !texts.iter().any(|t| loops(t));
             let tok_s = (speeds.iter().sum::<f64>() / speeds.len() as f64 * 1000.0).round() / 1000.0;
-            Ok(json!({"settings": cd, "run": pass, "tok_s": tok_s, "sane": sane, "how": s.how, "secs": t0.elapsed().as_secs(), "early_stop": early}))
+            Ok(json!({"settings": cd, "run": pass, "tok_s": tok_s, "sane": sane, "how": s.how, "secs": t0.elapsed().as_secs(), "early_stop": early, "texts": texts}))
         })()
         .unwrap_or_else(|e| json!({"settings": cd, "run": pass, "tok_s": 0.0, "sane": false, "error": e.to_string(), "secs": t0.elapsed().as_secs()}));
+        let mut r = r;
+        // memory plan: greedy output must not depend on where the weights sit or which draft verifies (lossless).
+        // The first complete reply set is the reference; any candidate that differs is rejected.
+        if plan_mode && r["sane"] == true {
+            let texts: Vec<String> = r["texts"].as_array().map(|a| a.iter().map(|t| t.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+            match &reference {
+                None if r["early_stop"] != true => reference = Some(texts),
+                Some(rf) if rf.iter().zip(&texts).any(|(a, b)| a != b) => {
+                    r["sane"] = json!(false);
+                    r["error"] = json!("greedy reply differs from the first candidate's: not lossless");
+                }
+                _ => {}
+            }
+        }
+        if let Some(o) = r.as_object_mut() {
+            o.remove("texts");
+        }
         if r["sane"] == true && r["early_stop"] != true {
             best = best.max(r["tok_s"].as_f64().unwrap_or(0.0));
         }
@@ -602,7 +652,18 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
             b["settings"]
         ));
     }
-    let out = json!({"date": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), "settings": b["settings"], "tok_s": b["tok_s"], "results": results});
+    let mut out = json!({"date": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), "settings": b["settings"], "tok_s": b["tok_s"], "results": results});
+    if plan_mode {
+        // the baseline (no layers held) for the record: what the plan gains on this machine
+        let base = results.iter().find(|r| r["settings"]["gpu_hold"] == "off" && r["sane"] == true).and_then(|r| r["tok_s"].as_f64());
+        let how = b["detail"].as_array().and_then(|d| d.first()).and_then(|d| d["how"].as_str()).unwrap_or("").to_string();
+        out["plan"] = json!({"kind": "memory plan (weights unchanged, lossless)", "how": how, "baseline_tok_s": base,
+                             "gain_pct": base.filter(|&x| x > 0.0).map(|x| ((b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0) * 1000.0).round() / 10.0)});
+        if let Some(x) = base {
+            log(format!("  memory plan: {} tok/s vs {x} tok/s with no layers held in VRAM ({:+.1}%)", b["tok_s"], 100.0 * (b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0)));
+        }
+        log(format!("  plan: {how}"));
+    }
     std::fs::write(cube_vault::side_file(&vault, "tuned.json"), serde_json::to_string_pretty(&out)?)?;
     log(format!("best: {} -> {} tok/s (saved to {})", b["settings"], b["tok_s"], cube_vault::side_file(&vault, "tuned.json").display()));
     Ok(Some(out))

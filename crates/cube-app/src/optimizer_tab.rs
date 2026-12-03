@@ -352,6 +352,48 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
     });
 }
 
+/// Model cubes: the memory plan for the selected model vault (weights unchanged). Runs the tuner, which for a dense model
+/// that streams with a GPU tries each draft with layers held in VRAM against none held, requires the same greedy text
+/// from every candidate, and saves the fastest to the vault's tuned.json; 'Use in chat' / selecting the model applies it.
+fn model_cube(a: &mut App, ui: &mut egui::Ui) {
+    head(ui, "Model cubes (memory plan)");
+    ui.label(RichText::new(
+        "Weights stay as stored (lossless). Measures which draft and how many layers held in VRAM (next to RAM pins) give \
+         the most tokens per second on this machine, rejects any setup whose output differs, and saves it with the model.",
+    ).color(DIM).small());
+    let name = a.cfg.str("vault");
+    let path = cube_core::paths::resolve_vault(&a.p, &a.cfg, &name).ok();
+    let Some(v) = path else {
+        ui.label(RichText::new("No model selected (Models tab: select a vault and 'Use in chat').").color(DIM));
+        return;
+    };
+    let tuned = std::fs::read(cube_vault::side_file(&v, "tuned.json")).ok().and_then(|b| serde_json::from_slice::<J>(&b).ok());
+    match tuned.as_ref() {
+        Some(t) if !t["plan"].is_null() => {
+            let gain = t["plan"]["gain_pct"].as_f64().map_or(String::new(), |g| format!(" ({g:+.1}% vs no layers held)"));
+            ui.label(RichText::new(format!("{name}: plan from {} - {} tok/s{gain}, {}", t["date"].as_str().unwrap_or(""), t["tok_s"], t["settings"])).color(ASST));
+            ui.label(RichText::new(t["plan"]["how"].as_str().unwrap_or("")).color(DIM).small());
+        }
+        Some(t) => {
+            ui.label(RichText::new(format!("{name}: tuned {} ({} tok/s, {}), no memory plan yet", t["date"].as_str().unwrap_or(""), t["tok_s"], t["settings"])).color(DIM));
+        }
+        None => {
+            ui.label(RichText::new(format!("{name}: no plan yet")).color(DIM));
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!a.t.hub_busy, egui::Button::new(RichText::new("Plan memory").color(ACCENT))).on_hover_text(
+            "Runs the Models-tab tuner on this model (each candidate twice; the 14B takes ~20 min). The log is in the Models tab.",
+        ).clicked() {
+            crate::tabs::hub_tune(a, v.clone());
+            a.tab = crate::Tab::Models;
+        }
+        if tuned.as_ref().map_or(false, |t| !t["plan"].is_null()) && ui.button("Use in chat").on_hover_text("Apply the saved plan to Config and open the chat").clicked() {
+            crate::tabs::use_vault(a, &name, &v);
+        }
+    });
+}
+
 pub fn optimizer(a: &mut App, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ScrollArea::vertical().id_salt("optscroll").show(ui, |ui| {
@@ -390,6 +432,8 @@ pub fn optimizer(a: &mut App, ctx: &egui::Context) {
             status_panel(a, ui);
             ui.separator();
             actions(a, ui, problems.is_empty());
+            ui.separator();
+            model_cube(a, ui);
             ui.separator();
             ui.horizontal(|ui| {
                 head(ui, "Log");

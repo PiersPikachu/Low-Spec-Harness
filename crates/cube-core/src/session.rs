@@ -957,7 +957,6 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
         return Ok(None);
     }
     let tm = target.meta();
-    let size = |v: &Vault| (0..v.n_streams()).map(|i| v.stream(i).padded).sum::<u64>();
     let eos_set = |m: &cube_vault::meta::ModelMeta| {
         let mut e: Vec<i64> = m.eos.iter().copied().filter(|&x| x >= 0).collect();
         e.sort();
@@ -980,23 +979,8 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
         if mode == "gpu" || (matches!(mode.as_str(), "" | "auto") && cube_gpu::vram_needed(target, o.ctx, None) + 400_000_000 < free) {
             return Ok(None);
         }
-        let tsize = size(target);
-        let tp = crate::paths::canon(target_path);
-        let mut c: Vec<(u64, PathBuf, Vault)> = Vec::new();
-        for (_, d) in crate::paths::find_vaults(p, cfg) {
-            if crate::paths::canon(&d) == tp {
-                continue;
-            }
-            if let Ok(v) = Vault::open(&d) {
-                let s = size(&v);
-                if fits(&v) && s * 4 <= tsize && on_gpu(&v) {
-                    c.push((s, d, v));
-                }
-            }
-        }
-        c.sort_by_key(|x| std::cmp::Reverse(x.0));
-        match c.into_iter().next() {
-            Some((_, _, v)) => v,
+        match draft_candidates(p, cfg, target_path, target, o.ctx).into_iter().next() {
+            Some(d) => Vault::open(&d)?,
             None => return Ok(None),
         }
     } else {
@@ -1014,6 +998,42 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
     }
     let e = Engine::open(dv, Options { ctx: o.ctx, resident_mb: 1e9, threads: o.threads, ..Default::default() })?;
     Ok(Some((Box::new(e), format!("draft {name} on the CPU"), dir)))
+}
+
+/// Drafts `auto` may pick for `target`, largest first: dense, same vocabulary and end tokens, at most 1/4 of the
+/// target's size, and on the GPU with 600 MB to spare in the VRAM free now.
+pub fn draft_candidates(p: &Paths, cfg: &Config, target_path: &std::path::Path, target: &Vault, ctx: usize) -> Vec<PathBuf> {
+    use cube_vault::meta::Arch;
+    let tm = target.meta();
+    let size = |v: &Vault| (0..v.n_streams()).map(|i| v.stream(i).padded).sum::<u64>();
+    let eos_set = |m: &cube_vault::meta::ModelMeta| {
+        let mut e: Vec<i64> = m.eos.iter().copied().filter(|&x| x >= 0).collect();
+        e.sort();
+        e.dedup();
+        e
+    };
+    if cube_gpu::gpu().is_none() {
+        return Vec::new();
+    }
+    let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
+    let tsize = size(target);
+    let tp = crate::paths::canon(target_path);
+    let mut c: Vec<(u64, PathBuf)> = Vec::new();
+    for (_, d) in crate::paths::find_vaults(p, cfg) {
+        if crate::paths::canon(&d) == tp {
+            continue;
+        }
+        if let Ok(v) = Vault::open(&d) {
+            let m = v.meta();
+            let s = size(&v);
+            let fits = m.arch == Arch::Dense && m.vocab == tm.vocab && eos_set(m) == eos_set(tm);
+            if fits && s * 4 <= tsize && m.level.is_none() && cube_gpu::vram_needed(&v, ctx, None) + 600_000_000 < free {
+                c.push((s, d));
+            }
+        }
+    }
+    c.sort_by_key(|x| std::cmp::Reverse(x.0));
+    c.into_iter().map(|x| x.1).collect()
 }
 
 /// RAM (MB) for pinned weights + the expert cache when the config leaves it automatic: free RAM minus a 1.5 GB reserve

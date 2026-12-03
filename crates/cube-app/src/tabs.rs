@@ -902,7 +902,7 @@ fn hub_compress(a: &mut App, src: PathBuf, dst: PathBuf) {
     });
 }
 
-fn hub_tune(a: &mut App, v: PathBuf) {
+pub(crate) fn hub_tune(a: &mut App, v: PathBuf) {
     if a.t.hub_busy || !release_chat(a) {
         return;
     }
@@ -920,7 +920,7 @@ fn hub_tune(a: &mut App, v: PathBuf) {
     });
 }
 
-fn use_vault(a: &mut App, name: &str, path: &std::path::Path) {
+pub(crate) fn use_vault(a: &mut App, name: &str, path: &std::path::Path) {
     a.cfg.set("vault", json!(name));
     if let Ok((rec, notes)) = cube_core::settings::recommended(path) {
         for (k, v) in rec {
