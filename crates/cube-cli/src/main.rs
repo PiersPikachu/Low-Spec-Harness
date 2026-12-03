@@ -21,7 +21,11 @@ const USAGE: &str = "usage:
                                         precision gate: KL and top-token agreement vs lossless on fixed text
                                         (--write: store the certificate in the level vault; a FAIL is then refused
                                         by the engine unless --allow-failed-gate)
-  cube spec <target> <draft> [--k N] [--tokens N] [--tree W[,W..]]   speculative decoding (--tree: also as a tree, greedy)
+  cube spec <target> <draft> [--k N] [--tokens N] [--tree W[,W..] [--tree-budget N] [--tree-verify match|rrs]]
+                                        speculative decoding; --tree: also as a tree of W children per node (static:
+                                        chain + side leaves; --tree-budget N: dynamic best-first tree of N nodes).
+                                        Sampling: match = identical to the target alone (same seed), rrs = multi-candidate
+                                        rejection sampling (exact in distribution; check with --dist N)
   cube treecheck <vault>                tree verification pass == plain passes along each branch (bit for bit)
   cube draftcheck <target vault> <draft vault>... [--tokens N] [--chunk N] [--text FILE]
                                         how often the target's next token is in each draft's top 1/2/3/4 (fixed text)
@@ -493,7 +497,14 @@ fn spec(a: &[String]) -> Result<()> {
     let show = |o: &[u32]| tok.as_ref().map_or_else(|| format!("{o:?}"), |tk| format!("{:?}", tk.decode(o, false)));
     println!("prompt {} tokens, k={k}, temp={temp}", prompt.len());
     if let Some(n) = opt("--dist").and_then(|x| x.parse::<usize>().ok()) {
-        return spec_dist(&mut t, d.as_mut(), k, &prompt, n, temp, topp, topk, &eos);
+        let tree = match opt("--tree") {
+            Some(ws) => Some(tree_opts(&ws, k, opt("--tree-budget"), opt("--tree-verify").or(Some("rrs".into())), temp, topp, topk, seed)?.remove(0)),
+            None => None,
+        };
+        if let Some(o) = &tree {
+            println!("distribution test of the tree {}", tree_name(o));
+        }
+        return spec_dist(&mut t, d.as_mut(), k, &prompt, n, temp, topp, topk, &eos, tree);
     }
     let tm = Instant::now();
     let (r, _, rs) = cube_engine::backend::generate(&mut t, &prompt, ntok, temp, topp, topk, seed, &eos, &mut |_| false)?;
@@ -514,31 +525,54 @@ fn spec(a: &[String]) -> Result<()> {
             Some(i) => bail!("MISMATCH at token {i}: plain {:?} spec {:?}", r.get(i), sp.get(i)),
         }
     }
-    // --tree W[,W2..]: the same draft as a tree (chain + W-1 side candidates per depth), greedy only
+    // --tree W[,W2..]: the same draft as a tree; --tree-budget N: dynamic tree of N nodes; --tree-verify match|rrs
     if let Some(ws) = opt("--tree") {
-        anyhow::ensure!(temp <= 0.0, "--tree is greedy only (temp 0)");
-        for w in ws.split(',').map(|x| x.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>()? {
+        for o in tree_opts(&ws, k, opt("--tree-budget"), opt("--tree-verify"), temp, topp, topk, seed)? {
             t.reset();
             d.reset();
             let tm = Instant::now();
-            let (tr, _, tt, ts) = cube_engine::spec::generate_tree(&mut t, d.as_mut(), k, w, &prompt, ntok, &eos, &mut |_| false)?;
+            let (tr, _, tt, ts) = cube_engine::spec::generate_tree(&mut t, d.as_mut(), &o, &prompt, ntok, &eos, &mut |_| false)?;
             let tree_s = tm.elapsed().as_secs_f64();
-            println!("TREE w={w} {} tokens, {:.2} tok/s decode, {tree_s:.1} s total", tr.len(), tt.tok_s);
-            println!("{}", ts.line(k, tr.len()).replacen("speculative", &format!("tree w={w}"), 1));
-            println!("speed-up (decode) x{:.2} vs plain, x{:.2} vs the chain", tt.tok_s / rs.tok_s.max(1e-9), tt.tok_s / st.tok_s.max(1e-9));
+            let name = tree_name(&o);
+            println!("TREE {name} {} tokens, {:.2} tok/s decode, {tree_s:.1} s total", tr.len(), tt.tok_s);
+            println!("  {}", ts.tree_line(tr.len()));
+            println!("  speed-up (decode) x{:.2} vs plain, x{:.2} vs the chain", tt.tok_s / rs.tok_s.max(1e-9), tt.tok_s / st.tok_s.max(1e-9));
+            if temp > 0.0 && o.verify == cube_engine::spec::TreeVerify::Rrs {
+                println!("  (rrs: sampled output differs from the plain run by design; exactness of its distribution: --dist N)");
+                continue;
+            }
             match same(&tr) {
-                None => println!("MATCH: tree w={w} output IDENTICAL to the target alone ({} tokens)", r.len()),
-                Some(i) => bail!("MISMATCH (tree w={w}) at token {i}: plain {:?} tree {:?}", r.get(i), tr.get(i)),
+                None => println!("MATCH: tree {name} output IDENTICAL to the target alone ({} tokens)", r.len()),
+                Some(i) => bail!("MISMATCH (tree {name}) at token {i}: plain {:?} tree {:?}", r.get(i), tr.get(i)),
             }
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn tree_opts(ws: &str, k: usize, budget: Option<String>, verify: Option<String>, temp: f32, topp: f32, topk: i32, seed: u64) -> Result<Vec<cube_engine::spec::TreeOpts>> {
+    use cube_engine::spec::{TreeOpts, TreeVerify};
+    let budget = budget.map(|x| x.parse::<usize>()).transpose()?.unwrap_or(0);
+    let verify = match verify.as_deref() {
+        None | Some("match") => TreeVerify::Match,
+        Some("rrs") => TreeVerify::Rrs,
+        Some(x) => bail!("--tree-verify {x}: match or rrs"),
+    };
+    ws.split(',')
+        .map(|x| Ok(TreeOpts { w: x.trim().parse()?, depth: k, budget, temp, topp, topk, seed, verify }))
+        .collect()
+}
+
+fn tree_name(o: &cube_engine::spec::TreeOpts) -> String {
+    let shape = if o.budget > 0 { format!("w={} budget={}", o.w, o.budget) } else { format!("w={}", o.w) };
+    if o.temp > 0.0 { format!("{shape} {:?}", o.verify).to_lowercase() } else { shape }
+}
+
 /// N sampled 3-token continuations of `prompt` from the target alone and with the draft: per position, the total variation
 /// distance between the two empirical token distributions, next to the distance between two halves of the plain runs (noise).
 #[allow(clippy::too_many_arguments)]
-fn spec_dist(t: &mut dyn cube_engine::Backend, d: &mut dyn cube_engine::Backend, k: usize, prompt: &[u32], n: usize, temp: f32, topp: f32, topk: i32, eos: &[u32]) -> Result<()> {
+fn spec_dist(t: &mut dyn cube_engine::Backend, d: &mut dyn cube_engine::Backend, k: usize, prompt: &[u32], n: usize, temp: f32, topp: f32, topk: i32, eos: &[u32], tree: Option<cube_engine::spec::TreeOpts>) -> Result<()> {
     use std::collections::HashMap;
     anyhow::ensure!(temp > 0.0, "--dist needs --temp > 0");
     let base = prompt.len() - 1;
@@ -564,7 +598,10 @@ fn spec_dist(t: &mut dyn cube_engine::Backend, d: &mut dyn cube_engine::Backend,
         plain.push(o);
         t.set_pos(base)?;
         d.set_pos(base)?;
-        let (o, ..) = cube_engine::spec::generate(t, d, k, last, len, temp, topp, topk, seed ^ 0x5555, &[], &mut |_| false)?;
+        let (o, ..) = match &tree {
+            Some(tr) => cube_engine::spec::generate_tree(t, d, &cube_engine::spec::TreeOpts { seed: seed ^ 0x5555, ..tr.clone() }, last, len, &[], &mut |_| false)?,
+            None => cube_engine::spec::generate(t, d, k, last, len, temp, topp, topk, seed ^ 0x5555, &[], &mut |_| false)?,
+        };
         spec.push(o);
         // control: the draft alone (what a broken accept rule that keeps every drafted token would produce)
         d.set_pos(base)?;

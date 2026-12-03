@@ -222,37 +222,145 @@ fn top_w(x: &[f32], w: usize) -> Vec<usize> {
     best
 }
 
-/// Greedy speculative decoding with a TREE: the draft's chain of `k` guesses (as `generate`), plus at every depth its
-/// next `w - 1` candidates as side leaves (from the logits the chain already computed: no extra draft work). The target
-/// checks the whole tree in one weight pass (`forward_tree`) and keeps the longest branch it agrees with; a side leaf it
-/// agrees with also yields the target's token after it. Output is the target's own greedy output, token for token.
+/// How a tree is verified when sampling (temp > 0). Greedy (temp 0) is always `Match` with argmax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeVerify {
+    /// Children = the draft's top-w tokens. At each node the target draws its own token exactly as the target alone would
+    /// (same sampler, same random numbers) and the walk follows a child holding that token: with the same seed the output is
+    /// IDENTICAL to the target alone, token for token.
+    Match,
+    /// Children = w tokens drawn from the draft's distribution without replacement; recursive rejection sampling over them
+    /// (SpecInfer multi-candidate speculative sampling, without-replacement form): every emitted token is distributed exactly
+    /// as the target's sampler, and acceptance is higher than `Match` when the distributions are flat.
+    Rrs,
+}
+
+#[derive(Clone, Debug)]
+pub struct TreeOpts {
+    /// children per expanded node
+    pub w: usize,
+    /// maximum depth (drafted tokens on one branch)
+    pub depth: usize,
+    /// 0: static tree (the draft's chain of `depth` tokens, each depth with w-1 side leaves); N: dynamic tree of up to N
+    /// nodes, best-first: the node the draft rates most likely to be reached is expanded next, side branches included
+    pub budget: usize,
+    pub temp: f32,
+    pub topp: f32,
+    pub topk: i32,
+    pub seed: u64,
+    pub verify: TreeVerify,
+}
+
+impl TreeOpts {
+    pub fn greedy(w: usize, depth: usize, budget: usize) -> TreeOpts {
+        TreeOpts { w, depth, budget, temp: 0.0, topp: 1.0, topk: 0, seed: 0, verify: TreeVerify::Match }
+    }
+}
+
+impl SpecStats {
+    pub fn tree_line(&self, tokens: usize) -> String {
+        let p = self.passes.max(1) as f64;
+        format!(
+            "{:.2} tokens per target pass, {:.1} tree nodes per pass, {:.2} drafted tokens kept per pass, target {:.1} s ({:.2} s per pass), draft {:.1} s",
+            tokens as f64 / (self.passes + 1) as f64,
+            self.drafted as f64 / p,
+            self.kept as f64 / p,
+            self.verify_ms / 1e3,
+            self.verify_ms / 1e3 / p,
+            self.draft_ms / 1e3
+        )
+    }
+}
+
+struct TNode {
+    tok: u32,
+    par: Option<usize>,
+    depth: usize,
+    /// log-probability (draft) of reaching this node from the root
+    score: f64,
+    expanded: bool,
+    kids: Vec<usize>,
+    /// Rrs: the draft distribution the children were drawn from
+    q: Vec<(usize, f32)>,
+}
+
+fn path_of(nodes: &[TNode], mut n: usize) -> Vec<usize> {
+    let mut p = vec![n];
+    while let Some(q) = nodes[n].par {
+        p.push(q);
+        n = q;
+    }
+    p.reverse();
+    p
+}
+
+/// Draft state: tokens fed from position `pos` on, and whether its logits belong to the last of them.
+struct DraftAt {
+    pos: usize,
+    fed: Vec<u32>,
+    logits: bool,
+}
+
+impl DraftAt {
+    /// make the draft hold exactly `toks` from `pos` (logits for the last one if `want`)
+    fn sync(&mut self, d: &mut dyn Backend, toks: &[u32], want: bool) -> Result<()> {
+        if self.fed == toks && (self.logits || !want) {
+            return Ok(());
+        }
+        let mut c = self.fed.iter().zip(toks).take_while(|(a, b)| a == b).count();
+        if want && c == toks.len() {
+            c -= 1; // refeed the last token for its logits
+        }
+        d.set_pos(self.pos + c)?;
+        if c < toks.len() {
+            feed(d, &toks[c..], want)?;
+        }
+        self.fed = toks.to_vec();
+        self.logits = want;
+        Ok(())
+    }
+}
+
+fn log_softmax_at(l: &[f32], temp: f32, ids: &[usize]) -> Vec<f64> {
+    let t = if temp > 0.0 { temp as f64 } else { 1.0 };
+    let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = mx / t + l.iter().map(|&x| ((x as f64 - mx) / t).exp()).sum::<f64>().ln();
+    ids.iter().map(|&i| l[i] as f64 / t - lse).collect()
+}
+
+/// Speculative decoding with a TREE of draft guesses, checked by the target in one weight pass (`forward_tree`); the
+/// target keeps the longest branch its own sampler agrees with, plus one token of its own. Greedy and `Match`: output
+/// identical to the target alone (same seed). `Rrs`: output distributed exactly as the target alone.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tree(
     t: &mut dyn Backend,
     d: &mut dyn Backend,
-    k: usize,
-    w: usize,
+    o: &TreeOpts,
     prompt: &[u32],
     max_new: usize,
     eos: &[u32],
     on_token: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<(Vec<u32>, End, GenStats, SpecStats)> {
     ensure!(t.supports_tree(), "the target backend has no tree verification (GPU or sliding-window ring)");
-    ensure!(w >= 1, "tree width >= 1");
+    ensure!(o.w >= 1 && o.depth >= 1, "tree width and depth >= 1");
     ensure!(t.pos() == d.pos(), "target at position {}, draft at {}", t.pos(), d.pos());
     ensure!(t.meta().vocab == d.meta().vocab, "draft vocabulary {} != target {}", d.meta().vocab, t.meta().vocab);
+    let (temp, topp, topk) = (o.temp, o.topp, o.topk);
+    let rrs = temp > 0.0 && o.verify == TreeVerify::Rrs;
     let ctx = t.ctx().min(d.ctx());
     let p0 = t.pos();
     ensure!(!prompt.is_empty(), "empty prompt");
     ensure!(p0 + prompt.len() + 1 <= ctx, "context full: position {p0} + {} prompt tokens > {ctx}", prompt.len());
     let v = t.meta().vocab;
     let abort = t.abort_flag();
+    let mut rng = Rng::new(o.seed); // the target's sampler: same draws as the target alone
+    let mut drng = Rng::new(o.seed ^ 0x9E37_79B9_7F4A_7C15); // the draft's draws (Rrs)
     let tp = Instant::now();
     feed(t, prompt, true)?;
     let prefill_ms = tp.elapsed().as_secs_f64() * 1e3;
     feed(d, prompt, false)?;
     let mut ss = SpecStats::default();
-    let mut out = vec![top_w(t.logits(), 1)[0] as u32];
+    let mut out = vec![sample::sample(t.logits(), temp, topp, topk, &mut rng) as u32];
     let td = Instant::now();
     let (mut sw, mut sr, mut sb) = (0f64, 0f64, 0f64);
     let mut end = None;
@@ -275,34 +383,108 @@ pub fn generate_tree(
             end = Some(End::Ctx);
             break;
         }
-        // nodes: 1 root + kk chain + kk*(w-1) leaves, within the target's batch and the context
-        let room = (t.batch().max(2) - 1) / w.max(1);
-        let kk = k.min(max_new - out.len()).min((ctx - pos - 1) / w.max(1)).min(room).max(1);
+        // node i uses KV slot pos+i: at most ctx-pos nodes, and the target's batch
+        let maxd = o.depth.min(max_new - out.len()).min(ctx - pos - 1).max(1);
+        let want = if o.budget > 0 { o.budget } else { o.depth * o.w } + 1;
+        let cap = want.min(t.batch().max(2)).min(ctx - pos).max(2);
+        // build the tree
         let t1 = Instant::now();
-        d.forward(&[last], 1, false)?;
-        let mut chain = Vec::with_capacity(kk);
-        let mut sides: Vec<Vec<u32>> = Vec::with_capacity(kk); // per depth 1..=kk: the draft's 2nd..w-th candidates
-        for i in 0..kk {
-            let c = top_w(d.logits(), w);
-            chain.push(c[0] as u32);
-            sides.push(c[1..].iter().map(|&x| x as u32).collect());
-            d.forward(&[c[0] as u32], u8::from(i + 1 < kk), false)?;
-        }
-        ss.draft_ms += t1.elapsed().as_secs_f64() * 1e3;
-        let mut tok = vec![last];
-        let mut par: Vec<Option<usize>> = vec![None];
-        for (i, &c) in chain.iter().enumerate() {
-            tok.push(c);
-            par.push(Some(i)); // chain node i+1 under node i
-        }
-        let mut leaf_of: Vec<(usize, usize)> = Vec::new(); // (parent node, node index) of side leaves
-        for (i, s) in sides.iter().enumerate() {
-            for &x in s {
-                leaf_of.push((i, tok.len()));
-                tok.push(x);
-                par.push(Some(i));
+        let mut nodes = vec![TNode { tok: last, par: None, depth: 0, score: 0.0, expanded: false, kids: vec![], q: vec![] }];
+        let mut da = DraftAt { pos, fed: vec![], logits: false };
+        // the draft's candidates at node n (top-w, or w draws without replacement in Rrs), with their log-probabilities
+        let mut expand = |n: usize, nodes: &mut Vec<TNode>, da: &mut DraftAt, d: &mut dyn Backend| -> Result<Vec<(u32, f64)>> {
+            let toks: Vec<u32> = path_of(nodes, n).iter().map(|&i| nodes[i].tok).collect();
+            da.sync(d, &toks, true)?;
+            let l = d.logits();
+            nodes[n].expanded = true;
+            if rrs {
+                let q = sample::distribution(l, temp, topp, topk);
+                let mut left = q.clone();
+                let mut c = Vec::new();
+                while c.len() < o.w && !left.is_empty() {
+                    let z: f32 = left.iter().map(|x| x.1).sum();
+                    let r = drng.f() * z;
+                    let mut acc = 0f32;
+                    let mut j = left.len() - 1;
+                    for (i, x) in left.iter().enumerate() {
+                        acc += x.1;
+                        if r < acc {
+                            j = i;
+                            break;
+                        }
+                    }
+                    let (id, pq) = left.remove(j);
+                    c.push((id as u32, (pq as f64).max(1e-30).ln()));
+                }
+                nodes[n].q = q;
+                Ok(c)
+            } else {
+                let ids = top_w(l, o.w);
+                let lp = log_softmax_at(l, temp, &ids);
+                Ok(ids.into_iter().map(|i| i as u32).zip(lp).collect())
+            }
+        };
+        let open = |n: usize, nodes: &Vec<TNode>| nodes[n].depth < maxd && (n == 0 || !eos.contains(&nodes[n].tok));
+        let add = |n: usize, (c, lp): (u32, f64), nodes: &mut Vec<TNode>| -> usize {
+            let id = nodes.len();
+            let (dp, sc) = (nodes[n].depth + 1, nodes[n].score + lp);
+            nodes.push(TNode { tok: c, par: Some(n), depth: dp, score: sc, expanded: false, kids: vec![], q: vec![] });
+            nodes[n].kids.push(id);
+            id
+        };
+        if o.budget == 0 {
+            // static: the chain (first candidates), each depth with its other w-1 candidates as side leaves
+            let mut n = 0;
+            while nodes.len() < cap && open(n, &nodes) {
+                let cs = expand(n, &mut nodes, &mut da, d)?;
+                let mut first = None;
+                for c in cs {
+                    if nodes.len() >= cap {
+                        break;
+                    }
+                    let id = add(n, c, &mut nodes);
+                    first.get_or_insert(id);
+                }
+                match first {
+                    Some(f) => n = f,
+                    None => break,
+                }
+            }
+        } else {
+            // dynamic, best-first: add the candidate token the draft rates most likely to be reached (its path probability).
+            // A node's candidates are computed (one draft step) only when its own probability - an upper bound for every
+            // child - is the best open item; siblings enter in their draw order (required by Rrs).
+            enum Item {
+                Expand(usize),
+                Child(usize, usize),
+            }
+            let mut cands: Vec<Vec<(u32, f64)>> = vec![vec![]];
+            let mut pool: Vec<(f64, Item)> = vec![(0.0, Item::Expand(0))];
+            while nodes.len() < cap && !pool.is_empty() {
+                let bi = (0..pool.len()).max_by(|&a, &b| pool[a].0.partial_cmp(&pool[b].0).unwrap().then(b.cmp(&a))).unwrap();
+                match pool.swap_remove(bi).1 {
+                    Item::Expand(n) => {
+                        if open(n, &nodes) {
+                            cands[n] = expand(n, &mut nodes, &mut da, d)?;
+                            if let Some(&(_, lp)) = cands[n].first() {
+                                pool.push((nodes[n].score + lp, Item::Child(n, 0)));
+                            }
+                        }
+                    }
+                    Item::Child(n, i) => {
+                        let id = add(n, cands[n][i], &mut nodes);
+                        cands.push(vec![]);
+                        pool.push((nodes[id].score, Item::Expand(id)));
+                        if let Some(&(_, lp)) = cands[n].get(i + 1) {
+                            pool.push((nodes[n].score + lp, Item::Child(n, i + 1)));
+                        }
+                    }
+                }
             }
         }
+        ss.draft_ms += t1.elapsed().as_secs_f64() * 1e3;
+        let tok: Vec<u32> = nodes.iter().map(|x| x.tok).collect();
+        let par: Vec<Option<usize>> = nodes.iter().map(|x| x.par).collect();
         let t2 = Instant::now();
         t.forward_tree(&tok, &par)?;
         ss.verify_ms += t2.elapsed().as_secs_f64() * 1e3;
@@ -311,31 +493,57 @@ pub fn generate_tree(
         sr += tm.read_ms;
         sb += tm.bytes_read as f64;
         let lg = t.all_logits();
-        // walk: the target's choice at each node; follow the chain child or a side leaf that matches it
+        // walk from the root: at each node the target's own draw decides which child (if any) to follow
         let mut path = vec![0usize];
         let mut new = Vec::new();
         let mut node = 0usize;
         loop {
-            let g = top_w(&lg[node * v..(node + 1) * v], 1)[0] as u32;
-            new.push(g);
-            let chain_child = (node < kk && path.len() == node + 1).then_some(node + 1);
-            if let Some(c) = chain_child.filter(|&c| tok[c] == g) {
+            let row = &lg[node * v..(node + 1) * v];
+            let kids = &nodes[node].kids;
+            if !rrs {
+                let g = sample::sample(row, temp, topp, topk, &mut rng) as u32;
+                new.push(g);
+                if let Some(&c) = kids.iter().find(|&&c| nodes[c].tok == g) {
+                    path.push(c);
+                    node = c;
+                    continue;
+                }
+                break;
+            }
+            let full = sample::distribution(row, temp, topp, topk);
+            let mut p = full.clone();
+            let mut q = nodes[node].q.clone();
+            let mut took = None;
+            for &c in kids {
+                let x = nodes[c].tok as usize;
+                let pd = p.iter().find(|e| e.0 == x).map_or(0.0, |e| e.1);
+                let qd = q.iter().find(|e| e.0 == x).map_or(0.0, |e| e.1);
+                if qd > 0.0 && rng.f() * qd < pd {
+                    took = Some(c);
+                    break;
+                }
+                // rejected: the target's residual norm(max(0, p - q)); the draft's next candidate came from q without x
+                let qv = |id: usize| q.iter().find(|e| e.0 == id).map_or(0.0, |e| e.1);
+                let res: Vec<(usize, f32)> = p.iter().filter_map(|&(id, pv)| (pv > qv(id)).then(|| (id, pv - qv(id)))).collect();
+                let z: f32 = res.iter().map(|e| e.1).sum();
+                p = if z > 0.0 { res.into_iter().map(|(id, r)| (id, r / z)).collect() } else { full.clone() };
+                q.retain(|e| e.0 != x);
+                let zq: f32 = q.iter().map(|e| e.1).sum();
+                if zq > 0.0 {
+                    q.iter_mut().for_each(|e| e.1 /= zq);
+                }
+            }
+            if let Some(c) = took {
+                new.push(nodes[c].tok);
                 path.push(c);
                 node = c;
                 continue;
             }
-            if path.len() == node + 1 {
-                // still on the chain: its side leaves are children of this node
-                if let Some(&(_, leaf)) = leaf_of.iter().find(|&&(p, l)| p == node && tok[l] == g) {
-                    path.push(leaf);
-                    node = leaf;
-                    continue;
-                }
-            }
+            new.push(draw(&p, &mut rng));
             break;
         }
         ss.passes += 1;
-        ss.drafted += kk;
+        ss.drafted += nodes.len() - 1;
         ss.kept += path.len() - 1;
         let mut pushed = 0;
         for tk in new {
@@ -349,14 +557,10 @@ pub fn generate_tree(
                 break;
             }
         }
-        // the cache keeps `last` and every pushed token but the newest: path[..pushed]
+        // the caches keep `last` and every pushed token but the newest: path[..pushed]
         t.commit_tree(&path[..pushed])?;
-        // the draft holds last, chain[..kk]: keep its part that is on the committed path, then feed a side leaf
-        let on_chain = path[..pushed].iter().take_while(|&&n| n <= kk).count();
-        d.set_pos(pos + on_chain)?;
-        if on_chain < pushed {
-            d.forward(&[tok[path[on_chain]]], 0, false)?;
-        }
+        let kept: Vec<u32> = path[..pushed].iter().map(|&n| nodes[n].tok).collect();
+        da.sync(d, &kept, false)?;
         let keep = p0 + prompt.len() + out.len() - 1;
         ensure!(t.pos() == keep && d.pos() == keep, "tree bookkeeping: target {} draft {} expected {keep}", t.pos(), d.pos());
     }

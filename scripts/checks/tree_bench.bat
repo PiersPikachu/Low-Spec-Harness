@@ -1,9 +1,11 @@
 @echo off
-REM tree_bench.bat - wide-tree cost after the batched verify kernel (dot8_n: 8 tokens share each weight load).
-REM   cube spec on the lossless 14B + Qwen3-1.7B draft, 48 tokens, k=8: PLAIN, chain, trees of width 2 and 3.
-REM   Compare the "target N s" per run with tree_check_log.txt (before: width 3 cost ~6.6 s per pass vs ~5.3 s chain).
-REM   Every run must print MATCH (output identical to the 14B alone).
-REM Time: ~15 min. Log: data\logs\tree_bench_log.txt
+REM tree_bench.bat - tree speculative decoding on the lossless 14B + Qwen3-1.7B draft (GPU), 48 tokens, k=8.
+REM   1. greedy: static trees w=2,3 (chain + side leaves)            - must print MATCH
+REM   2. greedy: dynamic best-first trees w=2,3, budget 24 nodes      - must print MATCH
+REM   3. sampled (temp 0.7, seed 7): static w=3 "match" (same draws as the 14B alone) - must print MATCH
+REM   4. sampled (temp 0.7): rrs w=3 static and budget 24 (multi-candidate rejection sampling; exact in distribution,
+REM      tested in the container with --dist) - compare tokens per pass with the chain line of the same run
+REM Every run starts with the 14B alone (PLAIN, ~2.5 min). Time: ~30 min. Log: data\logs\tree_bench_log.txt
 setlocal EnableDelayedExpansion
 cd /d "%~dp0..\.."
 set "ROOT=%CD%\"
@@ -16,14 +18,24 @@ set "D=%ROOT%data\vaults\vault_qwen3-1_7b_huff"
 if not exist "%CUBE%" (echo %CUBE% missing: run build.bat first & >> "%LOG%" echo no cube.exe & goto :done)
 if not exist "%T%\vault.bin" (echo %T% missing & >> "%LOG%" echo no 14B vault & goto :done)
 if not exist "%D%\vault.cv8" (echo %D% missing: run draft_check.bat first & >> "%LOG%" echo no 1.7B vault & goto :done)
-echo [!time!] treecheck 14B (bit-identity of the tree pass)
->> "%LOG%" echo === treecheck 14B
-"%CUBE%" treecheck "%T%" >> "%LOG%" 2>&1
-echo [!time!] spec 14B + 1.7B, 48 tokens, k=8, trees 2,3 (~15 min)
->> "%LOG%" echo === spec 1.7B
-"%CUBE%" spec "%T%" "%D%" --tokens 48 --k 8 --tree 2,3 >> "%LOG%" 2>&1
+set "S="%CUBE%" spec "%T%" "%D%" --tokens 48 --k 8"
+echo [!time!] 1/5 greedy, static trees w=2,3
+>> "%LOG%" echo === greedy static
+%S% --tree 2,3 >> "%LOG%" 2>&1
+echo [!time!] 2/5 greedy, dynamic trees w=2,3 budget 24
+>> "%LOG%" echo === greedy dynamic budget 24
+%S% --tree 2,3 --tree-budget 24 >> "%LOG%" 2>&1
+echo [!time!] 3/5 temp 0.7, static w=3 match
+>> "%LOG%" echo === temp 0.7 match
+%S% --temp 0.7 --seed 7 --tree 3 >> "%LOG%" 2>&1
+echo [!time!] 4/5 temp 0.7, static w=3 rrs
+>> "%LOG%" echo === temp 0.7 rrs static
+%S% --temp 0.7 --seed 7 --tree 3 --tree-verify rrs >> "%LOG%" 2>&1
+echo [!time!] 5/5 temp 0.7, rrs w=3 budget 24
+>> "%LOG%" echo === temp 0.7 rrs budget 24
+%S% --temp 0.7 --seed 7 --tree 3 --tree-budget 24 --tree-verify rrs >> "%LOG%" 2>&1
 echo [!time!] done
-findstr /C:"TREE CHECK" /C:"tok/s" /C:"MATCH" /C:"target" "%LOG%"
+findstr /C:"===" /C:"tok/s" /C:"per target pass" /C:"MATCH" /C:"rror" "%LOG%"
 :done
 echo Log: %LOG%
 if not defined CUBE_NOPAUSE pause
