@@ -112,7 +112,7 @@ pub fn defaults() -> Map<String, J> {
     let v = json!({
         "vault": "", "mode": "auto", "gpu_layers": 0, "ctx": 2048, "max_new": 512, "kv16": false, "max_file_growth": 0,
         "temp": 0.7, "top_p": 0.8, "top_k": 20, "greedy": false, "seed": null,
-        "draft": "auto", "k": 8, "tree_w": 3, "tree_budget": 24, "tree_verify": "match", "prefill_batch": 0, "moe_prefetch": -1, "think": false, "system": "",
+        "draft": "auto", "k": 8, "tree_w": 3, "tree_budget": 24, "tree_verify": "match", "prefill_batch": 0, "gpu_offload": "auto", "moe_prefetch": -1, "think": false, "system": "",
         "model_dirs": [], "enabled_plugins": ["calculator", "clock", "artifact"], "max_tool_rounds": 4,
         "resident_mb": 0, "threads": 0, "cpu_head": false, "artifact_run_by_model": "off", "artifact_sandbox": false, "patch": ""
     });

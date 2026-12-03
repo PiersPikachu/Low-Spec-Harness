@@ -705,9 +705,40 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     }
     anyhow::ensure!(mode != "gpu" || dense || moe, "mode 'gpu': no CUDA device found");
     let _ = gptoss;
+    // a dense model that streams: its matrix products on the GPU as the layers pass through VRAM (Config gpu_offload:
+    // auto | on | off). Measured, lossless 14B + 1.7B draft, 24-node trees: 5.83 s per pass vs 7.37 s on the CPU
+    // (1.01 tok/s, output identical on this path); 256-token prompt at 128 per pass 23.5 s vs 49.4 s.
+    let off_cfg = match cfg.str("gpu_offload").trim() {
+        "" => "auto".to_string(),
+        x => x.to_string(),
+    };
+    let total: u64 = (0..vault.n_streams()).map(|i| vault.stream(i).padded).sum();
+    let streams = o.resident_mb * 1e6 < total as f64;
+    let mut offload = None;
+    if dense && vault.meta().level.is_none() && off_cfg != "off" && (off_cfg == "on" || streams) {
+        if let Some(g) = gpu.as_ref() {
+            let need = cube_gpu::GpuOffload::vram_needed(&vault) + 300_000_000;
+            if off_cfg == "on" || need < free {
+                match cube_gpu::GpuOffload::open(&vault) {
+                    Ok(x) => offload = Some((x, g.name.clone())),
+                    Err(err) => anyhow::ensure!(off_cfg != "on", "gpu_offload on: {err:#}"),
+                }
+            }
+        } else {
+            anyhow::ensure!(off_cfg != "on", "gpu_offload on: no CUDA device found");
+        }
+    }
+    let mut o = o;
+    if offload.is_some() && cfg.i64("prefill_batch") <= 0 {
+        o.batch = 128; // measured: 128 prompt tokens per pass 10.9 tok/s vs 8.5 at 64 with the products on the GPU
+    }
     let mut e = Engine::open(vault, o)?;
     if let Some(p) = &pt {
         e.attach_patches(p.clone());
+    }
+    if let Some((x, name)) = offload {
+        e.attach_offload(Box::new(x))?;
+        return Ok((Box::new(e), format!("{how_cpu}; matrix products on {name} as the layers stream through VRAM")));
     }
     Ok((Box::new(e), how_cpu.to_string()))
 }

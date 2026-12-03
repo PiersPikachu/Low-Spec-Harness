@@ -133,6 +133,23 @@ one pass costs about the same for 1 or 9 tokens.
   before the target, so a split target gets the VRAM that is left.
 * The reply stats line shows tokens per target pass and drafts kept (or the tree size).
 
+### GPU matrix products for streamed models
+
+A dense model that streams from the SSD can still use the GPU for its arithmetic: each layer's compressed stream is copied
+to VRAM as it arrives and the GPU engine's kernels decode it there and compute the layer's seven matrix products (16
+tokens per weight decode); norms, RoPE, attention over the KV cache and tree masks stay on the CPU. VRAM: the largest
+layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
+
+* Config *gpu_offload* `auto` (default: on for a dense model that streams when the VRAM left after the draft fits it),
+  `on`, `off`. With it, prompts are read 128 tokens per pass. `cube ... --gpu-offload` on serve, bench, spec, treecheck;
+  `cube offloadcheck <vault>` compares it with the CPU engine.
+* The GPU's arithmetic is not the CPU's bit for bit (Qwen3-0.6B: logits relL2 5.4e-6, greedy 24/24 identical); each
+  token's result does not depend on how many tokens share a launch, so on this path a tree pass equals plain passes bit
+  for bit (`treecheck --gpu-offload` PASS) and speculative output equals the target alone (MATCH).
+* Measured, lossless Hermes 14B + Qwen3-1.7B draft, RTX 3060 Laptop: 24-node tree pass 5.83 s (CPU 7.37 s), 1.01 tok/s,
+  x5.7 vs the target alone, MATCH; 256-token prompt 23.5 s at 128 per pass (CPU 49.4 s). Copies to VRAM are synchronous
+  (~6 GB/s) and mostly hidden behind the SSD reads.
+
 ### Draft trees
 
 On the CPU engine (not GPU-resident, not split, no sliding-window ring) the draft proposes a tree, not a chain, and the

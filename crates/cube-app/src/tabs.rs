@@ -1418,7 +1418,7 @@ pub fn folders(a: &mut App, ctx: &egui::Context) {
 }
 
 // ====================================================================== Config
-const FIELDS: [(&str, &str, &str); 27] = [
+const FIELDS: [(&str, &str, &str); 28] = [
     ("vault", "Model vault", "vault"),
     ("mode", "Execution mode (auto, cpu, gpu, split)", "mode"),
     ("gpu_layers", "GPU layers in split mode (0 = as many as fit)", "int"),
@@ -1441,7 +1441,8 @@ const FIELDS: [(&str, &str, &str); 27] = [
     ("tree_w", "Draft tree: candidates per node (1 = chain)", "int"),
     ("tree_budget", "Draft tree: nodes per pass (0 = chain + side leaves, max 31)", "int"),
     ("tree_verify", "Draft tree when sampling: match (same output as without a draft) or rrs", "str"),
-    ("prefill_batch", "Prompt tokens per weight pass (0 = auto: 64 when the model streams)", "int"),
+    ("prefill_batch", "Prompt tokens per weight pass (0 = auto: 64 when the model streams, 128 with GPU products)", "int"),
+    ("gpu_offload", "Streamed dense model: matrix products on the GPU (auto, on, off)", "str"),
     ("moe_prefetch", "MoE: next-layer experts to prefetch per token (-1 = auto, 0 = off)", "int"),
     ("patch", "Weight patch file (.wpat rank-1 patches, blank = none)", "str"),
     ("artifact_run_by_model", "Model may run artifact code (off, ask, auto)", "runmode"),
