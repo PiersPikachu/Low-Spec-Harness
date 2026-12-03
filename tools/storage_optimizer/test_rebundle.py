@@ -25,6 +25,22 @@ ct.STATE = os.path.join(tmp, 'state')
 ct.BACKUP_DIR, ct.MANIFEST = os.path.join(ct.STATE, 'backup'), os.path.join(ct.STATE, 'manifest.jsonl')
 copy = os.path.join(tmp, 'cubes')
 shutil.copytree(REAL, copy)
+
+
+def other_writer(path):
+    try:
+        return not cb.is_stub(path) and ct.ccs_layout(json.load(open(path, encoding='utf-8'))) is not None
+    except Exception:
+        return False
+
+
+# loose files from other cube writers (polykv, readable since the quarantine fix) are set aside: the rebundle checks
+# below are about the 43 Hermes-layout members; the last section puts them back
+others_dir = os.path.join(tmp, 'others')
+os.makedirs(others_dir)
+others = sorted(fn for fn in os.listdir(copy) if fn.endswith('.skill') and other_writer(os.path.join(copy, fn)))
+for fn in others:
+    shutil.move(os.path.join(copy, fn), os.path.join(others_dir, fn))
 stubs0 = {p: sha(p) for p in glob.glob(os.path.join(copy, '*.skill')) if cb.is_stub(p)}
 bundle0 = sha(os.path.join(copy, cb.BUNDLE_NAME))
 print(f'copy: {len(stubs0)} stubs + bundle')
@@ -158,6 +174,24 @@ keep = sum(so.best_under(lr[n], 'cte', 0.10) for n in names)
 gone = sum(so.best_under(lr[n], 'cte', 0.10, deletes=True) for n in names)
 check('totals: lossless keeps the copies, with-deletes counts them as 0', keep > 0 and gone == 0,
       f'lossless {keep:,} B, with deletes {gone:,} B')
+
+if others:
+    print(f"other writers' files back in the bundled folder: {others}")
+    for fn in others:
+        shutil.copy2(os.path.join(others_dir, fn), os.path.join(copy, fn))
+    layout_ok = hasattr(H, '_from_layout')
+    recs, col = plan([copy])
+    act = col[copy]['action']
+    check('planner: they are new members to rebundle' + ('' if layout_ok else ', and the gate will refuse them'),
+          'new files' in act and (('GATE WILL REFUSE' in act) != layout_ok), act)
+    bundle, stubs, skipped = cb.build(copy)
+    res = cb.gate(copy, bundle, stubs, ct.hermes_ccs)
+    refused = sorted(os.path.basename(q) for q, v in res.items() if not v[0])
+    check('gates: ' + ('every member passes (reader has layout support)' if layout_ok else
+                       'exactly the other writers\' files are refused (reader has no layout support)'),
+          not skipped and refused == ([] if layout_ok else others), f'refused {refused}, skipped {skipped}')
+    for fn in others:                               # nothing applied; the revert below covers the 45 members
+        os.remove(os.path.join(copy, fn))
 
 print('revert')
 n = cb.do_revert(copy)

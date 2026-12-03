@@ -58,7 +58,7 @@ for (path, to), m in sorted(first.items()):
         shutil.copy2(m['backup'], dst)
         D0.append(dst)
 for q in glob.glob(os.path.join(env.CUBES_DIR, 'polykv*.skill')):
-    shutil.copy2(q, FIX)                               # the quarantined file, untouched by every step
+    shutil.copy2(q, FIX)                               # another writer's file (padded layers), untouched by every step
 RESULTS = []
 
 
@@ -214,13 +214,35 @@ def reference_v1(fn):
     return S0[S1.index(real)] if real in S1 else real
 
 
+def other_writer(path):
+    try:
+        return ct.ccs_layout(json.load(open(path, encoding='utf-8'))) is not None
+    except Exception:
+        return False
+
+
+# files from other cube writers (polykv: padded layers) are readable since the quarantine fix; their stubs need a
+# Hermes reader with layout support (_from_layout). Without it the gate must refuse exactly them.
+layout_ok = hasattr(P.CubeContextStore, '_from_layout')
+others = sorted(fn for fn in os.listdir(copy) if fn.endswith('.skill') and other_writer(os.path.join(copy, fn)))
 bundle, stubs, skipped = cb.build(copy)
 res = cb.gate(copy, bundle, stubs, P)
+refused = sorted(os.path.basename(q) for q, v in res.items() if not v[0])
+check('nothing skipped (other writers\' files are members)', not skipped, str(skipped))
+if layout_ok:
+    check(f'reader has layout support: every member passes its gates, {len(others)} from other writers included',
+          not refused, f'{len(res) - len(refused)}/{len(res)} members')
+else:
+    check(f'reader has no layout support: the gate refuses exactly the other writers\' files {others}', refused == others,
+          str(refused))
+    for fn in others:                               # apply/revert below: what this reader can serve
+        os.remove(os.path.join(copy, fn))
+    bundle, stubs, skipped = cb.build(copy)
+    res = cb.gate(copy, bundle, stubs, P)
 before = sum(os.path.getsize(q) for q in stubs)
 after = len(bundle) + sum(len(x) for x in stubs.values())
 check('every bundle member passes its gates', all(v[0] for v in res.values()),
       f'{sum(v[0] for v in res.values())}/{len(res)} members; {before:,} -> {after:,} B')
-check('only the quarantined file is skipped', [f for f, _ in skipped] == ['polykv_shared_pool.skill'], str(skipped))
 cb.do_apply(copy, bundle, stubs, res)
 loaded = sum(cb.state(P.CubeContextStore.load_skill(q)) ==
              cb.state(P.CubeContextStore.load_skill(reference_v1(os.path.basename(q)))) for q in stubs)
