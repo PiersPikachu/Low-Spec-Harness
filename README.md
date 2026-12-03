@@ -150,6 +150,19 @@ layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
   x5.7 vs the target alone, MATCH; 256-token prompt 23.5 s at 128 per pass (CPU 49.4 s). Copies to VRAM are synchronous
   (~6 GB/s) and mostly hidden behind the SSD reads.
 
+### Saved prompt cache
+
+The part of the prompt every conversation shares - system prompt and tool descriptions (3389 tokens with six tools on
+the 14B, ~5.5 min to read) - is saved after its first reading: its KV cache goes to `data/kv_cache/<key>.ckv` (~1.1 GB
+for the 14B) and a later session (another chat, the app reopened) loads it instead of reading it again. The key covers
+the vault (path, file sizes and dates), the compute path (CPU, or the GPU device for the matrix offload; f32 / f16 KV;
+patches) and the exact tokens; a file is used only if it holds exactly those tokens. The draft reads the prefix itself.
+The loaded cache is a byte copy, so the reply is the same as without it (`cube kvcheck <vault>`: logits bit-identical
+to one pass; checked here on Qwen3-0.6B with three tools, 1031 tokens: 41.7 s -> 1.5 s, the same reply).
+
+* Config *kv_cache_mb* (4096): the least recently used files beyond it are removed after a save; 0 = off. Dense
+  models on the CPU engine (with or without the GPU matrix offload); not MoE, rings, GPU-resident or split.
+
 ### Draft trees
 
 On the CPU engine (not GPU-resident, not split, no sliding-window ring) the draft proposes a tree, not a chain, and the

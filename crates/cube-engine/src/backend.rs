@@ -34,6 +34,19 @@ pub trait Backend: Send {
     fn supports_tree(&self) -> bool {
         false
     }
+    /// What the KV values depend on besides the vault and the tokens (the compute path): a saved prompt cache is only
+    /// used by an engine with the same tag. None: this backend cannot save / load its KV cache.
+    fn kv_tag(&self) -> Option<String> {
+        None
+    }
+    /// Write the KV cache of positions [0, n) (with `tokens`, the ids at those positions) to `path`.
+    fn save_kv(&self, _path: &std::path::Path, _tokens: &[u32]) -> Result<()> {
+        anyhow::bail!("this backend cannot save its KV cache")
+    }
+    /// Replace the cache with the one in `path` if it holds exactly `tokens`; position = tokens.len().
+    fn load_kv(&mut self, _path: &std::path::Path, _tokens: &[u32]) -> Result<()> {
+        anyhow::bail!("this backend cannot load a KV cache")
+    }
     fn expert_stats(&self) -> Option<(u64, u64, usize)> {
         None
     }
@@ -71,6 +84,8 @@ pub trait LayerOffload: Send {
         Ok(false)
     }
     fn describe(&self) -> String;
+    /// stable name of where the products run (part of a saved prompt cache's key)
+    fn tag(&self) -> String;
 }
 
 /// Prefill `prompt` at the current position (chunks of the batch size, logits for the last one).
@@ -233,6 +248,9 @@ impl LayerOffload for HostOffload {
         }
         self.attns += 1;
         Ok(true)
+    }
+    fn tag(&self) -> String {
+        "host".into()
     }
     fn describe(&self) -> String {
         format!("host stand-in offload ({} layer loads, {} products, {} attention calls)", self.loads, self.products, self.attns)

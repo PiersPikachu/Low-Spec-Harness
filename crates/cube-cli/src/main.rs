@@ -28,6 +28,9 @@ const USAGE: &str = "usage:
                                         rejection sampling (exact in distribution; check with --dist N)
   cube treecheck <vault>                tree verification pass == plain passes along each branch (bit for bit)
                                         (--gpu-offload / --host-offload: on that path)
+  cube kvcheck <vault> [--gpu-offload|--host-offload] [engine options]
+                                        saved prompt cache: 30 tokens saved, loaded into a new engine, 10 more tokens -
+                                        logits bit-identical to one 40-token pass; other tokens refused
   cube offloadcheck <vault> [--host-offload] [engine options]
                                         dense matrix products on the GPU (or the host stand-in) vs the CPU engine:
                                         logits relL2 over a prompt, greedy tokens, time per pass
@@ -36,7 +39,7 @@ const USAGE: &str = "usage:
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -133,6 +136,7 @@ fn run() -> Result<()> {
         Some("draftcheck") => draftcheck(&a),
         Some("treecheck") => treecheck(&a),
         Some("offloadcheck") => offloadcheck(&a),
+        Some("kvcheck") => kvcheck(&a),
         Some("yarn") => {
             let c: serde_json::Value = serde_json::from_slice(&std::fs::read(a.get(2).context(USAGE)?)?)?;
             let hd = c["head_dim"].as_u64().context("head_dim")? as usize;
@@ -809,6 +813,7 @@ fn chat(a: &[String]) -> Result<()> {
             "--patch" => { cfg.set("patch", serde_json::json!(v)); i += 1; }
             "--prefill-batch" => { cfg.set("prefill_batch", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--count" => count = true,
+            "--kv-cache-mb" => { cfg.set("kv_cache_mb", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--tool-rounds" => { cfg.set("max_tool_rounds", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             x => bail!("unknown option {x}"),
         }
@@ -841,7 +846,7 @@ fn chat(a: &[String]) -> Result<()> {
             Event::Tool(t) => eprint!("\x1b[33m{t}\x1b[0m"),
             Event::Act(j) => {
                 if j["ev"] == "prefill" {
-                    eprintln!("\n[round: prompt {} tokens, {} read in {:.1} s; {:.3} tok/s decode]", j["tokens"], j["new"], j["s"].as_f64().unwrap_or(0.0), j["tok_s"].as_f64().unwrap_or(0.0));
+                    eprintln!("\n[round: prompt {} tokens, {} read in {:.1} s; {:.3} tok/s decode{}]", j["tokens"], j["new"], j["s"].as_f64().unwrap_or(0.0), j["tok_s"].as_f64().unwrap_or(0.0), j["cache"].as_str().map(|c| format!("; {c}")).unwrap_or_default());
                 }
                 if j["ev"] == "prompt" {
                     eprintln!("[prompt {} tokens]", j["tokens"]);
@@ -1152,6 +1157,46 @@ fn draftcheck(a: &[String]) -> Result<()> {
         );
     }
     println!("time {:.1}s, threads {threads}", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `cube kvcheck <vault>`: save_kv / load_kv round trip on the engine's own path.
+fn kvcheck(a: &[String]) -> Result<()> {
+    use cube_engine::Backend;
+    let vdir = a.get(2).context(USAGE)?;
+    let mut ex = Vec::new();
+    let (o, _, _) = engine_opts(a, 3, &mut ex)?;
+    let o = cube_engine::Options { ctx: 256, ..o };
+    let open = || -> Result<cube_engine::Engine> {
+        let mut e = cube_engine::Engine::open(Vault::open(vdir)?, o.clone())?;
+        if let Some(d) = attach_offload(a, &mut e)? {
+            println!("{d}");
+        }
+        Ok(e)
+    };
+    let mut one = open()?;
+    let v = one.m.vocab;
+    let toks: Vec<u32> = (0..40u32).map(|i| (1000 + 7919 * i) % v as u32).collect();
+    one.forward(&toks, 2, false)?;
+    let file = std::env::temp_dir().join(format!("cube_kvcheck_{}.ckv", std::process::id()));
+    let mut first = open()?;
+    first.forward(&toks[..30], 0, false)?;
+    Backend::save_kv(&first, &file, &toks[..30])?;
+    let mb = std::fs::metadata(&file)?.len() as f64 / 1e6;
+    let mut second = open()?;
+    Backend::load_kv(&mut second, &file, &toks[..30])?;
+    anyhow::ensure!(second.pos == 30, "position after load {}", second.pos);
+    second.forward(&toks[30..], 2, false)?;
+    let same = (0..10).filter(|&t| one.all_logits[(30 + t) * v..(31 + t) * v].iter().zip(&second.all_logits[t * v..(t + 1) * v]).all(|(x, y)| x.to_bits() == y.to_bits())).count();
+    println!("saved 30 tokens ({mb:.1} MB, tag {}), loaded into a new engine, 10 more: {same}/10 positions bit-identical to one 40-token pass", Backend::kv_tag(&second).unwrap_or_default());
+    let mut wrong = toks[..30].to_vec();
+    wrong[7] ^= 1;
+    let refused = Backend::load_kv(&mut open()?, &file, &wrong).is_err();
+    println!("other tokens: {}", if refused { "refused" } else { "ACCEPTED (wrong)" });
+    let _ = std::fs::remove_file(&file);
+    let ok = same == 10 && refused;
+    println!("KV CHECK {}", if ok { "PASS" } else { "FAIL" });
+    anyhow::ensure!(ok, "kv check failed");
     Ok(())
 }
 

@@ -1195,6 +1195,10 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
         Ok(true)
     }
 
+    fn tag(&self) -> String {
+        format!("gpu:{}", self.gpu.name)
+    }
+
     fn describe(&self) -> String {
         format!(
             "{}: {:.1} GB uploaded in {:.1} s, products {:.1} s, attention {:.1} s ({} layer calls)",

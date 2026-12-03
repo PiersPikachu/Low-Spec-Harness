@@ -58,6 +58,21 @@ pub struct Spec {
     pub tree_w: usize,
     pub tree_budget: usize,
     pub tree_rrs: bool,
+    /// the saved prompt cache this round may load or save (set by `reply`)
+    pub pcache: Option<PromptCache>,
+    /// what the prompt cache did in the last round
+    pub pcache_note: Option<String>,
+}
+
+/// A prompt prefix that every conversation shares (system prompt + tool descriptions) and the file its KV cache is saved
+/// to: data/kv_cache/<sha1 of vault, compute path, tokens>.ckv. Loaded only by an engine with the same tag, and only if
+/// the file holds exactly these tokens.
+#[derive(Clone, Debug)]
+pub struct PromptCache {
+    pub file: PathBuf,
+    pub prefix: Vec<u32>,
+    /// total size of data/kv_cache kept (MB): the oldest files beyond it are removed after a save
+    pub cap_mb: f64,
 }
 
 impl Spec {
@@ -201,6 +216,36 @@ impl Session {
         self.fed.clear();
     }
 
+    /// The prompt prefix every conversation with this system prompt and these tools starts with (rendered twice with
+    /// different user text; the common tokens), when it is long enough to be worth a saved KV cache (Config kv_cache_mb,
+    /// 0 = off) and the engine can save one.
+    fn prompt_cache(&self, p: &Paths, system: &str, schemas: &[J], cfg: &Config) -> Option<PromptCache> {
+        let cap_mb = cfg.f64("kv_cache_mb");
+        if !self.chat_mode || cap_mb <= 0.0 {
+            return None;
+        }
+        let tag = self.eng.kv_tag()?;
+        let one = |u: &str| {
+            let mut m: Vec<J> = if system.is_empty() { Vec::new() } else { vec![json!({"role": "system", "content": system})] };
+            m.push(json!({"role": "user", "content": u}));
+            self.ids(&m, schemas).ok()
+        };
+        let (a, b) = (one("\u{1}a")?, one("\u{2}b")?);
+        let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        if n < 512 {
+            return None;
+        }
+        let prefix = a[..n].to_vec();
+        let vf = ["vault.bin", "vault.cv8", "vault.idx"].iter().filter_map(|f| std::fs::metadata(self.vault_path.join(f)).ok()).map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).collect::<Vec<_>>().join(",");
+        let mut h = sha1_smol::Sha1::new();
+        h.update(format!("{}|{vf}|{tag}|{}|", self.vault_path.display(), cfg.bool("kv16")).as_bytes());
+        for t in &prefix {
+            h.update(&t.to_le_bytes());
+        }
+        let file = p.data.join("kv_cache").join(format!("{}.ckv", &h.digest().to_string()[..16]));
+        Some(PromptCache { file, prefix, cap_mb })
+    }
+
     fn ids(&self, msgs: &[J], tools: &[J]) -> Result<Vec<u32>> {
         let t = if tools.is_empty() { None } else { Some(J::Array(tools.to_vec())) };
         let think = self.cfg.bool("think");
@@ -217,6 +262,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn generate(&mut self, ids: &[u32], max_new: usize, temp: f32, topp: f32, topk: i32, seed: u64, on_tok: &mut (dyn FnMut(&[u32]) + Send)) -> Result<(Vec<u32>, End, cube_engine::GenStats)> {
         self.spec.configure(&self.cfg);
+        self.spec.pcache = None;
         let (eng, fed, stop, eos, pool, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &self.pool, &mut self.spec);
         pool.install(|| gen_with(eng, sp, fed, stop, eos, ids, max_new, temp, topp, topk, seed, on_tok))
     }
@@ -270,6 +316,7 @@ impl Session {
         let mut written: i64 = 0;
         let mut capped = false;
         tools.artifacts.live_keep();
+        self.spec.pcache = self.prompt_cache(p, &system, &schemas, &cfg);
         while rnd + 1 < budget {
             rnd += 1;
             let mut msgs: Vec<J> = if system.is_empty() { Vec::new() } else { vec![json!({"role": "system", "content": system})] };
@@ -386,7 +433,7 @@ impl Session {
                 let (eng, fed, stp, eosv, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &mut self.spec);
                 self.pool.install(|| gen_with(eng, sp, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
             };
-            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s})));
+            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s, "cache": self.spec.pcache_note.clone()})));
             let mut out_all = pre.clone();
             out_all.extend_from_slice(&out);
             cont.clear();
@@ -433,6 +480,9 @@ impl Session {
                 st.prefill_tokens,
                 st.prefill_ms / 1e3
             );
+            if let Some(n) = &self.spec.pcache_note {
+                stats += &format!(", {n}");
+            }
             if let Some(ss) = &self.spec.last {
                 stats += &if self.spec.last_tree {
                     format!(", {:.2} tokens per target pass, tree of {:.0} nodes", out.len() as f64 / (ss.passes + 1) as f64, ss.drafted as f64 / ss.passes.max(1) as f64)
@@ -572,6 +622,27 @@ impl Session {
     }
 }
 
+/// Keep data/kv_cache within `cap_mb`: remove the least recently used .ckv files (never `keep`).
+fn prune_kv_cache(dir: &std::path::Path, cap_mb: f64, keep: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut v: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map_or(false, |x| x == "ckv"))
+        .filter_map(|p| std::fs::metadata(&p).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), p)))
+        .collect();
+    v.sort();
+    let mut total: u64 = v.iter().map(|x| x.1).sum();
+    for (_, len, p) in v {
+        if total as f64 <= cap_mb * 1e6 {
+            break;
+        }
+        if p != keep && std::fs::remove_file(&p).is_ok() {
+            total -= len;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gen_with(
     eng: &mut Box<dyn Backend>,
@@ -605,6 +676,45 @@ fn gen_with(
         }
     } else if !fed.is_empty() {
         reset(eng, draft, fed);
+    }
+    // the shared prompt prefix (system + tools) from its saved KV cache instead of reading it through the model again
+    sp.pcache_note = None;
+    let pc = sp.pcache.clone().filter(|c| c.prefix.len() < ids.len() && ids.starts_with(&c.prefix));
+    let mut loaded = false;
+    if let Some(c) = pc.as_ref().filter(|c| lcp < c.prefix.len() && c.file.exists()) {
+        let t0 = Instant::now();
+        let before = lcp;
+        match eng.load_kv(&c.file, &c.prefix) {
+            Ok(()) => {
+                // the draft reads the prefix itself (small model, on the GPU)
+                if let Some(d) = draft.as_mut() {
+                    let r = d.set_pos(before).and_then(|_| {
+                        let bs = d.batch().max(1);
+                        for ch in c.prefix[before..].chunks(bs) {
+                            d.forward(ch, 0, false)?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(e) = r {
+                        reset(eng, draft, fed);
+                        lcp = 0;
+                        sp.pcache_note = Some(format!("prompt cache not used (draft: {e:#})"));
+                    }
+                }
+                if sp.pcache_note.is_none() {
+                    *fed = c.prefix.clone();
+                    lcp = c.prefix.len();
+                    loaded = true;
+                    let _ = std::fs::File::options().append(true).open(&c.file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                    sp.pcache_note = Some(format!("prompt cache: {} tokens loaded in {:.1} s", lcp, t0.elapsed().as_secs_f64()));
+                }
+            }
+            Err(e) => {
+                reset(eng, draft, fed);
+                lcp = 0;
+                sp.pcache_note = Some(format!("prompt cache not used ({e:#})"));
+            }
+        }
     }
     let new = &ids[lcp..];
     stop.store(false, Ordering::SeqCst);
@@ -645,6 +755,17 @@ fn gen_with(
         }
     };
     st.prefill_tokens = new.len();
+    if let Some(c) = pc.as_ref().filter(|c| !loaded && !c.file.exists() && eng.pos() >= c.prefix.len()) {
+        let t0 = Instant::now();
+        let r = std::fs::create_dir_all(c.file.parent().unwrap()).map_err(anyhow::Error::from).and_then(|_| eng.save_kv(&c.file, &c.prefix));
+        sp.pcache_note = Some(match r {
+            Ok(()) => {
+                prune_kv_cache(c.file.parent().unwrap(), c.cap_mb, &c.file);
+                format!("prompt cache: {} tokens saved in {:.1} s", c.prefix.len(), t0.elapsed().as_secs_f64())
+            }
+            Err(e) => format!("prompt cache not saved ({e:#})"),
+        });
+    }
     // what the engine actually forwarded: everything except a final token that ended the turn (eos / ctx)
     *fed = ids.to_vec();
     if matches!(end, End::Max | End::Stop) {

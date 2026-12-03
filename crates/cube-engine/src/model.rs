@@ -1370,6 +1370,100 @@ impl Engine {
     }
 }
 
+const KV_MAGIC: &[u8; 4] = b"CKV1";
+
+impl Engine {
+    /// KV values depend on the vault, the tokens and this: f32 / f16 cache, and where the products and attention ran
+    pub fn kv_tag(&self) -> Option<String> {
+        if self.has_ring || self.prefix.is_some() || self.m.moe.is_some() {
+            return None;
+        }
+        let kv = match self.kv.first().map(|k| &k.kv) {
+            Some(Kv::F16 { .. }) => "f16",
+            _ => "f32",
+        };
+        let path = match &self.offload {
+            Some(o) => format!("offload:{}", o.tag()),
+            None => "cpu".into(),
+        };
+        let patch = self.patches.as_ref().map_or(String::new(), |p| format!("|patch:{}", p.source));
+        Some(format!("CKV1|{kv}|{path}{patch}"))
+    }
+
+    /// File: magic, n_tokens, layers, kv dim, dtype (0 f32, 1 f16), the tokens (u32), then per layer K and V of
+    /// positions [0, n) as raw little-endian values.
+    pub fn save_kv(&self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        use std::io::Write;
+        ensure!(self.kv_tag().is_some(), "this engine's KV cache cannot be saved (ring, prefix or MoE)");
+        let n = tokens.len();
+        ensure!(n <= self.pos, "save_kv: {n} tokens but the cache holds {}", self.pos);
+        let kvd = self.m.kv_heads * self.m.head_dim;
+        let tmp = path.with_extension("tmp");
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&tmp)?);
+        let f16 = matches!(self.kv.first().map(|k| &k.kv), Some(Kv::F16 { .. }));
+        w.write_all(KV_MAGIC)?;
+        for x in [n as u32, self.m.layers as u32, kvd as u32, u32::from(f16)] {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        for t in tokens {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        let bytes = |x: &[f32]| unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) }.to_vec();
+        for kl in &self.kv {
+            match &kl.kv {
+                Kv::F32 { k, v } => {
+                    w.write_all(&bytes(&k[..n * kvd]))?;
+                    w.write_all(&bytes(&v[..n * kvd]))?;
+                }
+                Kv::F16 { k, v } => {
+                    for part in [&k[..n * kvd], &v[..n * kvd]] {
+                        w.write_all(unsafe { std::slice::from_raw_parts(part.as_ptr() as *const u8, part.len() * 2) })?;
+                    }
+                }
+            }
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load_kv(&mut self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        use std::io::Read;
+        ensure!(self.kv_tag().is_some(), "this engine's KV cache cannot be loaded (ring, prefix or MoE)");
+        let n = tokens.len();
+        let kvd = self.m.kv_heads * self.m.head_dim;
+        ensure!(n < self.opt.ctx, "cached prompt of {n} tokens does not fit the context {}", self.opt.ctx);
+        let mut r = std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(path)?);
+        let mut hd = [0u8; 20];
+        r.read_exact(&mut hd)?;
+        let u = |i: usize| u32::from_le_bytes(hd[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+        let f16 = matches!(self.kv.first().map(|k| &k.kv), Some(Kv::F16 { .. }));
+        ensure!(&hd[..4] == KV_MAGIC && u(0) == n && u(1) == self.m.layers && u(2) == kvd && u(3) == usize::from(f16), "prompt cache {} does not match this model", path.display());
+        let mut tb = vec![0u8; 4 * n];
+        r.read_exact(&mut tb)?;
+        ensure!(tb.chunks(4).zip(tokens).all(|(c, &t)| u32::from_le_bytes(c.try_into().unwrap()) == t), "prompt cache {} holds other tokens", path.display());
+        self.pos = 0;
+        for kl in self.kv.iter_mut() {
+            ensure!(kl.cap >= n, "prompt cache longer than the KV cache");
+            match &mut kl.kv {
+                Kv::F32 { k, v } => {
+                    for part in [&mut k[..n * kvd], &mut v[..n * kvd]] {
+                        r.read_exact(unsafe { std::slice::from_raw_parts_mut(part.as_mut_ptr() as *mut u8, part.len() * 4) })?;
+                    }
+                }
+                Kv::F16 { k, v } => {
+                    for part in [&mut k[..n * kvd], &mut v[..n * kvd]] {
+                        r.read_exact(unsafe { std::slice::from_raw_parts_mut(part.as_mut_ptr() as *mut u8, part.len() * 2) })?;
+                    }
+                }
+            }
+        }
+        self.pos = n;
+        Ok(())
+    }
+}
+
 impl crate::backend::Backend for Engine {
     fn forward(&mut self, tok: &[u32], logits: u8, dump: bool) -> Result<()> {
         Engine::forward(self, tok, logits, dump)
@@ -1382,6 +1476,15 @@ impl crate::backend::Backend for Engine {
     }
     fn supports_tree(&self) -> bool {
         !self.has_ring && self.prefix.is_none()
+    }
+    fn kv_tag(&self) -> Option<String> {
+        Engine::kv_tag(self)
+    }
+    fn save_kv(&self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        Engine::save_kv(self, path, tokens)
+    }
+    fn load_kv(&mut self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        Engine::load_kv(self, path, tokens)
     }
     fn logits(&self) -> &[f32] {
         &self.logits
