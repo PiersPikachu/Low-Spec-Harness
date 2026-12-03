@@ -127,11 +127,35 @@ is distributed exactly as the target alone would sample it. It pays off when the
 one pass costs about the same for 1 or 9 tokens.
 
 * Config > *Speculative draft*: `auto` (default) picks, for a dense target that streams from the SSD and is not
-  GPU-resident, the smallest dense vault with the same vocabulary and end tokens, at most 1/4 of the target's size (measured: 0.6B draft, 4B target on a USB disk, x1.76),
+  GPU-resident, the largest dense vault with the same vocabulary and end tokens, at most 1/4 of the target's size (measured: 0.6B draft, 4B target on a USB disk, x1.76; on the 14B, Qwen3-1.7B beat Qwen3-0.6B),
   that fits in free VRAM; `none`; or a vault name / path (then on the CPU if it does not fit in VRAM). *Draft tokens
   per round (k)*: 8. Draft vaults outside the model folders can be listed in `data/drafts.txt`. The draft is opened
   before the target, so a split target gets the VRAM that is left.
-* The reply stats line shows tokens per target pass and drafts kept.
+* The reply stats line shows tokens per target pass and drafts kept (or the tree size).
+
+### Draft trees
+
+On the CPU engine (not GPU-resident, not split, no sliding-window ring) the draft proposes a tree, not a chain, and the
+target checks every node in one weight pass (each node attends to the cache plus its own ancestors; the KV of the kept
+branch is compacted afterwards). A tree pass gives bit-identical logits to plain passes along each branch (`cube treecheck`).
+
+* Config *Draft tree: candidates per node* (`tree_w`, 3; 1 = chain), *nodes per pass* (`tree_budget`, 24; 0 = the
+  chain with w-1 side leaves per depth): best-first, the node the draft rates most likely to be reached is expanded next,
+  side branches included, as deep as the budget allows.
+* Greedy: the target's argmax picks the branch - output identical to the target alone.
+* Sampling, `tree_verify`: `rrs` (default) - children drawn from the draft without replacement, recursive rejection
+  sampling over them (SpecInfer's multi-candidate speculative sampling); every token distributed exactly as the target's
+  sampler. `match` - children are the draft's top tokens and the target draws each token with its own sampler and random
+  numbers: the same output as the target alone for the same seed.
+* `cube spec ... --tree W[,..] [--tree-budget N[,..]] [--tree-verify match,rrs]`; `--dist N` with `--tree` tests a tree's
+  distribution.
+* Measured, lossless Hermes 14B (C: NVMe) + Qwen3-1.7B draft on the RTX 3060, greedy, k=8: target alone 0.19 tok/s; chain
+  2.90 tokens per pass, 0.51 tok/s; static tree w=3 4.14 per pass, 0.58 tok/s; best-first tree w=3, 24 nodes 5.80 per
+  pass, 0.81 tok/s (x4.3), output identical. A 24-node pass costs ~7.3 s vs ~5.4 s for the chain (CPU arithmetic: about
+  80 ms per extra node).
+* Checked here: greedy and `match` identical to the target alone (Qwen3-0.6B, SmolLM2-135M, q4 and patched drafts,
+  static and best-first); `rrs --dist 400` (temp 1, w=3, static and 16 nodes): TV to the target within sampling noise,
+  the draft alone 2-3x noise.
 * `cube spec <target> <draft>` (`scripts\checks\spec_check.bat <target> <draft> [tokens]`): the target alone vs with the draft, same prompt: identical greedy
   output (else it fails), speed, tokens per pass. `--dist N --temp T`: N sampled runs each way, total variation
   distance per position against the sampling noise and against the draft alone (a control the test must tell apart).

@@ -1,11 +1,10 @@
 @echo off
-REM tree_bench.bat - tree speculative decoding on the lossless 14B + Qwen3-1.7B draft (GPU), 48 tokens, k=8.
-REM   1. greedy: static trees w=2,3 (chain + side leaves)            - must print MATCH
-REM   2. greedy: dynamic best-first trees w=2,3, budget 24 nodes      - must print MATCH
-REM   3. sampled (temp 0.7, seed 7): static w=3 "match" (same draws as the 14B alone) - must print MATCH
-REM   4. sampled (temp 0.7): rrs w=3 static and budget 24 (multi-candidate rejection sampling; exact in distribution,
-REM      tested in the container with --dist) - compare tokens per pass with the chain line of the same run
-REM Every run starts with the 14B alone (PLAIN, ~2.5 min). Time: ~30 min. Log: data\logs\tree_bench_log.txt
+REM tree_bench.bat - draft trees on the lossless 14B + Qwen3-1.7B draft (GPU), 48 tokens, k=8.
+REM   1. greedy: best-first trees w=3 with 16, 24 and 31 nodes          - must print MATCH
+REM   2. temp 0.7, seed 7: w=3, 24 nodes, "match" (same output as the 14B alone, must print MATCH) and "rrs"
+REM      (exact in distribution; its proposal now keeps w candidates where top-p left one)
+REM   3. the app path: cube chat with the default Config (draft auto, tree_w 3, tree_budget 24) - stats line shows the tree
+REM Every spec run starts with the 14B alone (PLAIN, ~2.7 min). Time: ~20 min. Log: data\logs\tree_bench_log.txt
 setlocal EnableDelayedExpansion
 cd /d "%~dp0..\.."
 set "ROOT=%CD%\"
@@ -18,24 +17,17 @@ set "D=%ROOT%data\vaults\vault_qwen3-1_7b_huff"
 if not exist "%CUBE%" (echo %CUBE% missing: run build.bat first & >> "%LOG%" echo no cube.exe & goto :done)
 if not exist "%T%\vault.bin" (echo %T% missing & >> "%LOG%" echo no 14B vault & goto :done)
 if not exist "%D%\vault.cv8" (echo %D% missing: run draft_check.bat first & >> "%LOG%" echo no 1.7B vault & goto :done)
-set "S="%CUBE%" spec "%T%" "%D%" --tokens 48 --k 8"
-echo [!time!] 1/5 greedy, static trees w=2,3
->> "%LOG%" echo === greedy static
-%S% --tree 2,3 >> "%LOG%" 2>&1
-echo [!time!] 2/5 greedy, dynamic trees w=2,3 budget 24
->> "%LOG%" echo === greedy dynamic budget 24
-%S% --tree 2,3 --tree-budget 24 >> "%LOG%" 2>&1
-echo [!time!] 3/5 temp 0.7, static w=3 match
->> "%LOG%" echo === temp 0.7 match
-%S% --temp 0.7 --seed 7 --tree 3 >> "%LOG%" 2>&1
-echo [!time!] 4/5 temp 0.7, static w=3 rrs
->> "%LOG%" echo === temp 0.7 rrs static
-%S% --temp 0.7 --seed 7 --tree 3 --tree-verify rrs >> "%LOG%" 2>&1
-echo [!time!] 5/5 temp 0.7, rrs w=3 budget 24
->> "%LOG%" echo === temp 0.7 rrs budget 24
-%S% --temp 0.7 --seed 7 --tree 3 --tree-budget 24 --tree-verify rrs >> "%LOG%" 2>&1
+echo [!time!] 1/3 greedy, best-first trees w=3: 16, 24, 31 nodes
+>> "%LOG%" echo === greedy budgets
+"%CUBE%" spec "%T%" "%D%" --tokens 48 --k 8 --tree 3 --tree-budget 16,24,31 >> "%LOG%" 2>&1
+echo [!time!] 2/3 temp 0.7: match and rrs, w=3, 24 nodes
+>> "%LOG%" echo === temp 0.7
+"%CUBE%" spec "%T%" "%D%" --tokens 48 --k 8 --temp 0.7 --seed 7 --tree 3 --tree-budget 24 --tree-verify match,rrs >> "%LOG%" 2>&1
+echo [!time!] 3/3 the app path: cube chat, default Config, 48 tokens
+>> "%LOG%" echo === cube chat (app path)
+"%CUBE%" chat "%T%" --prompt "In one sentence, what is lossless compression?" --max-new 48 >> "%LOG%" 2>&1
 echo [!time!] done
-findstr /C:"===" /C:"tok/s" /C:"per target pass" /C:"MATCH" /C:"rror" "%LOG%"
+findstr /C:"===" /C:"tok/s" /C:"per target pass" /C:"MATCH" /C:"speculative decoding" /C:"rror" "%LOG%"
 :done
 echo Log: %LOG%
 if not defined CUBE_NOPAUSE pause

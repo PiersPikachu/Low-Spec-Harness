@@ -239,7 +239,7 @@ pub enum TreeVerify {
 pub struct TreeOpts {
     /// children per expanded node
     pub w: usize,
-    /// maximum depth (drafted tokens on one branch)
+    /// static tree: the chain's length (dynamic trees are limited by the budget only)
     pub depth: usize,
     /// 0: static tree (the draft's chain of `depth` tokens, each depth with w-1 side leaves); N: dynamic tree of up to N
     /// nodes, best-first: the node the draft rates most likely to be reached is expanded next, side branches included
@@ -384,7 +384,8 @@ pub fn generate_tree(
             break;
         }
         // node i uses KV slot pos+i: at most ctx-pos nodes, and the target's batch
-        let maxd = o.depth.min(max_new - out.len()).min(ctx - pos - 1).max(1);
+        // static: the chain is `depth` long; dynamic: branches may run as deep as the budget allows
+        let maxd = if o.budget > 0 { o.budget } else { o.depth }.min(max_new - out.len()).min(ctx - pos - 1).max(1);
         let want = if o.budget > 0 { o.budget } else { o.depth * o.w } + 1;
         let cap = want.min(t.batch().max(2)).min(ctx - pos).max(2);
         // build the tree
@@ -398,7 +399,9 @@ pub fn generate_tree(
             let l = d.logits();
             nodes[n].expanded = true;
             if rrs {
-                let q = sample::distribution(l, temp, topp, topk);
+                // the proposal: the draft at the same temperature and top-k but without the top-p cut, so a node can
+                // offer w candidates where top-p would leave one (any proposal is exact: acceptance uses this same q)
+                let q = sample::distribution(l, temp, 1.0, topk);
                 let mut left = q.clone();
                 let mut c = Vec::new();
                 while c.len() < o.w && !left.is_empty() {

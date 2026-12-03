@@ -51,6 +51,21 @@ pub struct Spec {
     pub draft: Option<Box<dyn Backend>>,
     pub k: usize,
     pub last: Option<cube_engine::spec::SpecStats>,
+    /// the last reply ran as a tree
+    pub last_tree: bool,
+    /// trees (Config tree_w, tree_budget, tree_verify; read before every reply): children per node, nodes per pass
+    /// (0 = static chain + side leaves), and the sampled verification
+    pub tree_w: usize,
+    pub tree_budget: usize,
+    pub tree_rrs: bool,
+}
+
+impl Spec {
+    pub fn configure(&mut self, cfg: &Config) {
+        self.tree_w = cfg.i64("tree_w").clamp(1, 8) as usize;
+        self.tree_budget = cfg.i64("tree_budget").clamp(0, 31) as usize;
+        self.tree_rrs = cfg.str("tree_verify").trim() != "match";
+    }
 }
 
 fn kw_think(think: bool) -> Map<String, J> {
@@ -119,7 +134,8 @@ impl Session {
         let k = cfg.i64("k").clamp(1, 16) as usize;
         let draft = match draft {
             Some((d, dhow)) => {
-                how = format!("{how}; speculative decoding, k={k}: {dhow}");
+                let tree = if eng.supports_tree() { ", draft trees" } else { "" };
+                how = format!("{how}; speculative decoding, k={k}{tree}: {dhow}");
                 Some(d)
             }
             _ => None,
@@ -137,7 +153,7 @@ impl Session {
             fed: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             pool,
-            spec: Spec { draft, k, last: None },
+            spec: Spec { draft, k, ..Default::default() },
         })
     }
 
@@ -167,6 +183,7 @@ impl Session {
     /// Generate from `ids`, reusing the KV cache up to the longest common prefix with what was fed before.
     #[allow(clippy::too_many_arguments)]
     pub fn generate(&mut self, ids: &[u32], max_new: usize, temp: f32, topp: f32, topk: i32, seed: u64, on_tok: &mut (dyn FnMut(&[u32]) + Send)) -> Result<(Vec<u32>, End, cube_engine::GenStats)> {
+        self.spec.configure(&self.cfg);
         let (eng, fed, stop, eos, pool, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &self.pool, &mut self.spec);
         pool.install(|| gen_with(eng, sp, fed, stop, eos, ids, max_new, temp, topp, topk, seed, on_tok))
     }
@@ -331,6 +348,7 @@ impl Session {
                         shown_a = r.answer.clone();
                     }
                 };
+                self.spec.configure(&self.cfg);
                 let (eng, fed, stp, eosv, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &mut self.spec);
                 self.pool.install(|| gen_with(eng, sp, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
             };
@@ -372,7 +390,11 @@ impl Session {
             }
             stats = format!("{} tokens in {:.1}s, {:.3} tok/s decode, stop: {}", out_all.len(), t0.elapsed().as_secs_f64(), st.tok_s, reason);
             if let Some(ss) = &self.spec.last {
-                stats += &format!(", {:.2} tokens per target pass, drafts kept {}/{}", out.len() as f64 / (ss.passes + 1) as f64, ss.kept, ss.drafted);
+                stats += &if self.spec.last_tree {
+                    format!(", {:.2} tokens per target pass, tree of {:.0} nodes", out.len() as f64 / (ss.passes + 1) as f64, ss.drafted as f64 / ss.passes.max(1) as f64)
+                } else {
+                    format!(", {:.2} tokens per target pass, drafts kept {}/{}", out.len() as f64 / (ss.passes + 1) as f64, ss.kept, ss.drafted)
+                };
             }
             let mut calls: Vec<(String, J)> = if has_tools { r.calls.iter().map(|(n, a)| resolve_tool(&acts, n, a)).collect() } else { Vec::new() };
             let mut chunk: Option<String> = None;
@@ -548,7 +570,23 @@ fn gen_with(
         st2.load(Ordering::SeqCst)
     };
     sp.last = None;
+    let tree = (sp.tree_w > 1 || sp.tree_budget > 0) && eng.supports_tree();
+    sp.last_tree = tree;
+    let topts = cube_engine::spec::TreeOpts {
+        w: sp.tree_w,
+        depth: sp.k,
+        budget: sp.tree_budget,
+        temp,
+        topp,
+        topk,
+        seed,
+        verify: if sp.tree_rrs { cube_engine::spec::TreeVerify::Rrs } else { cube_engine::spec::TreeVerify::Match },
+    };
     let r = match draft.as_mut() {
+        Some(d) if tree => cube_engine::spec::generate_tree(eng.as_mut(), d.as_mut(), &topts, new, max_new, eos, &mut cb).map(|(o, e, st, ss)| {
+            sp.last = Some(ss);
+            (o, e, st)
+        }),
         Some(d) => cube_engine::spec::generate(eng.as_mut(), d.as_mut(), sp.k, new, max_new, temp, topp, topk, seed, eos, &mut cb).map(|(o, e, st, ss)| {
             sp.last = Some(ss);
             (o, e, st)
@@ -657,7 +695,8 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
 
 /// The speculative draft (Config 'draft'): `none` / `off`; a vault name or path; `auto` (default): when the target is
 /// dense and streams weights from the SSD, a dense vault with the same vocabulary and end tokens, at most 1/4 of the
-/// target's size, that fits in free VRAM (the smallest such). On the GPU when it fits (with 600 MB to spare), else (named
+/// target's size, that fits in free VRAM (the largest such: on the 14B, Qwen3-1.7B kept more tokens per pass than
+/// Qwen3-0.6B, chain and trees). On the GPU when it fits (with 600 MB to spare), else (named
 /// drafts only) on the CPU, all of it pinned.
 pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target: &Vault, o: &Options, streams: bool) -> Result<Option<(Box<dyn Backend>, String)>> {
     use cube_vault::meta::Arch;
@@ -706,7 +745,7 @@ pub fn open_draft(p: &Paths, cfg: &Config, target_path: &std::path::Path, target
                 }
             }
         }
-        c.sort_by_key(|x| x.0);
+        c.sort_by_key(|x| std::cmp::Reverse(x.0));
         match c.into_iter().next() {
             Some((_, _, v)) => v,
             None => return Ok(None),

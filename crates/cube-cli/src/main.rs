@@ -21,7 +21,7 @@ const USAGE: &str = "usage:
                                         precision gate: KL and top-token agreement vs lossless on fixed text
                                         (--write: store the certificate in the level vault; a FAIL is then refused
                                         by the engine unless --allow-failed-gate)
-  cube spec <target> <draft> [--k N] [--tokens N] [--tree W[,W..] [--tree-budget N] [--tree-verify match|rrs]]
+  cube spec <target> <draft> [--k N] [--tokens N] [--tree W[,W..] [--tree-budget N[,N..]] [--tree-verify match|rrs[,..]]]
                                         speculative decoding; --tree: also as a tree of W children per node (static:
                                         chain + side leaves; --tree-budget N: dynamic best-first tree of N nodes).
                                         Sampling: match = identical to the target alone (same seed), rrs = multi-candidate
@@ -553,15 +553,26 @@ fn spec(a: &[String]) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn tree_opts(ws: &str, k: usize, budget: Option<String>, verify: Option<String>, temp: f32, topp: f32, topk: i32, seed: u64) -> Result<Vec<cube_engine::spec::TreeOpts>> {
     use cube_engine::spec::{TreeOpts, TreeVerify};
-    let budget = budget.map(|x| x.parse::<usize>()).transpose()?.unwrap_or(0);
-    let verify = match verify.as_deref() {
-        None | Some("match") => TreeVerify::Match,
-        Some("rrs") => TreeVerify::Rrs,
-        Some(x) => bail!("--tree-verify {x}: match or rrs"),
-    };
-    ws.split(',')
-        .map(|x| Ok(TreeOpts { w: x.trim().parse()?, depth: k, budget, temp, topp, topk, seed, verify }))
-        .collect()
+    // every combination of the comma lists: --tree 2,3 --tree-budget 0,24 --tree-verify match,rrs
+    let list = |x: Option<String>, d: &str| x.unwrap_or_else(|| d.into()).split(',').map(|y| y.trim().to_string()).collect::<Vec<_>>();
+    let mut v = Vec::new();
+    for vf in list(verify, "match") {
+        let verify = match vf.as_str() {
+            "match" => TreeVerify::Match,
+            "rrs" => TreeVerify::Rrs,
+            x => bail!("--tree-verify {x}: match or rrs"),
+        };
+        if temp <= 0.0 && verify == TreeVerify::Rrs {
+            continue; // greedy is always match
+        }
+        for b in list(budget.clone(), "0") {
+            for w in ws.split(',') {
+                v.push(TreeOpts { w: w.trim().parse()?, depth: k, budget: b.parse()?, temp, topp, topk, seed, verify });
+            }
+        }
+    }
+    anyhow::ensure!(!v.is_empty(), "no tree to run");
+    Ok(v)
 }
 
 fn tree_name(o: &cube_engine::spec::TreeOpts) -> String {
