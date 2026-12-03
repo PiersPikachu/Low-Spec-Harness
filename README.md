@@ -141,14 +141,18 @@ tokens per weight decode); norms, RoPE, attention over the KV cache and tree mas
 layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
 
 * Config *gpu_offload* `auto` (default: on for a dense model that streams when the VRAM left after the draft fits it),
-  `on`, `off`. With it, prompts are read 128 tokens per pass. `cube ... --gpu-offload` on serve, bench, spec, treecheck;
+  `on`, `off`. With it, prompts are read 512 tokens per pass; each matrix is decoded once into bf16 in VRAM and the
+  tokens run over it (`tile32r64`: the fused kernel's arithmetic step for step, bit-identical - `cube kvcheck`), and
+  attention runs on the GPU too. `cube gpubench <vault>` times the kernels. `cube ... --gpu-offload` on serve, bench, spec, treecheck;
   `cube offloadcheck <vault>` compares it with the CPU engine.
 * The GPU's arithmetic is not the CPU's bit for bit (Qwen3-0.6B: logits relL2 5.4e-6, greedy 24/24 identical); each
   token's result does not depend on how many tokens share a launch, so on this path a tree pass equals plain passes bit
   for bit (`treecheck --gpu-offload` PASS) and speculative output equals the target alone (MATCH).
 * Measured, lossless Hermes 14B + Qwen3-1.7B draft, RTX 3060 Laptop: 24-node tree pass 5.83 s (CPU 7.37 s), 1.01 tok/s,
-  x5.7 vs the target alone, MATCH; 256-token prompt 23.5 s at 128 per pass (CPU 49.4 s). Copies to VRAM are synchronous
-  (~6 GB/s) and mostly hidden behind the SSD reads.
+  x5.7 vs the target alone, MATCH. Prompts: 512 tokens 21.2 s (CPU: 256 tokens 49.4 s); the 3389-token prompt of six
+  tools 175.8 s (CPU attention and the fused kernel: 541.6 s). Copies to VRAM run at ~6.5 GB/s (the link; page-locked
+  memory measured no faster) and overlap the SSD reads; decoding is bound by the SSD (~0.36 s per pass for every GB of
+  the model not held in RAM).
 
 ### Saved prompt cache
 
