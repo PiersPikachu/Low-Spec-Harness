@@ -164,7 +164,8 @@ layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
   Qwen3-0.6B all 28 layers held 4.36 -> 16.45 tok/s, bit-identical; lossless 14B + 1.7B draft, 24-node trees: 3 layers
   (1.31 GB) held, 6.17 -> 5.33 s per pass, 0.96 -> 1.09 tok/s, MATCH.
 * Memory plan ("model cube", Optimizer tab > Model cubes > Plan memory, or `scripts\checks\cube_plan.bat`): for a dense
-  model that streams with a GPU the Models-tab tuner tries each draft that fits with layers held in VRAM, then the
+  model that streams with a GPU the Models-tab tuner tries each draft that fits with layers held in VRAM (the largest
+  also at draft depth k=12: measured 0.78 -> 1.10 tok/s on a code reply, 1.00 -> 0.70 on a short explanation), then the
   largest draft with none held (baseline); every candidate must give the same greedy text or it is rejected; the fastest
   goes to the vault's `tuned.json` with the baseline and gain, and selecting the model applies it. Weights unchanged.
 
@@ -194,7 +195,9 @@ branch is compacted afterwards). A tree pass gives bit-identical logits to plain
   chain with w-1 side leaves per depth): best-first, the node the draft rates most likely to be reached is expanded next,
   side branches included, every branch at most k deep (uncapped, the 14B kept 3.22 tokens per pass instead of 5.80:
   the draft rates its own long chains too likely). Up to 128 nodes (and at most the target's prompt batch: 512 with GPU
-  products); `scripts\checks\tree_size_bench.bat` measures 24-64 nodes at depth 8 and 12.
+  products). Measured (`tree_size_bench.bat`, 14B + 1.7B): 48 and 64 nodes are slower than 24 (0.69 / 0.61 vs 1.00
+  tok/s): from 33 nodes the GPU unpacks every matrix of the pass first (+2-3 s per pass) and the draft's cost doubles,
+  for at most +0.9 tokens per pass.
 * Greedy: the target's argmax picks the branch - output identical to the target alone.
 * Sampling, `tree_verify`: `match` (default) - children are the draft's top tokens and the target draws each token with
   its own sampler and random numbers: the same output as the target alone for the same seed. `rrs` - children drawn from

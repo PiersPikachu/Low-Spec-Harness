@@ -358,7 +358,7 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
 fn model_cube(a: &mut App, ui: &mut egui::Ui) {
     head(ui, "Model cubes (memory plan)");
     ui.label(RichText::new(
-        "Weights stay as stored (lossless). Measures which draft and how many layers held in VRAM (next to RAM pins) give \
+        "Weights stay as stored (lossless). Measures which draft, draft depth and layers held in VRAM (next to RAM pins) give \
          the most tokens per second on this machine, rejects any setup whose output differs, and saves it with the model.",
     ).color(DIM).small());
     let name = a.cfg.str("vault");
@@ -383,7 +383,7 @@ fn model_cube(a: &mut App, ui: &mut egui::Ui) {
     }
     ui.horizontal(|ui| {
         if ui.add_enabled(!a.t.hub_busy, egui::Button::new(RichText::new("Plan memory").color(ACCENT))).on_hover_text(
-            "Runs the Models-tab tuner on this model (each candidate twice; the 14B takes ~20 min). The log is in the Models tab.",
+            "Runs the Models-tab tuner on this model (each candidate twice; the 14B takes ~30 min). The log is in the Models tab.",
         ).clicked() {
             crate::tabs::hub_tune(a, v.clone());
             a.tab = crate::Tab::Models;

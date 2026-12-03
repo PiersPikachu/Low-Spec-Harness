@@ -530,20 +530,30 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
             let th = n.saturating_sub(2).max(1);
             let ds = crate::session::draft_candidates(p, &cfg, vault, &v, ctx);
             let name = |d: &PathBuf| d.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-            cands = ds.iter().take(3).map(|d| json!({"threads": th, "draft": name(d), "gpu_hold": "auto"})).collect();
+            // draft depth k: the Config value and 12 (measured, 14B + 1.7B, 24-node trees: code reply 0.78 -> 1.10 tok/s
+            // at 12, a short explanation 1.00 -> 0.70 - it depends on the text, so the tuner's two prompts decide)
+            let k0 = cfg.i64("k").max(1);
+            let ks: Vec<i64> = if k0 == 12 { vec![12] } else { vec![k0, 12] };
+            cands = Vec::new();
+            for (i, d) in ds.iter().take(3).enumerate() {
+                for &k in if i == 0 { &ks[..] } else { &ks[..1] } {
+                    cands.push(json!({"threads": th, "draft": name(d), "gpu_hold": "auto", "k": k}));
+                }
+            }
             match ds.first() {
-                Some(d) => cands.push(json!({"threads": th, "draft": name(d), "gpu_hold": "off"})),
+                Some(d) => cands.push(json!({"threads": th, "draft": name(d), "gpu_hold": "off", "k": k0})),
                 None => {
                     cands = vec![json!({"threads": th, "draft": "none", "gpu_hold": "auto"}), json!({"threads": th, "draft": "none", "gpu_hold": "off"})];
                 }
             }
             log(format!(
-                "memory plan: {} streams {:.1} GB per token from disk with {:.0} MB pinned in RAM; trying {} draft(s) with layers held in VRAM, \
-                 then no layers held. Every candidate must reply with exactly the same greedy text.",
+                "memory plan: {} streams {:.1} GB per token from disk with {:.0} MB pinned in RAM; trying {} draft(s) with layers held in VRAM \
+                 (the largest at draft depth k {} and 12), then no layers held. Every candidate must reply with exactly the same greedy text.",
                 vault.file_name().unwrap_or_default().to_string_lossy(),
                 total as f64 / 1e9,
                 cfg.f64("resident_mb"),
-                ds.len().min(3)
+                ds.len().min(3),
+                cfg.i64("k").max(1)
             ));
         }
     }
@@ -656,6 +666,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
     if plan_mode {
         // the baseline (no layers held) for the record: what the plan gains on this machine
         let base = results.iter().find(|r| r["settings"]["gpu_hold"] == "off" && r["sane"] == true).and_then(|r| r["tok_s"].as_f64());
+        // (the baseline keeps the Config depth k, so the gain counts both the held layers and the depth)
         let how = b["detail"].as_array().and_then(|d| d.first()).and_then(|d| d["how"].as_str()).unwrap_or("").to_string();
         out["plan"] = json!({"kind": "memory plan (weights unchanged, lossless)", "how": how, "baseline_tok_s": base,
                              "gain_pct": base.filter(|&x| x > 0.0).map(|x| ((b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0) * 1000.0).round() / 10.0)});
