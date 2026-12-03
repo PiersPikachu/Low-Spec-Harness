@@ -172,7 +172,7 @@ def bundle_diff(bpath, fresh):
             'added': sorted(set(np_) - set(op)), 'removed': sorted(set(op) - set(np_)),
             'text_changed': sorted(f for f in op.keys() & np_.keys() if op[f][0] != np_[f][0]),
             'lineage_changed': sorted(f for f in op.keys() & np_.keys() if op[f][1] != np_[f][1]),
-            'order_changed': list(op) != list(np_)}
+            'order_changed': [f for f in op if f in np_] != [f for f in np_ if f in op]}
 
 
 def describe_diff(x):

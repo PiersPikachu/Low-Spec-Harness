@@ -182,6 +182,12 @@ DERIVABLE and counted it in the totals. A bundle that differs from a fresh build
 (xz dictionary, members added or removed, text or lineage changed, both sizes). S1 (`ccs_v1_min`) on another
 writer's file is reported as not applicable, not as a failed trial: Hermes' writer would re-pad its layers.
 
+A file a fresh build would add to an existing bundle counts as a new member whatever its own status. The first
+case: `cubes\polykv_shared_pool.skill` (a DUPLICATE of the `compressed_skills` copy, quarantined before) makes the
+`cubes` bundle 45,012 -> 46,399 B while its own 27,694 B become a stub. Stubs for another writer's files need the
+reader in `hermes_patch\staging`: with a Hermes reader that has no layout support, the plan says
+`GATE WILL REFUSE` and `bundle.bat apply` refuses the whole folder (all or nothing; nothing is written).
+
 ## 5. The cost of reading
 
 Measured over the same 43 cubes, through the installed Hermes module, with the full

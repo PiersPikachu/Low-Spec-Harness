@@ -355,6 +355,17 @@ def walk(roots, skip=()):
                     yield os.path.join(dp, fn)
 
 
+def _reader_note(rs):
+    """Another writer's file can only become a stub if the Hermes reader the gates use rebuilds its layout."""
+    import cube_translate as ct
+    if hasattr(ct.hermes_ccs.CubeContextStore, '_from_layout'):
+        return ''
+    other = [r for r in rs if r.get('family') == 'cube_context_store' and
+             any('writer variant' in n for n in r.get('notes', []))]
+    return (f'; GATE WILL REFUSE: {len(other)} from another writer and this Hermes reader has no layout support '
+            f'(install hermes_patch\\staging first)') if other else ''
+
+
 def collection_pass(recs):
     """Per folder: BUNDLED folders (bundle counted once; new v1 files -> 'rebundle') and S5
     candidates (>= 2 Hermes-readable cube_context_store files, measured by a real in-memory build)."""
@@ -375,6 +386,14 @@ def collection_pass(recs):
             out[folder] = {'state': 'ERROR', 'members': 0, 'now_bytes': 0, 's5_bytes': 0,
                            'bundle_bytes': 0, 'action': f'{type(e).__name__}: {e}'}
             continue
+        if os.path.exists(bpath):
+            try:
+                diff = cb.bundle_diff(bpath, bundle)
+            except Exception as e:
+                diff = {'added': [], 'error': f'{type(e).__name__}: {e}'}
+            # a file a fresh build would add is a new member whatever its own status (e.g. the DUPLICATE copy of
+            # a file that was quarantined before): count its bytes now, its stub after
+            loose += [r for r in rs if os.path.basename(r['path']) in diff['added'] and r not in loose]
         now = sum(r['disk'] for r in stubs + loose)
         if os.path.exists(bpath):
             bsize = os.path.getsize(bpath)
@@ -382,12 +401,10 @@ def collection_pass(recs):
                 r.update(next_step='rebundle', best_step='rebundle', edge=f"{r['step']} -> bundle_s5")
             stale = not loose and open(bpath, 'rb').read() != bundle     # older codec settings or lineage
             if loose:
-                action = f'{len(loose)} new files -> bundle.bat apply (rebundle)'
+                action = f'{len(loose)} new files ({", ".join(os.path.basename(r["path"]) for r in loose[:3])}' + \
+                    (', ...' if len(loose) > 3 else '') + ') -> bundle.bat apply (rebundle)' + _reader_note(loose)
             elif stale:
-                try:
-                    why = cb.describe_diff(cb.bundle_diff(bpath, bundle))
-                except Exception as e:
-                    why = f'{type(e).__name__}: {e}'
+                why = diff.get('error') or cb.describe_diff(diff)
                 action = f'differs from a fresh build ({why}) -> bundle.bat apply (rebundle)'
             else:
                 action = 'up to date'
@@ -395,7 +412,7 @@ def collection_pass(recs):
                            's5_bytes': s5, 'bundle_bytes': bsize, 'action': action}
         else:
             out[folder] = {'state': 'CANDIDATE', 'members': len(loose), 'now_bytes': now, 's5_bytes': s5,
-                           'bundle_bytes': 0, 'action': 'bundle.bat apply "<folder>"'}
+                           'bundle_bytes': 0, 'action': 'bundle.bat apply "<folder>"' + _reader_note(loose)}
     return out
 
 
