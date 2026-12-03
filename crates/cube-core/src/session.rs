@@ -102,6 +102,14 @@ impl Session {
             o.prefetch = if pf >= 0 { pf as usize } else if m.arch == cube_vault::meta::Arch::Gptoss { 2 } else { 0 };
         }
         let total_mb: f64 = (0..vault.n_streams()).map(|i| vault.stream(i).padded as f64).sum::<f64>() / 1e6;
+        // tokens per weight pass when reading a prompt: a dense model that streams pays one SSD read per pass, so read more
+        // tokens per pass (Config prefill_batch, 0 = auto: 64 when it streams; at least 32, the tree's node limit)
+        let pb = cfg.i64("prefill_batch");
+        if pb > 0 {
+            o.batch = (pb as usize).clamp(32, 512);
+        } else if m.moe.is_none() && o.resident_mb < total_mb {
+            o.batch = 64;
+        }
         let how = if m.moe.is_some() {
             format!(
                 "mixture of experts: attention + output pinned, experts in a RAM LRU cache ({:.0} MB, {}), the rest read from the SSD",
@@ -289,6 +297,7 @@ impl Session {
                 _ => (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() % (1u128 << 62)) as u64,
             };
             let (temp, topp, topk) = if cfg.bool("greedy") { (0.0f32, 1.0f32, 1i32) } else { (cfg.f64("temp") as f32, cfg.f64("top_p") as f32, cfg.i64("top_k") as i32) };
+            on(Event::Act(json!({"ev": "prompt", "tokens": ids.len()})));
             let t0 = Instant::now();
             let stop = self.stop.clone();
             let has_tools = !schemas.is_empty();
@@ -388,7 +397,16 @@ impl Session {
             if let Some((t, pth, a)) = lkey.take() {
                 tools.artifacts.live_end(&t, pth.as_deref(), &a);
             }
-            stats = format!("{} tokens in {:.1}s, {:.3} tok/s decode, stop: {}", out_all.len(), t0.elapsed().as_secs_f64(), st.tok_s, reason);
+            stats = format!(
+                "{} tokens in {:.1}s, {:.3} tok/s decode, stop: {}; prompt {} tokens ({} new, read in {:.1}s)",
+                out_all.len(),
+                t0.elapsed().as_secs_f64(),
+                st.tok_s,
+                reason,
+                ids.len(),
+                st.prefill_tokens,
+                st.prefill_ms / 1e3
+            );
             if let Some(ss) = &self.spec.last {
                 stats += &if self.spec.last_tree {
                     format!(", {:.2} tokens per target pass, tree of {:.0} nodes", out.len() as f64 / (ss.passes + 1) as f64, ss.drafted as f64 / ss.passes.max(1) as f64)
@@ -593,13 +611,14 @@ fn gen_with(
         }),
         None => cube_engine::backend::generate(eng.as_mut(), new, max_new, temp, topp, topk, seed, eos, &mut cb),
     };
-    let (out, end, st) = match r {
+    let (out, end, mut st) = match r {
         Ok(x) => x,
         Err(e) => {
             reset(eng, &mut sp.draft, fed);
             return Err(e);
         }
     };
+    st.prefill_tokens = new.len();
     // what the engine actually forwarded: everything except a final token that ended the turn (eos / ctx)
     *fed = ids.to_vec();
     if matches!(end, End::Max | End::Stop) {

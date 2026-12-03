@@ -1228,6 +1228,8 @@ pub struct GenStats {
     pub streamed_mb_tok: f64,
     pub resident_mb: f64,
     pub decode_tokens: usize,
+    /// prompt tokens forwarded (after the KV cache's reused prefix); set by the session
+    pub prefill_tokens: usize,
 }
 
 impl GenStats {

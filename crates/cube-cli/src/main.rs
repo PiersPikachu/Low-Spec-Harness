@@ -32,7 +32,7 @@ const USAGE: &str = "usage:
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -755,6 +755,7 @@ fn chat(a: &[String]) -> Result<()> {
     let vault = a.get(2).context(USAGE)?;
     cfg.set("vault", serde_json::json!(cube_core::paths::canon(std::path::Path::new(vault)).to_string_lossy().into_owned()));
     let mut prompt: Option<String> = None;
+    let mut count = false; // --count: print the prompt's token count (system, tools, history) and exit before generating
     let mut i = 3;
     while i < a.len() {
         let v = a.get(i + 1).cloned().unwrap_or_default();
@@ -771,6 +772,8 @@ fn chat(a: &[String]) -> Result<()> {
             "--draft" => { cfg.set("draft", serde_json::json!(v)); i += 1; }
             "--k" => { cfg.set("k", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--patch" => { cfg.set("patch", serde_json::json!(v)); i += 1; }
+            "--prefill-batch" => { cfg.set("prefill_batch", serde_json::json!(v.parse::<i64>()?)); i += 1; }
+            "--count" => count = true,
             x => bail!("unknown option {x}"),
         }
         i += 1;
@@ -800,7 +803,15 @@ fn chat(a: &[String]) -> Result<()> {
             Event::Assistant(t) => print!("{t}"),
             Event::AssistantNext => println!(),
             Event::Tool(t) => eprint!("\x1b[33m{t}\x1b[0m"),
-            Event::Act(_) => {}
+            Event::Act(j) => {
+                if j["ev"] == "prompt" {
+                    eprintln!("[prompt {} tokens]", j["tokens"]);
+                    if count {
+                        println!("PROMPT {} tokens", j["tokens"]);
+                        std::process::exit(0);
+                    }
+                }
+            }
         };
         use std::io::Write;
         let (new, stats) = s.reply(&p, &history, &cfg.str("system"), &tools, &enabled, cfg.i64("max_tool_rounds").max(0) as usize, &mut |e| { on(e); let _ = std::io::stdout().flush(); }, &|| false)?;
