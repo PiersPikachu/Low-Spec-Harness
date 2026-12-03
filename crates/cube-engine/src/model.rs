@@ -206,6 +206,10 @@ impl Engine {
     pub fn io_describe(&self) -> String {
         self.store.io().describe()
     }
+    /// bytes of layer streams the offload device holds (never read from disk)
+    pub fn device_bytes(&self) -> u64 {
+        self.store.device_bytes()
+    }
     pub fn pinned_bytes(&self) -> u64 {
         self.store.pinned_bytes()
     }
@@ -393,6 +397,11 @@ impl Engine {
     pub fn attach_offload(&mut self, o: Box<dyn crate::backend::LayerOffload>) -> Result<()> {
         ensure!(self.m.arch == Arch::Dense, "matrix offload runs dense models only");
         ensure!(self.prefix.is_none(), "matrix offload and a GPU prefix do not mix");
+        let held = o.held();
+        ensure!(held.iter().all(|&l| l < self.m.layers), "offload holds a layer the model does not have");
+        // held layers are never read here; their RAM pins go to other layers
+        self.store.hold_on_device(&held)?;
+        self.store.choose_streaming(&self.m, self.opt.io_mode);
         self.offload = Some(o);
         Ok(())
     }
@@ -417,7 +426,8 @@ impl Engine {
         let (hid, hd, nh, nkv) = (m.hidden, m.head_dim, m.heads, m.kv_heads);
         let (qd, kvd) = (nh * hd, nkv * hd);
         let eps = m.rms_eps as f32;
-        let subs = stream::sub_blobs(blob)?;
+        // an empty blob: the offload device holds this layer and computes every product from its own copy
+        let subs = if blob.is_empty() && off.is_some() { Vec::new() } else { stream::sub_blobs(blob)? };
         let rl: Vec<f32> = self.vault.layer_resident(l).to_vec();
         let lr = &m.layer_resident;
         let sl = |o: Option<usize>, len: usize| o.map(|o| &rl[o..o + len]);

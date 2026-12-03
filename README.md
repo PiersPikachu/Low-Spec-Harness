@@ -153,6 +153,14 @@ layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
   tools 175.8 s (CPU attention and the fused kernel: 541.6 s). Copies to VRAM run at ~6.5 GB/s (the link; page-locked
   memory measured no faster) and overlap the SSD reads; decoding is bound by the SSD (~0.36 s per pass for every GB of
   the model not held in RAM).
+* Layers resident in VRAM (Config *gpu_hold*, default `auto`): the VRAM left after the draft and the offload holds whole
+  layer streams, compressed as stored, with their decode tables. The same kernels read them from there, so the products
+  are bit-identical; the engine never reads those layers from disk, and their RAM pins move to other layers, so RAM and
+  VRAM together hold more of the model. `auto` keeps 400 MB plus the attention buffers free; a number caps the layers;
+  `off` holds none. `cube offloadcheck <vault> --host-offload --hold N` (no GPU) and `--gpu-offload --hold auto` compare
+  it with the same offload holding nothing. Checked (container, host stand-in, Qwen3-0.6B, 14 of 28 layers held, 150 MB
+  pinned): prompt logits and 24 greedy tokens bit-identical, 655.2 -> 357.9 MB read per token (297 MB held), tree
+  check PASS; a stand-in holding the wrong layer's bytes fails the check. Not yet measured on the GPU.
 
 ### Saved prompt cache
 

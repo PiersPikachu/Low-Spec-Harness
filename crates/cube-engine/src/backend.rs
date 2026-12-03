@@ -86,6 +86,10 @@ pub trait LayerOffload: Send {
     fn describe(&self) -> String;
     /// stable name of where the products run (part of a saved prompt cache's key)
     fn tag(&self) -> String;
+    /// layers whose streams this device holds itself: the engine never reads them and calls `load` with an empty blob
+    fn held(&self) -> Vec<usize> {
+        Vec::new()
+    }
 }
 
 /// Prefill `prompt` at the current position (chunks of the batch size, logits for the last one).
@@ -182,26 +186,54 @@ pub fn generate(
 pub struct HostOffload {
     codec: cube_vault::Codec,
     blob: Vec<u8>,
+    /// layers held here (the stand-in of VRAM-resident layers), and the one loaded if it is held
+    hold: std::collections::HashMap<usize, Vec<u8>>,
+    cur: Option<usize>,
     pub loads: usize,
+    pub held_loads: usize,
     pub products: usize,
     pub attns: usize,
 }
 
 impl HostOffload {
     pub fn new(codec: cube_vault::Codec) -> HostOffload {
-        HostOffload { codec, blob: Vec::new(), loads: 0, products: 0, attns: 0 }
+        HostOffload { codec, blob: Vec::new(), hold: Default::default(), cur: None, loads: 0, held_loads: 0, products: 0, attns: 0 }
+    }
+    /// keep these layers' streams here (read once now), like VRAM-resident layers
+    pub fn hold(&mut self, v: &cube_vault::Vault, layers: &[usize]) -> Result<()> {
+        for &l in layers {
+            self.hold.insert(l, v.read_stream_checked(l)?);
+        }
+        Ok(())
     }
 }
 
 impl LayerOffload for HostOffload {
-    fn load(&mut self, _layer: usize, stream: &[u8]) -> Result<()> {
+    fn load(&mut self, layer: usize, stream: &[u8]) -> Result<()> {
+        self.loads += 1;
+        if self.hold.contains_key(&layer) {
+            ensure!(stream.is_empty(), "layer {layer} is held here but the engine read it");
+            self.cur = Some(layer);
+            self.held_loads += 1;
+            return Ok(());
+        }
+        ensure!(!stream.is_empty(), "layer {layer}: empty stream");
+        self.cur = None;
         self.blob.clear();
         self.blob.extend_from_slice(stream);
-        self.loads += 1;
         Ok(())
     }
+    fn held(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.hold.keys().copied().collect();
+        v.sort();
+        v
+    }
     fn mv(&mut self, i: usize, x: &[f32], y: &mut [f32], n: usize) -> Result<()> {
-        let subs = cube_vault::stream::sub_blobs(&self.blob)?;
+        let blob = match self.cur {
+            Some(l) => &self.hold[&l],
+            None => &self.blob,
+        };
+        let subs = cube_vault::stream::sub_blobs(blob)?;
         ensure!(i < subs.len(), "matrix {i} of {}", subs.len());
         crate::kernels::mat_of(self.codec, subs[i])?.mv(x, y, n);
         self.products += 1;
@@ -253,6 +285,6 @@ impl LayerOffload for HostOffload {
         "host".into()
     }
     fn describe(&self) -> String {
-        format!("host stand-in offload ({} layer loads, {} products, {} attention calls)", self.loads, self.products, self.attns)
+        format!("host stand-in offload ({} layers held, {} layer loads of which {} held, {} products, {} attention calls)", self.hold.len(), self.loads, self.held_loads, self.products, self.attns)
     }
 }

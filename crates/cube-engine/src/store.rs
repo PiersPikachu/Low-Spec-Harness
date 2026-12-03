@@ -151,6 +151,12 @@ pub struct StreamStore {
     /// the last streamed blob handed out; reclaimed for reuse once the caller drops it
     inflight: Vec<Blob>,
     spare: Vec<AlignedBuf>,
+    /// streams another device holds (a matrix offload's VRAM-resident layers): never read or pinned here
+    device: std::collections::HashSet<usize>,
+    device_bytes: u64,
+    /// the RAM pin budget (bytes), kept so pins can move to other streams when a device takes some
+    budget: f64,
+    order: Vec<usize>,
 }
 
 impl StreamStore {
@@ -174,19 +180,53 @@ impl StreamStore {
                 order.push(r);
             }
         }
-        let mut pinned = HashMap::new();
-        let mut used = 0u64;
-        if budget > 0.0 {
-            for s in order {
-                let e = entries[s];
-                if (used + e.padded) as f64 > budget {
-                    continue;
-                }
-                pinned.insert(s, Arc::new(io.read(&e, io.threads)?));
-                used += e.padded;
-            }
+        let mut st = StreamStore {
+            io,
+            entries,
+            pinned: HashMap::new(),
+            pinned_bytes: 0,
+            pending: std::collections::VecDeque::new(),
+            inflight: Vec::new(),
+            spare: Vec::new(),
+            device: Default::default(),
+            device_bytes: 0,
+            budget,
+            order,
+        };
+        st.fill_pins()?;
+        Ok(st)
+    }
+
+    /// pin streams in `order` while they fit the budget (skipping pinned and device-held ones)
+    fn fill_pins(&mut self) -> Result<()> {
+        if self.budget <= 0.0 {
+            return Ok(());
         }
-        Ok(StreamStore { io, entries, pinned, pinned_bytes: used, pending: std::collections::VecDeque::new(), inflight: Vec::new(), spare: Vec::new() })
+        for &s in &self.order.clone() {
+            let e = self.entries[s];
+            if self.pinned.contains_key(&s) || self.device.contains(&s) || (self.pinned_bytes + e.padded) as f64 > self.budget {
+                continue;
+            }
+            self.pinned.insert(s, Arc::new(self.io.read(&e, self.io.threads)?));
+            self.pinned_bytes += e.padded;
+        }
+        Ok(())
+    }
+
+    /// Streams `held` live on another device (VRAM): they are never read here, their RAM pins are released and the
+    /// budget goes to the next streams in the pin order, so RAM and VRAM together hold more of the model.
+    pub fn hold_on_device(&mut self, held: &[usize]) -> Result<()> {
+        for &s in held {
+            if self.device.insert(s) {
+                self.device_bytes += self.entries[s].padded;
+            }
+            self.unpin(s);
+        }
+        self.fill_pins()
+    }
+    /// bytes of streams held on another device
+    pub fn device_bytes(&self) -> u64 {
+        self.device_bytes
     }
 
     pub fn pinned_bytes(&self) -> u64 {
@@ -205,7 +245,7 @@ impl StreamStore {
         let mut dense: Vec<usize> = (0..m.layers).collect();
         dense.push(m.lm_head_stream);
         dense.dedup();
-        let unpinned: u64 = dense.iter().filter(|s| !self.pinned.contains_key(s)).map(|&s| self.entries[s].padded).sum();
+        let unpinned: u64 = dense.iter().filter(|s| !self.pinned.contains_key(s) && !self.device.contains(s)).map(|&s| self.entries[s].padded).sum();
         let direct = match mode {
             IoMode::Direct => true,
             IoMode::Buffered => false,
@@ -227,8 +267,9 @@ impl StreamStore {
     pub fn pinned_blob(&self, s: usize) -> Option<Blob> {
         self.pinned.get(&s).cloned()
     }
+    /// pinned in RAM or held on a device: no disk read for it
     pub fn is_pinned(&self, s: usize) -> bool {
-        self.pinned.contains_key(&s)
+        self.pinned.contains_key(&s) || self.device.contains(&s)
     }
 
     /// Stream `s`, then keep the next `upcoming` streams (those not pinned) reading in the background, up to
@@ -246,6 +287,9 @@ impl StreamStore {
         self.inflight = keep;
         let (blob, bytes, read_ms) = if let Some(b) = self.pinned.get(&s) {
             (b.clone(), 0, 0.0)
+        } else if self.device.contains(&s) {
+            // the device that holds it computes from its own copy: an empty blob, nothing read
+            (Arc::new(AlignedBuf::default()), 0, 0.0)
         } else {
             let mut got = None;
             if self.pending.iter().any(|(p, _)| *p == s) {
@@ -289,7 +333,7 @@ impl StreamStore {
             if self.pending.len() >= self.io.ahead {
                 break;
             }
-            if nx == s || self.pinned.contains_key(&nx) || self.pending.iter().any(|(p, _)| *p == nx) {
+            if nx == s || self.is_pinned(nx) || self.pending.iter().any(|(p, _)| *p == nx) {
                 continue;
             }
             let io = self.io.clone();
@@ -570,7 +614,7 @@ mod ahead_tests {
         let entries: Vec<StreamEntry> = (0..4).map(|i| StreamEntry { off: (i * n) as u64, padded: n as u64, ..Default::default() }).collect();
         let mut io = Io::open(&p, 2, 1, true).unwrap();
         io.ahead = 2;
-        let mut st = StreamStore { io, entries, pinned: HashMap::new(), pinned_bytes: 0, pending: std::collections::VecDeque::new(), inflight: Vec::new(), spare: Vec::new() };
+        let mut st = StreamStore { io, entries, pinned: HashMap::new(), pinned_bytes: 0, pending: std::collections::VecDeque::new(), inflight: Vec::new(), spare: Vec::new(), device: Default::default(), device_bytes: 0, budget: 0.0, order: Vec::new() };
         let check = |b: &Blob, s: usize| assert!(b[..] == data[s * n..(s + 1) * n], "stream {s}");
         let pend = |st: &StreamStore| st.pending.iter().map(|x| x.0).collect::<Vec<_>>();
         let (b, by, _) = st.get(0, &[1, 2]).unwrap(); // nothing in flight: read 0 now, start 1 and 2

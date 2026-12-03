@@ -1113,6 +1113,10 @@ pub struct GpuOffload {
     pub ms_mv: f64,
     pub ms_att: f64,
     pub att_calls: usize,
+    /// VRAM-resident layers: their streams and tables stay in VRAM (`hold`), the engine never reads them
+    held: std::collections::HashMap<usize, Vec<DMat>>,
+    hmem: Mem,
+    pub held_loads: usize,
 }
 
 // the device buffers are owned by this struct and used from one thread at a time (the session's)
@@ -1128,7 +1132,7 @@ impl GpuOffload {
         ensure!(m.arch == Arch::Dense, "GPU matrix offload runs dense models (this vault is {:?})", m.arch);
         // page-locked host memory measured no faster here (gpubench: 5.9-6.2 GB/s locked, 6.6 pageable - the link sets
         // it), so the offload does not lock RAM; install_page_lock stays available
-        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], wdense: 0, wdense_cap: 0, dense_calls: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0 };
+        let mut o = GpuOffload { gpu: g, k, codec: m.codec, stage: 0, stage_cap: 0, tabs: [0; 7], mats: Vec::new(), xb: 0, yb: 0, buf_cap: 0, att: [(0, 0); 6], wdense: 0, wdense_cap: 0, dense_calls: 0, bytes_up: 0, ms_up: 0.0, ms_mv: 0.0, ms_att: 0.0, att_calls: 0, held: std::collections::HashMap::new(), hmem: Mem { ptrs: Vec::new(), bytes: 0 }, held_loads: 0 };
         for t in o.tabs.iter_mut() {
             *t = unsafe { cu::malloc_sync(TAB_MAX as usize) }.map_err(|e| anyhow!("{e:?}"))?;
         }
@@ -1144,6 +1148,69 @@ impl GpuOffload {
             }
         }
         Ok(o)
+    }
+
+    /// Keep `layers` resident in VRAM (compressed, as stored, with their decode tables): the same kernels then read
+    /// them from there, so the products are bit-identical, and the engine skips their disk reads. Stops at the first
+    /// layer that does not fit. Returns the bytes held.
+    pub fn hold(&mut self, v: &Vault, layers: &[usize]) -> Result<u64> {
+        self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        for &l in layers {
+            if self.held.contains_key(&l) {
+                continue;
+            }
+            let (before, b0) = (self.hmem.ptrs.len(), self.hmem.bytes);
+            match upload_stream(&mut self.hmem, v, l, self.codec) {
+                Ok(ms) if ms.len() == 7 => {
+                    self.held.insert(l, ms);
+                }
+                Ok(ms) => bail!("layer {l} has {} matrices, the offload needs 7", ms.len()),
+                Err(e) => {
+                    // free what this layer got and stop: the rest stream as before
+                    for p in self.hmem.ptrs.drain(before..) {
+                        unsafe {
+                            let _ = cu::free_sync(p);
+                        }
+                    }
+                    self.hmem.bytes = b0;
+                    if self.held.is_empty() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(self.hmem.bytes)
+    }
+
+    /// Layers to hold in `budget` bytes of VRAM: from the last layer down (a layer costs its stream plus its tables).
+    pub fn hold_plan(v: &Vault, budget: u64) -> Vec<usize> {
+        let m = v.meta();
+        let mut used = 0u64;
+        let mut out = Vec::new();
+        for l in (0..m.layers).rev() {
+            let c = v.stream(l).padded + 7 * TAB_MAX;
+            if used + c > budget {
+                break;
+            }
+            used += c;
+            out.push(l);
+        }
+        out
+    }
+
+    /// VRAM the attention buffers grow to (power-of-two sizes, as `att_buf` allocates) at `ctx` and `batch` tokens per
+    /// pass: kept free so attention stays on the GPU when layers fill VRAM
+    pub fn attention_reserve(v: &Vault, ctx: usize, batch: usize) -> u64 {
+        let m = v.meta();
+        let p2 = |b: usize| b.max(4).next_power_of_two() as u64;
+        let (qd, kvd) = (m.heads * m.head_dim, m.kv_heads * m.head_dim);
+        2 * p2(ctx * kvd * 4) + 2 * p2(batch * qd * 4) + p2(batch * ctx * 4) + p2(batch * 4 + 4)
+    }
+
+    /// VRAM held by resident layers
+    pub fn held_bytes(&self) -> u64 {
+        self.hmem.bytes
     }
 
     /// VRAM this offload needs for a vault (the largest layer stream, tables, and buffers for 64 tokens)
@@ -1211,8 +1278,16 @@ impl Drop for GpuOffload {
 }
 
 impl cube_engine::backend::LayerOffload for GpuOffload {
-    fn load(&mut self, _layer: usize, s: &[u8]) -> Result<()> {
+    fn load(&mut self, layer: usize, s: &[u8]) -> Result<()> {
         self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
+        if let Some(ms) = self.held.get(&layer) {
+            ensure!(s.is_empty(), "layer {layer} is resident in VRAM but the engine read it");
+            self.mats.clear();
+            self.mats.extend_from_slice(ms);
+            self.held_loads += 1;
+            return Ok(());
+        }
+        ensure!(!s.is_empty(), "layer {layer}: empty stream and not resident in VRAM");
         let t0 = Instant::now();
         self.ensure_stage(s.len())?;
         unsafe { cu::memcpy_htod_sync(self.stage, s) }.map_err(|e| anyhow!("{e:?}"))?;
@@ -1302,10 +1377,19 @@ impl cube_engine::backend::LayerOffload for GpuOffload {
         format!("gpu:{}", self.gpu.name)
     }
 
+    fn held(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.held.keys().copied().collect();
+        v.sort();
+        v
+    }
+
     fn describe(&self) -> String {
         format!(
-            "{}: {:.1} GB uploaded in {:.1} s ({:.1} GB page-locked), products {:.1} s ({} decoded once for prompts{}), attention {:.1} s ({} layer calls)",
+            "{}: {} layers resident in VRAM ({:.2} GB, {} loads), {:.1} GB uploaded in {:.1} s ({:.1} GB page-locked), products {:.1} s ({} decoded once for prompts{}), attention {:.1} s ({} layer calls)",
             self.gpu.name,
+            self.held.len(),
+            self.hmem.bytes as f64 / 1e9,
+            self.held_loads,
             self.bytes_up as f64 / 1e9,
             self.ms_up / 1e3,
             cube_engine::abuf::locked_bytes() as f64 / 1e9,

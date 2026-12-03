@@ -907,13 +907,37 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         // measured, 14B, 512-token prompt, products decoded once per pass: 128 per pass 13.3 tok/s, 256 16.6, 512 18.7
         o.batch = 512;
     }
+    let (ctx, batch) = (o.ctx, o.batch);
     let mut e = Engine::open(vault, o)?;
     if let Some(p) = &pt {
         e.attach_patches(p.clone());
     }
-    if let Some((x, name)) = offload {
+    if let Some((mut x, name)) = offload {
+        // Config gpu_hold: auto (default) fills the VRAM left after the draft and this offload with layers, keeping
+        // 400 MB + the attention buffers spare; a number caps the layers; off holds none. Held layers are never read
+        // from disk and their RAM pins go to other layers. Same kernels on the same bytes: output unchanged.
+        let hold_cfg = match cfg.str("gpu_hold").trim() {
+            "" => "auto".to_string(),
+            h => h.to_string(),
+        };
+        let mut held = String::new();
+        if hold_cfg != "off" {
+            let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
+            let spare = 400_000_000 + cube_gpu::GpuOffload::attention_reserve(&e.vault, ctx, batch);
+            let mut plan = cube_gpu::GpuOffload::hold_plan(&e.vault, free.saturating_sub(spare));
+            if let Ok(n) = hold_cfg.parse::<usize>() {
+                plan.truncate(n);
+            }
+            if !plan.is_empty() {
+                held = match x.hold(&e.vault, &plan) {
+                    Ok(b) => format!("; {} of {} layers resident in VRAM ({:.2} GB)", cube_engine::backend::LayerOffload::held(&x).len(), e.m.layers, b as f64 / 1e9),
+                    Err(err) => format!("; no layers resident in VRAM ({err:#})"),
+                };
+            }
+        }
         e.attach_offload(Box::new(x))?;
-        return Ok((Box::new(e), format!("{how_cpu}; matrix products on {name} as the layers stream through VRAM")));
+        let pinned = e.pinned_bytes() as f64 / 1e6;
+        return Ok((Box::new(e), format!("{how_cpu}; matrix products on {name} as the layers stream through VRAM{held}; {pinned:.0} MB pinned in RAM")));
     }
     Ok((Box::new(e), how_cpu.to_string()))
 }

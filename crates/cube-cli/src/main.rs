@@ -34,7 +34,7 @@ const USAGE: &str = "usage:
   cube kvcheck <vault> [--gpu-offload|--host-offload] [engine options]
                                         saved prompt cache: 30 tokens saved, loaded into a new engine, 10 more tokens -
                                         logits bit-identical to one 40-token pass; other tokens refused
-  cube offloadcheck <vault> [--host-offload] [engine options]
+  cube offloadcheck <vault> [--host-offload] [--hold N|auto] [engine options]   (--hold: layers resident on the device; must match no hold bit for bit)
                                         dense matrix products on the GPU (or the host stand-in) vs the CPU engine:
                                         logits relL2 over a prompt, greedy tokens, time per pass
   cube draftcheck <target vault> <draft vault>... [--tokens N] [--chunk N] [--text FILE]
@@ -42,7 +42,7 @@ const USAGE: &str = "usage:
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -394,7 +394,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--io-ahead" => { o.io_ahead = val(i)?.parse::<usize>()?.max(1); i += 1; }
             "--io-buffered" => o.io_mode = cube_engine::model::IoMode::Buffered,
             "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
-            "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" => { i += 1; }
+            "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" | "--hold" => { i += 1; }
             "--cpu-head" | "--dev-head-cpu" | "--gpu-offload" | "--host-offload" => {}
             "--allow-failed-gate" => o.allow_failed_gate = true,
             "--prefetch" => {
@@ -422,15 +422,36 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
 /// `--dev-experts-cpu N` (N slots in host memory, the same tiering without a GPU, for tests). Returns a description.
 /// --gpu-offload: dense layers' matrix products on the GPU as the layers stream; --host-offload: the same plumbing computed
 /// on the CPU (a stand-in that must match the plain engine bit for bit).
+/// `--hold N|auto`: keep layers resident on the offload device (auto: as many as fit in free VRAM - 400 MB - attention).
 fn attach_offload(a: &[String], e: &mut cube_engine::Engine) -> Result<Option<String>> {
+    let hold = a.iter().position(|x| x == "--hold").and_then(|i| a.get(i + 1)).cloned();
     if a.iter().any(|x| x == "--gpu-offload") {
-        let o = cube_gpu::GpuOffload::open(&e.vault)?;
+        let mut o = cube_gpu::GpuOffload::open(&e.vault)?;
+        let mut what = String::new();
+        if let Some(h) = &hold {
+            let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
+            let spare = 400_000_000 + cube_gpu::GpuOffload::attention_reserve(&e.vault, e.opt.ctx, e.opt.batch.max(512));
+            let mut plan = cube_gpu::GpuOffload::hold_plan(&e.vault, free.saturating_sub(spare));
+            if h != "auto" {
+                plan.truncate(h.parse()?);
+            }
+            let b = o.hold(&e.vault, &plan)?;
+            what = format!(", {} layers resident in VRAM ({:.2} GB)", cube_engine::backend::LayerOffload::held(&o).len(), b as f64 / 1e9);
+        }
         e.attach_offload(Box::new(o))?;
-        return Ok(Some("matrix products on the GPU (--gpu-offload)".into()));
+        return Ok(Some(format!("matrix products on the GPU (--gpu-offload){what}")));
     }
     if a.iter().any(|x| x == "--host-offload") {
-        e.attach_offload(Box::new(cube_engine::backend::HostOffload::new(e.m.codec)))?;
-        return Ok(Some("matrix products through the host stand-in offload (--host-offload)".into()));
+        let mut o = cube_engine::backend::HostOffload::new(e.m.codec);
+        let mut what = String::new();
+        if let Some(h) = &hold {
+            let n: usize = if h == "auto" { e.m.layers / 2 } else { h.parse()? };
+            let layers: Vec<usize> = (0..e.m.layers).rev().take(n).collect();
+            o.hold(&e.vault, &layers)?;
+            what = format!(", {} layers held by the stand-in", layers.len());
+        }
+        e.attach_offload(Box::new(o))?;
+        return Ok(Some(format!("matrix products through the host stand-in offload (--host-offload){what}")));
     }
     Ok(None)
 }
@@ -498,9 +519,6 @@ fn spec(a: &[String]) -> Result<()> {
     if let Some(p) = cli_patches(a, &t.m.clone())? {
         t.attach_patches(p);
     }
-    if let Some(d) = attach_offload(a, &mut t)? {
-        println!("target: {d}");
-    }
     let dvault = Vault::open(dv)?;
     let dpatch = match opt("--draft-patch") {
         Some(f) => Some(std::sync::Arc::new(cube_engine::patch::Patches::load(std::path::Path::new(&f), dvault.meta())?)),
@@ -526,6 +544,10 @@ fn spec(a: &[String]) -> Result<()> {
             Box::new(x)
         }
     };
+    // the target's offload after the draft, as in the app: layers held in VRAM (--hold) take what the draft left
+    if let Some(d) = attach_offload(a, &mut t)? {
+        println!("target: {d}");
+    }
     let eos: Vec<u32> = t.m.eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
     let prompt: Vec<u32> = match (&tok, opt("--text")) {
         (Some(tk), text) if tk.chat_template.is_some() => tk.apply(&serde_json::json!([{"role": "user", "content": text.unwrap_or_else(|| "In one sentence, what is lossless compression?".into())}]), None, &serde_json::Map::new())?,
@@ -825,6 +847,7 @@ fn chat(a: &[String]) -> Result<()> {
             "--count" => count = true,
             "--kv-cache-mb" => { cfg.set("kv_cache_mb", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--tool-rounds" => { cfg.set("max_tool_rounds", serde_json::json!(v.parse::<i64>()?)); i += 1; }
+            "--gpu-hold" => { cfg.set("gpu_hold", serde_json::json!(v)); i += 1; }
             x => bail!("unknown option {x}"),
         }
         i += 1;
@@ -1256,7 +1279,42 @@ fn offloadcheck(a: &[String]) -> Result<()> {
         println!("offload: {d}");
     }
     let host = a.iter().any(|x| x == "--host-offload");
-    let ok = if host { worst == 0.0 && same == outs[0].len() } else { worst < 1e-4 };
+    let mut ok = if host { worst == 0.0 && same == outs[0].len() } else { worst < 1e-4 };
+    if a.iter().any(|x| x == "--hold") {
+        // held layers: the same offload without them must give the same bits, and the held engine must read less
+        let o2 = cube_engine::Options { ctx: 512, ..engine_opts(a, 3, &mut Vec::new())?.0 };
+        let mut plain = cube_engine::Engine::open(Vault::open(vdir)?, o2)?;
+        let mut a2: Vec<String> = Vec::new();
+        let mut it = args.iter();
+        while let Some(x) = it.next() {
+            if x == "--hold" {
+                it.next();
+            } else {
+                a2.push(x.clone());
+            }
+        }
+        attach_offload(&a2, &mut plain)?;
+        cube_engine::Backend::reset(&mut off);
+        let mut got = Vec::new();
+        let mut read = Vec::new();
+        for e in [&mut plain, &mut off] {
+            e.forward(&prompt, 2, false)?;
+            let pl = e.all_logits[..prompt.len() * v].to_vec();
+            cube_engine::Backend::reset(e);
+            let (o, _, st) = cube_engine::backend::generate(e, &prompt, 24, 0.0, 1.0, 1, 1, &[], &mut |_| false)?;
+            read.push((st.streamed_mb_tok, st.tok_s, e.device_bytes(), e.pinned_bytes()));
+            got.push((pl, o));
+        }
+        let exact = got[0].0 == got[1].0 && got[0].1 == got[1].1;
+        for (name, (b, tps, dev, pin)) in ["offload", "offload + held layers"].iter().zip(&read) {
+            println!("  {name}: {b:.1} MB read from disk per token, {tps:.2} tok/s; {:.0} MB held on the device, {:.0} MB pinned in RAM", *dev as f64 / 1e6, *pin as f64 / 1e6);
+        }
+        println!("held layers vs none: prompt logits and greedy tokens {}", if exact { "bit-identical" } else { "DIFFER" });
+        if let Some(d) = off.offload_describe() {
+            println!("offload: {d}");
+        }
+        ok = ok && exact && off.device_bytes() > 0 && read[1].0 < read[0].0;
+    }
     println!("OFFLOAD CHECK {}", if ok { "PASS" } else { "FAIL" });
     anyhow::ensure!(ok, "offload check failed");
     Ok(())
