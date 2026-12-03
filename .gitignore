@@ -11,3 +11,4 @@ tools/storage_optimizer/*.jsonl
 tools/storage_optimizer/*_report.json
 tools/storage_optimizer/optimizer_plan.json
 tools/storage_optimizer/*_log.txt
+tools/storage_optimizer/vendor/

@@ -170,6 +170,12 @@ Hermes reader rebuilds each layer as that writer stored it, checks it against th
 in its own convention (`char_count` = layer length) so `decompress()` and `integrity_check()` verify it.
 Files in Hermes' own layout get no `layout` key: their lineage, stubs and bundles are byte-identical to before.
 
+Everything the check writes stays in the harness folder: `scripts\checks\optimizer_quarantine_check.bat` vendors
+`cube_text_encoder.py` (and the modules it imports) into `tools\storage_optimizer\vendor` once (`vendor_cte.py`),
+gates on the reader in `hermes_patch\staging` (`CUBE_OPT_HERMES_CCS_DIR`; nothing is installed into Hermes), keeps
+temp files and the plan in `data\optimizer`, and only reads the cubes. Run from the harness, the scripts default
+to `data\optimizer` for state and to `vendor` for the encoder.
+
 ## 5. The cost of reading
 
 Measured over the same 43 cubes, through the installed Hermes module, with the full
