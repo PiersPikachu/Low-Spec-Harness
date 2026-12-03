@@ -93,10 +93,12 @@ def tests_summary():
     if not logs:
         return None
     p = max(logs, key=os.path.getmtime)
+    # 'GATE_FAIL' in a translate status count is a gate refusing a file (e.g. another writer's file with a Hermes
+    # reader that has no layout support): the safe outcome, and the round-trip lines check those files are untouched
+    bad = lambda l: 'FAIL' in l.replace('GATE_FAIL', '') or 'Traceback' in l
     lines = [l.strip() for l in open(p, encoding='utf-8', errors='replace')
-             if l.startswith(('RESULT', 'ROUND TRIP', 'HERMES ')) or 'FAIL' in l or 'Traceback' in l]
-    return {'log': p, 'ran': _mtime(p), 'lines': lines,
-            'pass': bool(lines) and not any('FAIL' in l or 'Traceback' in l for l in lines)}
+             if l.startswith(('RESULT', 'ROUND TRIP', 'HERMES ')) or bad(l)]
+    return {'log': p, 'ran': _mtime(p), 'lines': lines, 'pass': bool(lines) and not any(bad(l) for l in lines)}
 
 
 def status():

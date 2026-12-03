@@ -367,6 +367,14 @@ fn model_cube(a: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("No model selected (Models tab: select a vault and 'Use in chat').").color(DIM));
         return;
     };
+    if let Ok(vv) = cube_vault::Vault::open(&v) {
+        if vv.meta().arch != cube_vault::meta::Arch::Dense {
+            ui.label(RichText::new(format!(
+                "{name} is a mixture-of-experts model: its RAM and VRAM go to the expert caches already. The memory plan \
+                 (draft, depth, layers held) is for dense models that stream from disk; 'Plan memory' tunes threads only here."
+            )).color(DIM).small());
+        }
+    }
     let tuned = std::fs::read(cube_vault::side_file(&v, "tuned.json")).ok().and_then(|b| serde_json::from_slice::<J>(&b).ok());
     match tuned.as_ref() {
         Some(t) if !t["plan"].is_null() => {
