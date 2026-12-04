@@ -136,6 +136,27 @@ code, out = run('unskills', '--skills', sk, '--apply')
 left = sorted(os.listdir(sk))
 check('unskills removes only the ones it wrote', code == 0 and left == ['c1.md', 'mine.md'], str(left))
 
+print('== Skill compressor (compress_into.py): copies of the fixtures into a harness-like folder')
+D = os.path.join(tmp, 'harness', 'skill_cubes', 'compressed')
+before = {c: hashlib.sha256(open(c, 'rb').read()).hexdigest() for c in cubes}
+r = subprocess.run([sys.executable, os.path.join(HERE, 'compress_into.py'), '--dest', D, '--bundle', fx], capture_output=True, text=True)
+check('dry run writes nothing', r.returncode == 0 and not os.path.exists(D), (r.stdout + r.stderr).strip().splitlines()[-1][:100])
+r = subprocess.run([sys.executable, os.path.join(HERE, 'compress_into.py'), '--dest', D, '--bundle', '--apply', fx], capture_output=True, text=True)
+out = r.stdout + r.stderr
+rows = [l.split('\t') for l in out.splitlines() if l.startswith('FILE\t')]
+check('each file compressed on its own (S1 or S4), then bundled', r.returncode == 0 and len(rows) == 3
+      and all(x[2] in ('ccs_v1_min', 'text_compact_v3') and int(x[4]) < int(x[3]) for x in rows) and 'BUNDLED' in out,
+      out.strip().splitlines()[-1][:120])
+cache = {}
+check('every file in the folder rebuilds its exact original',
+      sorted(hashlib.sha256(cb.member_v1(os.path.join(D, os.path.basename(c)), cache)).hexdigest() for c in cubes) == sorted(before.values()))
+check('the originals are unchanged', all(hashlib.sha256(open(c, 'rb').read()).hexdigest() == h for c, h in before.items()))
+r = subprocess.run([sys.executable, os.path.join(HERE, 'compress_into.py'), '--dest', D, '--bundle', '--apply', fx], capture_output=True, text=True)
+check('again: every file "already there", bundle up to date', r.stdout.count('\tALREADY\t') == 3 and 'bundle up to date' in r.stdout,
+      r.stdout.strip().splitlines()[-1][:100])
+ok, line = audit()
+check('audit with the compressed folder', ok, line)
+
 print('== delete A2')
 code, out = run('delete', A2, '--apply')
 trash = glob.glob(os.path.join(state, 'backup', 'deleted', '*__A2'))

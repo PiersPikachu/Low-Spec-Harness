@@ -1,6 +1,7 @@
 //! Cube Harness — the window (egui). Tabs: Messages, Artifacts, Models, Model folders, Config, Plugins, Skills.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod compressor_tab;
 mod optimizer_tab;
 mod vault_move;
 mod tabs;
@@ -31,6 +32,7 @@ pub enum Tab {
     Config,
     Plugins,
     Skills,
+    Compressor,
     Optimizer,
 }
 
@@ -604,6 +606,7 @@ impl eframe::App for App {
                     (Tab::Config, "Config"),
                     (Tab::Plugins, "Plugins"),
                     (Tab::Skills, "Skills"),
+                    (Tab::Compressor, "Skill compressor"),
                     (Tab::Optimizer, "Optimizer"),
                 ] {
                     if ui.selectable_label(self.tab == t, RichText::new(format!("  {n}  ")).size(14.0)).clicked() {
@@ -629,6 +632,7 @@ impl eframe::App for App {
             Tab::Config => tabs::config(self, ctx),
             Tab::Plugins => tabs::plugins(self, ctx),
             Tab::Skills => tabs::skills(self, ctx),
+            Tab::Compressor => compressor_tab::compressor(self, ctx),
             Tab::Optimizer => optimizer_tab::optimizer(self, ctx),
         }
         tabs::dialogs(self, ctx);
@@ -647,7 +651,7 @@ fn instance_lock() -> bool {
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Cube Harness").with_inner_size([1240.0, 820.0]).with_min_inner_size([960.0, 620.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Cube Harness").with_inner_size([1240.0, 820.0]).with_min_inner_size([960.0, 620.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("Cube Harness", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

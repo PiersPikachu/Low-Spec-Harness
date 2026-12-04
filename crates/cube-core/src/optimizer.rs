@@ -124,6 +124,9 @@ pub enum Action {
     FolderMerge(PathBuf, PathBuf),
     SkillsFromFolder(PathBuf, PathBuf),
     SkillsRemove(PathBuf),
+    /// Skill compressor tab: copy the .skill files listed in a file (one path per line; folders searched) into a
+    /// folder, compress each copy, optionally bundle the folder; apply = write (else measure only)
+    Compress { list: PathBuf, dest: PathBuf, bundle: bool, apply: bool },
     /// audit every migrated cube against the manifest
     Audit,
     /// all regression suites on temp copies of the originals (Windows: run_tests.bat)
@@ -146,6 +149,7 @@ impl Action {
             Action::FolderMerge(a, b) => format!("merge {} into {}", a.display(), b.display()),
             Action::SkillsFromFolder(d, _) => format!("harness skills from {}", d.display()),
             Action::SkillsRemove(_) => "remove the optimizer's harness skills".into(),
+            Action::Compress { dest, apply, .. } => format!("compress into {}{}", dest.display(), if *apply { "" } else { " (dry run)" }),
             Action::Audit => "audit".into(),
             Action::Tests => "tests".into(),
         }
@@ -164,6 +168,7 @@ impl Action {
                 | Action::FolderMerge(..)
                 | Action::SkillsFromFolder(..)
                 | Action::SkillsRemove(_)
+                | Action::Compress { apply: true, .. }
         )
     }
 
@@ -185,6 +190,16 @@ impl Action {
             Action::FolderMerge(a, b) => py(&["bundle_folders.py", "merge", &a.display().to_string(), "--into", &b.display().to_string(), "--apply"]),
             Action::SkillsFromFolder(d, k) => py(&["bundle_folders.py", "skills", &d.display().to_string(), "--skills", &k.display().to_string(), "--apply"]),
             Action::SkillsRemove(k) => py(&["bundle_folders.py", "unskills", "--skills", &k.display().to_string(), "--apply"]),
+            Action::Compress { list, dest, bundle, apply } => {
+                let mut v = vec!["compress_into.py".to_string(), "--list".into(), list.display().to_string(), "--dest".into(), dest.display().to_string()];
+                if *bundle {
+                    v.push("--bundle".into());
+                }
+                if *apply {
+                    v.push("--apply".into());
+                }
+                (o.python.clone(), v)
+            }
             Action::Audit => py(&["verify_applied.py"]),
             Action::Tests => ("cmd.exe".into(), vec!["/D".into(), "/C".into(), "run_tests.bat".into()]),
         }

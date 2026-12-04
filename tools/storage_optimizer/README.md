@@ -204,6 +204,15 @@ out again). The change log follows: an old path gets a `moved` / `deleted` recor
 path its latest record, and the audit follows each chain to where it ends. `test_folders.py` (suite 5 of
 run_tests.bat) checks all of it on cubes it writes itself, plus the refusals and an audit negative control.
 
+**Skill compressor tab** (`compress_into.py`): drop .skill files or folders (sub-folders searched; stubs skipped) on
+the tab, choose a folder under `data\skill_cubes` (or any folder), Dry run / Compress. Each file is copied there and
+the copy gets the smallest step every gate passes for (S4 compact when the Hermes reader reads it, else S1 minified,
+else it stays as copied); then, if ticked, the folder is bundled. The originals are only read; every write is backed
+up and logged. A file already in the folder (also as a compressed copy or a stub) is reported "already there"; a
+bundle that is already current is left alone. In the Optimizer tab each bundled folder has a *manage* menu (move,
+merge into, as harness skills, unbundle, remove from this list); *remove from this list* only hides the row (Config
+`optimizer_s5_hidden`), the files stay.
+
 A file a fresh build would add to an existing bundle counts as a new member whatever its own status. The first
 case: `cubes\polykv_shared_pool.skill` (a DUPLICATE of the `compressed_skills` copy, quarantined before) makes the
 `cubes` bundle 45,012 -> 46,399 B while its own 27,694 B become a stub. Stubs for another writer's files need the

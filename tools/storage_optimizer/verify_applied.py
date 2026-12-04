@@ -10,6 +10,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cube_translate import recover, canon_hash, hermes_ccs, MANIFEST
 import cube_bundle as cb
+import storage_optimizer as _so
+
+
+def so_layout(v1):
+    try:
+        return _so.ccs_layout(json.loads(v1)) is not None
+    except Exception:
+        return False
 
 sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
 C = hermes_ccs.CubeContextStore
@@ -49,7 +57,12 @@ for p, m in latest.items():
         ref = os.path.join(__import__('tempfile').gettempdir(), '__verify_ref.skill')
         open(ref, 'wb').write(v1)
         try:
-            c['hermes_state'] = cb.state(C.load_skill(p)) == cb.state(C.load_skill(ref))
+            if so_layout(v1):
+                # another writer's file: Hermes cannot load the original itself; its stub must give the original text
+                c['hermes_text'] = C.load_skill(p).decompress_all()[0]['original_text'] == \
+                    recover('cube_context_store', json.loads(v1))[1].decode('utf-8', 'surrogatepass')
+            else:
+                c['hermes_state'] = cb.state(C.load_skill(p)) == cb.state(C.load_skill(ref))
         finally:
             os.remove(ref)
         c['hermes_lossless'] = all(x['hash_valid'] for x in C.load_skill(p).decompress_all())

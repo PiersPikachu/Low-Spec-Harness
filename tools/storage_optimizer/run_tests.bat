@@ -7,7 +7,8 @@ REM   2. test_rebundle.py                   ingestion -> rebundle -> revert (ins
 REM   3. e2e_translate_test.bat             S1 / S4 / S1->S4 round trips, byte-exact
 REM   4. test_variants.py                   files from other cube writers (padded layers): recover, exact inverse,
 REM                                         the STAGED reader reads them, S4 gates, S5 bundle gates
-REM   5. test_folders.py                   bundle_folders.py: merge, move, delete, cube text as harness skills,
+REM   5. test_folders.py                   bundle_folders.py: merge, move, delete, cube text as harness skills;
+REM                                         compress_into.py (the Skill compressor tab);
 REM                                         refusals, audit after each (own temp state; installed Hermes)
 REM   + manifest guard: the real translate_manifest.jsonl must be byte-identical before and after
 REM Log: storage_optimizer\run_tests_log.txt

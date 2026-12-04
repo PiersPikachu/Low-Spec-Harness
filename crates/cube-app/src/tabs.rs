@@ -72,6 +72,7 @@ pub struct Installed {
 #[derive(Default)]
 pub struct State {
     pub opt: crate::optimizer_tab::OptState,
+    pub comp: crate::compressor_tab::CompState,
     pub vm: crate::vault_move::VmState,
     pub prompt: Option<Prompt>,
     pub view: Option<(String, String)>,
@@ -2065,6 +2066,8 @@ pub fn on_job(a: &mut App, j: Job) {
         }
         Job::Searx(st) => a.t.sx_status = Some(st),
         Job::Done(Tab::Config) => a.t.sx_busy = false,
+        Job::Log(Tab::Compressor, s) => crate::compressor_tab::on_log(a, &s),
+        Job::Done(Tab::Compressor) => crate::compressor_tab::on_done(a),
         Job::Log(_, s) => st_log(a, &s),
         Job::Found(res, hw) => {
             a.t.hub_hw = format!(

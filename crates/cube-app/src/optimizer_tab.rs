@@ -323,71 +323,79 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
             let same = |x: &str, y: &str| x.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(y.trim_end_matches(['\\', '/']));
             let shown: Vec<_> = p.collection.iter().filter(|f| !hidden.iter().any(|h| same(h, &f.folder))).collect();
             if !shown.is_empty() {
-                egui::Grid::new("optcol").num_columns(7).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
-                    for x in ["", "state", "files", "now", "bundled", "folder / next", "manage"] {
-                        ui.label(RichText::new(x).color(DIM).small());
-                    }
-                    ui.end_row();
-                    for f in shown {
-                        let pick = ui.add_enabled(!a.t.opt.busy, egui::Button::new("use").small()).on_hover_text("Bundle buttons act on this folder");
-                        if pick.clicked() {
-                            a.t.opt.folder = f.folder.clone();
+                egui::CollapsingHeader::new(format!("Bundled folders ({})", shown.len())).id_salt("optcolh").default_open(true).show(ui, |ui| {
+                    egui::Grid::new("optcol").num_columns(5).spacing([10.0, 2.0]).striped(true).show(ui, |ui| {
+                        for x in ["", "state", "files", "size now -> bundled", "folder"] {
+                            ui.label(RichText::new(x).color(DIM).small());
                         }
-                        let col = if f.state == "BUNDLED" && f.action == "up to date" { ASST } else { TOOL };
-                        ui.label(RichText::new(&f.state).color(col));
-                        ui.label(f.members.to_string());
-                        ui.label(human_bytes(f.now_bytes));
-                        ui.label(human_bytes(f.s5_bytes));
-                        ui.label(format!("{}\n{}", f.folder, f.action));
-                        ui.horizontal_wrapped(|ui| {
+                        ui.end_row();
+                        for f in shown {
                             let fp = PathBuf::from(&f.folder);
                             let free = !a.t.opt.busy;
-                            if ui.add_enabled(free, egui::Button::new("move ...").small()).on_hover_text("Pick the folder to move it into (it keeps its name)").clicked() {
-                                if let Some(parent) = rfd::FileDialog::new().set_title("Move the folder into ...").pick_folder() {
-                                    let name = fp.file_name().map(|x| x.to_owned()).unwrap_or_default();
-                                    ask(a, Action::FolderMove(fp.clone(), parent.join(name)));
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(free, egui::Button::new("use").small()).on_hover_text("The Skills bundled folder buttons below act on this folder").clicked() {
+                                    a.t.opt.folder = f.folder.clone();
                                 }
-                            }
-                            if ui.add_enabled(free, egui::Button::new("merge into ...").small()).on_hover_text("Pick another folder of .skill files: this folder's cubes join its bundle").clicked() {
-                                if let Some(into) = rfd::FileDialog::new().set_title("Merge into which folder?").pick_folder() {
-                                    ask(a, Action::FolderMerge(fp.clone(), into));
-                                }
-                            }
-                            if ui.add_enabled(free, egui::Button::new("as skills ...").small()).on_hover_text("Each cube's text as a harness skill (data\\skills\\<name>.md), /name in chat").clicked() {
-                                ask(a, Action::SkillsFromFolder(fp.clone(), a.p.skills()));
-                            }
-                            if ui.add_enabled(free, egui::Button::new("delete ...").small()).on_hover_text("Move the whole folder into the optimizer's backups (recoverable)").clicked() {
-                                ask(a, Action::FolderDelete(fp.clone()));
-                            }
-                            if f.state == "BUNDLED"
-                                && ui.add_enabled(!a.t.opt.busy, egui::Button::new("unbundle ...").small())
-                                    .on_hover_text("Remove the bundle: every stub back to its original file (sha256-checked), _bundle.cvb moved to the backups")
-                                    .clicked()
-                            {
-                                ask(a, Action::BundleRevert(PathBuf::from(&f.folder)));
-                            }
-                            if ui.add_enabled(!a.t.opt.busy, egui::Button::new("hide").small())
-                                .on_hover_text("Take this folder off the bundled-folders list (files untouched). 'show hidden' below brings it back.")
-                                .clicked()
-                            {
-                                let mut v: Vec<J> = hidden.iter().map(|h| json!(h)).collect();
-                                v.push(json!(f.folder));
-                                a.cfg.set("optimizer_s5_hidden", J::Array(v));
-                                a.save_cfg();
-                                if same(&a.t.opt.folder, &f.folder) {
-                                    a.t.opt.folder.clear();
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    }
+                                ui.add_enabled_ui(free, |ui| {
+                                    ui.menu_button("manage", |ui| {
+                                        if ui.button("move ...").on_hover_text("Pick the folder to move it into (it keeps its name)").clicked() {
+                                            ui.close_menu();
+                                            if let Some(parent) = rfd::FileDialog::new().set_title("Move the folder into ...").pick_folder() {
+                                                let name = fp.file_name().map(|x| x.to_owned()).unwrap_or_default();
+                                                ask(a, Action::FolderMove(fp.clone(), parent.join(name)));
+                                            }
+                                        }
+                                        if ui.button("merge into ...").on_hover_text("Pick another folder of .skill files: this folder's cubes join its bundle").clicked() {
+                                            ui.close_menu();
+                                            if let Some(into) = rfd::FileDialog::new().set_title("Merge into which folder?").pick_folder() {
+                                                ask(a, Action::FolderMerge(fp.clone(), into));
+                                            }
+                                        }
+                                        if ui.button("as harness skills ...").on_hover_text("Each cube's text as a harness skill (data\\skills\\<name>.md), /name in chat").clicked() {
+                                            ui.close_menu();
+                                            ask(a, Action::SkillsFromFolder(fp.clone(), a.p.skills()));
+                                        }
+                                        if f.state == "BUNDLED"
+                                            && ui.button("unbundle ...").on_hover_text("Every stub back to its original file (sha256-checked); _bundle.cvb moved to the backups").clicked()
+                                        {
+                                            ui.close_menu();
+                                            ask(a, Action::BundleRevert(fp.clone()));
+                                        }
+                                        ui.separator();
+                                        if ui.button("remove from this list").on_hover_text("The folder and its files stay as they are; it is just not listed or offered here any more ('show removed' brings it back)").clicked() {
+                                            ui.close_menu();
+                                            let mut v: Vec<J> = hidden.iter().map(|h| json!(h)).collect();
+                                            v.push(json!(f.folder));
+                                            a.cfg.set("optimizer_s5_hidden", J::Array(v));
+                                            a.save_cfg();
+                                            if same(&a.t.opt.folder, &f.folder) {
+                                                a.t.opt.folder.clear();
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                            let col = if f.state == "BUNDLED" && f.action == "up to date" { ASST } else { TOOL };
+                            ui.label(RichText::new(&f.state).color(col));
+                            ui.label(f.members.to_string());
+                            ui.label(format!("{} -> {}", human_bytes(f.now_bytes), human_bytes(f.s5_bytes)));
+                            ui.vertical(|ui| {
+                                let name = fp.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| f.folder.clone());
+                                ui.label(RichText::new(name).strong()).on_hover_text(&f.folder);
+                                let next: String = f.action.chars().take(90).collect();
+                                ui.label(RichText::new(if f.action.chars().count() > 90 { format!("{next} ...") } else { next }).color(DIM).small())
+                                    .on_hover_text(&f.action);
+                            });
+                            ui.end_row();
+                        }
+                    });
                 });
             }
             if !hidden.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} bundled folder(s) hidden", hidden.len())).color(DIM).small())
+                    ui.label(RichText::new(format!("{} folder(s) removed from this list", hidden.len())).color(DIM).small())
                         .on_hover_text(hidden.join("\n"));
-                    if ui.small_button("show hidden").clicked() {
+                    if ui.small_button("show removed").clicked() {
                         a.cfg.set("optimizer_s5_hidden", J::Array(Vec::new()));
                         a.save_cfg();
                     }
@@ -478,7 +486,7 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
             "Create data\\skill_cubes\\<name> inside the harness for your own bundled .skill files and select it",
         ).clicked() {
             let base = a.p.data.join("skill_cubes");
-            let name = chrono_stamp();
+            let name = stamp();
             let d = base.join(format!("bundle_{name}"));
             match std::fs::create_dir_all(&d) {
                 Ok(()) => {
@@ -536,14 +544,14 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Move, merge, delete: the buttons on each row of the bundled-folders table above.").color(DIM).small());
+        ui.label(RichText::new("Move, merge, unbundle, use as harness skills, remove from the list: the 'manage' menu on each row of Bundled folders above.").color(DIM).small());
         if ui.add_enabled(idle, egui::Button::new("Remove cube skills ...").small()).on_hover_text("Remove every harness skill the optimizer wrote (your own stay)").clicked() {
             ask(a, Action::SkillsRemove(a.p.skills()));
         }
     });
 }
 
-fn chrono_stamp() -> String {
+pub fn stamp() -> String {
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // UTC yyyymmdd_hhmmss without a date crate
     let (days, rem) = (s / 86400, s % 86400);
