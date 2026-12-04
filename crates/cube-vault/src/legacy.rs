@@ -173,6 +173,7 @@ pub fn read_idx(dir: &Path) -> Result<Legacy> {
         layer_resident: lr,
         moe,
         gptoss,
+        qwen4: None,
         embed_stream: layers,
         lm_head_stream: if tie { layers } else { layers + 1 },
         lossy: false,
@@ -214,6 +215,7 @@ pub fn read_tensors(dir: &Path) -> Vec<TensorRef> {
                 resident: if store == "resident_f32" { Some((u("res_off")?, u("count")?)) } else { None },
                 alias_of: t.get("alias_of").and_then(|x| x.as_str()).map(String::from),
                 quant: None,
+                part: None,
             })
         })
         .collect()

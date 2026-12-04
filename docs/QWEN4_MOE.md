@@ -101,6 +101,36 @@ Tensors are `ple.*`. n = ngram_size, hpn = heads_per_ngram.
 
 At 1 M context, only the 10 QSA layers grow: ≈ 46 GB f32 KV, so contexts on the 16 GB box stay modest. 30 of 40 layers carry constant state.
 
+## Vault layout (`cube pack`, arch `qwen4_moe`)
+
+`cube pack <checkpoint> <vault>` detects `model_type` qwen4_moe / qwen4_exp. All matrices stay lossless. Every tensor is found by its source name in the vault's tensor table.
+
+| Streams | Content |
+|---|---|
+| 0 .. L−1 | one per layer: every 2-D matrix of the layer except experts and the n-gram table, sorted by name |
+| L, L+1 | embed_tokens, lm_head |
+| L+2 | final hyper-connection mixer: input_mix_weight_down, input_mix_weight_up |
+| `ple[i].table_stream0` .. +shards | n-gram table: one stream per checkpoint shard. Sub-blob k = rows [k·block_rows, (k+1)·block_rows) of the shard as one huffman4 matrix, so a row costs one block read. block_rows = 256. |
+| `moe.expert_stream0` + l·E + e | expert (l, e): gate [I, H], up [I, H], down [H, I] (the Qwen3-MoE layout). A fused `gate_up_proj [E, 2I, H]` is split; the tensor table records `part = [e, r0, r1]`. |
+
+- **RESI (f32, exact for bf16):** every 1-D vector and the conv kernels (DeltaNet `conv1d [C,1,K]`, PLE `conv1d`), plus the mixer's `hc_norm`.
+- **`ModelMeta.qwen4`:** the int64 n-gram buffers (multipliers, head vocab sizes, offsets). Their tensor-table store is `"meta"`.
+- **Not packed:** `mtp.*` and `model.visual.*`. Any other unknown tensor makes the packer stop.
+- **Checks:** `cube verify-source <vault> <checkpoint>` decodes every matrix, slice, table block, resident and int64 buffer and compares it bit for bit with the source.
+
+Tiny release-layout model (`tools/qwen4/make_release.py`):
+- **Layout match:** bf16, `model.language_model.*`, 4 n-gram shards, fused experts, an MTP tensor and a vision tower. transformers reloads it to the golden logits exactly (relL2 0).
+- **Pack:** 79 streams.
+- **verify-source:** 386/386 tensors match (huff4 and rans4).
+- **Negative control:** changing one n-gram weight, one weight of expert 6's *up* rows and one int64 offset in the source gives exactly 3 mismatches. The gate rows of that expert still match.
+
+Released Qwen4-35B-A3B, from the hub index and safetensors headers:
+- **Checkpoint:** 33 files, 113.6 GB.
+- **n-gram table:** 128 shards × 1,250,028 rows × 128 dims = 160 M rows (41 GB bf16), at layer index 1. A token reads 16 rows.
+- **Experts:** fused `[256, 1024, 2048]` gate_up and `[256, 2048, 512]` down per layer, 64 GB in all.
+- **Layer types:** `layer_types` says `full_attention`; transformers maps that to `indexed_attention`.
+- **Tokens:** `bos = eos = 248044` in the text config.
+
 ## Not used / ignored
 
 `mtp.*`, `model.visual.*`, the `mrope_section` vision axes, router aux loss.

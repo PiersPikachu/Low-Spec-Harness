@@ -11,6 +11,9 @@ pub enum Arch {
     QwenMoe,
     /// gpt-oss: q/k/v/o + router (+ biases, attention sinks), MXFP4 experts, top-k-then-softmax, clamped SwiGLU, sliding layers
     Gptoss,
+    /// Qwen4-MoE (text): hyper-connections, Gated DeltaNet + QSA indexed attention, n-gram embedding (PLE), experts with
+    /// a shared expert. Tensors are found by name through `tensors`; see `Qwen4` and docs/QWEN4_MOE.md.
+    Qwen4Moe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +111,59 @@ pub struct Gptoss {
     pub bf16_experts: bool,
 }
 
+/// Qwen4-MoE description (config numbers the engine needs beyond `ModelMeta`). Every tensor is located by its source
+/// name in `ModelMeta::tensors`: matrices are sub-blobs of the layer streams, vectors and conv kernels are in `RESI`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Qwen4 {
+    /// source tensor name prefix of the text model, e.g. "model.language_model."
+    pub prefix: String,
+    /// per layer: 0 = Gated DeltaNet (linear attention), 1 = QSA indexed attention
+    pub layer_kinds: Vec<u8>,
+    /// hyper-connection streams and the low-rank size of their mixers
+    pub hc: usize,
+    pub hc_rank: usize,
+    pub lin_key_heads: usize,
+    pub lin_value_heads: usize,
+    pub lin_key_dim: usize,
+    pub lin_value_dim: usize,
+    pub lin_conv: usize,
+    /// rotary dims (head_dim x partial_rotary_factor); text positions are equal on all M-RoPE axes
+    pub rot_dim: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_budget: usize,
+    pub idx_ratio: usize,
+    pub shared_inter: usize,
+    /// stream of the final hyper-connection mixer matrices (input_mix_weight_down, input_mix_weight_up)
+    pub mixer_stream: usize,
+    pub ple: Vec<Ple>,
+    /// f32 count of `RESI`
+    pub resident_len: usize,
+}
+
+/// One n-gram embedding (PLE) layer. Its table (`rows` x `dim`, bf16) is split over `table_streams` streams from
+/// `table_stream0`, `shard_rows` rows each (the last may be shorter); a stream's sub-blob k holds rows
+/// [k*block_rows, (k+1)*block_rows) of its shard as one huffman4 matrix, so a row costs one block read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ple {
+    /// 0-based layer index
+    pub layer: usize,
+    pub ngram: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    pub embed_dim: usize,
+    /// int64 hash multipliers, head vocab sizes and offsets (exact; f32 cannot hold them)
+    pub multipliers: Vec<i64>,
+    pub vocab_sizes: Vec<i64>,
+    pub offsets: Vec<i64>,
+    pub rows: usize,
+    pub dim: usize,
+    pub table_stream0: usize,
+    pub table_streams: usize,
+    pub shard_rows: usize,
+    pub block_rows: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +197,8 @@ pub struct ModelMeta {
     pub moe: Option<Moe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gptoss: Option<Gptoss>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4: Option<Qwen4>,
     /// stream index of the embedding and of the lm_head (equal when tied)
     pub embed_stream: usize,
     pub lm_head_stream: usize,
@@ -176,6 +234,10 @@ pub struct TensorRef {
     /// for a quantized matrix (store "q8" .. "q4"): its measured error against the source
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<QuantRef>,
+    /// this sub-blob holds only `[e][r0..r1]` of the source tensor (fused experts: gate_up_proj [E, 2I, H] is split
+    /// into gate rows 0..I and up rows I..2I of expert e)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<[usize; 3]>,
 }
 
 /// What a size level does to the model's output, measured against the lossless vault on fixed text (teacher-forced:
@@ -220,6 +282,9 @@ impl ModelMeta {
     }
     /// f32 count of `RESI`: per-layer vectors then the final norm
     pub fn resident_len(&self) -> usize {
+        if let Some(q) = &self.qwen4 {
+            return q.resident_len;
+        }
         self.layers * self.layer_resident.len + self.hidden
     }
 }

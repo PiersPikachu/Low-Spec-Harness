@@ -4,6 +4,7 @@
 //! bytes), so `vault.bin` is byte-identical to the Python packer's. gpt-oss follows `pack_gptoss.py`. Every matrix is decoded
 //! again and compared with the source before it is written.
 
+pub mod qwen4;
 pub mod safetensors;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -383,6 +384,9 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
     if tc.get("model_type").and_then(|x| x.as_str()) == Some("gpt_oss") {
         return pack_gptoss(&ck, out, opt, log);
     }
+    if qwen4::is_qwen4(&tc) {
+        return qwen4::pack_qwen4(&ck, model, out, opt, log);
+    }
     std::fs::create_dir_all(out)?;
     let (mut streams, res_names, nl) = plan_streams(&ck)?;
     let g = |k: &str| as_usize(&tc, k);
@@ -489,6 +493,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
                 resident: None,
                 alias_of: None,
                 quant: qr,
+                part: None,
             });
             blobs.push(blob);
         }
@@ -505,13 +510,13 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
     let (sinfo, raw, stored) = w.finish()?;
     for (h, e) in aliases {
         let t = ck.get(&h)?;
-        tensors.push(TensorRef { name: h, shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "alias".into(), stream: None, sub: None, resident: None, alias_of: Some(e), quant: None });
+        tensors.push(TensorRef { name: h, shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "alias".into(), stream: None, sub: None, resident: None, alias_of: Some(e), quant: None, part: None });
     }
     let mut resident = Vec::new();
     for n in &res_names {
         let t = ck.get(n)?;
         let v = ck.f32(t)?;
-        tensors.push(TensorRef { name: n.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "resident".into(), stream: None, sub: None, resident: Some((resident.len(), v.len())), alias_of: None, quant: None });
+        tensors.push(TensorRef { name: n.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: "resident".into(), stream: None, sub: None, resident: Some((resident.len(), v.len())), alias_of: None, quant: None, part: None });
         resident.extend(v);
     }
     let meta = ModelMeta {
@@ -533,6 +538,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         layer_resident: lr,
         moe: moe_meta,
         gptoss: None,
+        qwen4: None,
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy,
@@ -757,6 +763,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
             swiglu_alpha: 1.702,
             bf16_experts,
         }),
+        qwen4: None,
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy: false,
@@ -784,12 +791,43 @@ pub fn verify_against_source(vault: &cube_vault::Vault, model: &Path) -> Result<
                 let (o, n) = t.resident.context("resident offset")?;
                 ck.f32(src)?.iter().map(|x| x.to_bits()).eq(vault.resident()[o..o + n].iter().map(|x| x.to_bits()))
             }
+            "meta" => {
+                // Qwen4 n-gram int64 buffers
+                let q = m.qwen4.as_ref().context("int64 tensor in a non-Qwen4 vault")?;
+                let p = q.ple.iter().find(|p| t.name.starts_with(&format!("{}layers.{}.", q.prefix, p.layer))).context("no PLE layer for it")?;
+                let want = ck.i64s(src)?;
+                if t.name.ends_with("layer_multipliers") {
+                    want == p.multipliers
+                } else if t.name.ends_with("ngram_heads_vocab_sizes") {
+                    want == p.vocab_sizes
+                } else if t.name.ends_with("ngram_heads_offsets") {
+                    want == p.offsets
+                } else {
+                    false
+                }
+            }
+            "table" => {
+                // Qwen4 n-gram table shard: its blocks in order
+                let buf = vault.read_stream(t.stream.context("stream")?)?;
+                let mut dec = Vec::with_capacity(src.numel());
+                for b in stream::sub_blobs(&buf)? {
+                    dec.extend(huff4::Huff4::parse(b)?.decode_bits());
+                }
+                dec == ck.bf16_bits(src, false)?
+            }
             "huff4" | "rans4" | "alias" | "q8" | "q6" | "q5" | "q4" => {
                 let tr = if t.store == "alias" { m.tensors.iter().find(|x| Some(&x.name) == t.alias_of.as_ref()).context("alias target")? } else { t };
                 let buf = vault.read_stream(tr.stream.context("stream")?)?;
                 let subs = stream::sub_blobs(&buf)?;
                 let blob = subs[tr.sub.context("sub")?];
-                let want = ck.bf16_bits(src, true)?;
+                let want = match t.part {
+                    // rows r0..r1 of [e] of a 3-D source tensor
+                    Some([e, r0, r1]) => {
+                        let cols = src.shape[2];
+                        ck.bf16_range(src, (e * src.shape[1] + r0) * cols, (r1 - r0) * cols)?
+                    }
+                    None => ck.bf16_bits(src, true)?,
+                };
                 if cube_vault::quant::is_quant(blob) {
                     // lossy: every weight within half its group's scale of the source
                     let q = cube_vault::quant::Quant::parse(blob)?;

@@ -105,6 +105,19 @@ impl Checkpoint {
         }
     }
 
+    /// raw bf16 bits of elements [start, start + n) of a BF16 tensor (row-major), without reading the rest
+    pub fn bf16_range(&self, t: &TensorInfo, start: usize, n: usize) -> Result<Vec<u16>> {
+        ensure!(t.dtype == "BF16", "{} is {}: expected BF16", t.name, t.dtype);
+        ensure!(start + n <= t.numel(), "{}: elements {start}..{} out of range", t.name, start + n);
+        Ok(self.bytes(t)[2 * start..2 * (start + n)].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+    }
+
+    /// values of an I64 tensor (exact)
+    pub fn i64s(&self, t: &TensorInfo) -> Result<Vec<i64>> {
+        ensure!(t.dtype == "I64", "{} is {}: expected I64", t.name, t.dtype);
+        Ok(self.bytes(t).chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+
     pub fn f32(&self, t: &TensorInfo) -> Result<Vec<f32>> {
         let b = self.bytes(t);
         Ok(match t.dtype.as_str() {

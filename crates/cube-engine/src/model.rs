@@ -137,6 +137,7 @@ impl Engine {
 
     pub fn open_ungated(vault: Vault, opt: Options) -> Result<Engine> {
         let m = vault.meta().clone();
+        ensure!(m.arch != Arch::Qwen4Moe, "Qwen4-MoE vaults need the Qwen4 engine, which is not in this build yet");
         ensure!(m.layer_resident.len > 0, "vault has no layer layout");
         ensure!(m.heads % m.kv_heads == 0, "heads {} not a multiple of kv_heads {}", m.heads, m.kv_heads);
         let (hd, kvd) = (m.head_dim, m.kv_heads * m.head_dim);
@@ -662,6 +663,7 @@ impl Engine {
         // a mixed MoE model (dense_layers) runs its dense layers through the dense MLP below
         let sparse = m.moe.as_ref().map_or(false, |mo| mo.sparse(l));
         match m.arch {
+            Arch::Qwen4Moe => unreachable!("Qwen4 vaults are refused in open_ungated"),
             Arch::Gptoss => self.gptoss_moe(l, subs[4], &rl, &xn, h, n),
             Arch::QwenMoe if sparse => self.qwen_moe(l, subs[4], &xn, h, n),
             Arch::QwenMoe | Arch::Dense => {
