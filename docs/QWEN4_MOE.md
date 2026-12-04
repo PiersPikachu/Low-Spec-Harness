@@ -1,0 +1,120 @@
+# Qwen4-MoE text model: forward spec for cube-harness
+
+Source of truth: Hugging Face transformers 5.26.0, `models/qwen4_moe` (text path). Vision tower and MTP heads are ignored.
+Checked by `tools/qwen4/ref_numpy.py`. That is an independent, token-by-token float64 implementation of this spec. On the tiny random model from `tools/qwen4/make_tiny.py`, it matches transformers:
+- **Prompt (37 tokens):** logits relL2 4.6e-6. Argmax agrees 37/37.
+- **Cached decode:** 24/24 greedy tokens identical. Worst step relL2 6.1e-6.
+- **Negative controls:** with full attention in place of QSA selection, or with PLE removed, the reference **FAILS**. So both paths are really exercised.
+
+Notation: H = hidden_size, C = hc_count (4). All norms are **Qwen4 RMSNorm: `x / sqrt(mean(x²) + eps) * (1 + w)`** (zero-centred weight), except the DeltaNet output norm (see below).
+
+## Per token, top level
+
+```
+hyper = repeat(embed[tok], C)                      # C streams of H, flattened (C*H)
+for each layer i:
+    if (i+1) in ple_layer_ids: hyper += PLE_i(hyper, tok)          # 1-based ids!
+    x, inj = GatedResidual(attn_hyper_connection, hyper)
+    y = DeltaNet(x) if layer_types[i] == "linear_attention" else QSA(x, pos)
+    hyper += inj[:,None] * y[None]                 # each stream gets its own scale
+    x, inj = GatedResidual(mlp_hyper_connection, hyper)
+    hyper += inj[:,None] * MoE(x)[None]
+logits = lm_head @ GatedResidual(model.hyper_connection_mixer, hyper).mixed   # no final norm, no inject
+```
+
+## GatedResidual (hyper-connections)
+
+```
+n     = RMSNorm per group of H (hc_norm.weight has C*H entries)
+mix   = sigmoid(up @ silu(down @ n / C))           # down: (r, C*H), up: (C*H, r), r = hc_lowrank
+mixed = mean over the C streams of (mix * n)       # → H
+inj   = 2 * sigmoid(block_inject @ n / C)          # → C  (block_inject: (C, C*H))
+```
+
+## DeltaNet (Gated DeltaNet, linear_attention layers)
+
+Tensors are `linear_attn.*`. nk/nv = linear_num_key/value_heads; dk/dv = head dims; K = linear_conv_kernel_dim.
+
+1. `qkv = in_proj_qkv @ x` → [q (nk·dk) | k (nk·dk) | v (nv·dv)].
+2. **Causal depthwise conv** over time: `out[t] = Σ_j w[c,0,j] · qkv[t-K+1+j]`, with zero history at start. Then silu. State = last K−1 pre-conv inputs.
+3. `z = in_proj_z @ x` (nv·dv). `β = sigmoid(in_proj_b @ x)` (nv).
+4. `g = −exp(A_log) · softplus(in_proj_a @ x + dt_bias)` (nv).
+5. q, k: repeat each key head nv/nk times (head h uses key head h // (nv/nk)). L2-normalise with `x / sqrt(Σx² + 1e-6)`, then q ×= dk^−½.
+6. **Recurrence**, per value head, S ∈ ℝ^{dk×dv}, zero at start:
+   - `S ← S·exp(g)`
+   - `δ = (v − kᵀS)·β`
+   - `S ← S + k δᵀ`
+   - `o = qᵀS`
+7. **Output norm (RMSNormGated):** `o / sqrt(mean(o²)+eps) · w · silu(z)`. Here the weight is used **as is**, not 1+w. It is applied per head of dv.
+8. `out_proj @ o`.
+
+The chunked prefill form in transformers is the same maths. The reference uses only the recurrence and matches the cached decode to 6e-6.
+
+## QSA attention (indexed_attention layers)
+
+Tensors are `self_attn.*`. nh heads, nkv KV heads, D = head_dim, rope on the first `D·partial_rotary_factor` dims.
+
+- **Query and gate:** `q_proj @ x` → per head [q (D) | gate (D)]. q = rope(RMSNorm(q, q_norm)).
+- **Key and value:** k = rope(RMSNorm(k_proj@x, k_norm)), v = v_proj@x.
+- **Rotary:** rotate_half on the rotary dims only; inv_freq = θ^(−2i/rot). Text tokens use the same position on all M-RoPE axes, so this is plain RoPE.
+- **Attention:** softmax(q·k / √D) over the **selected** positions only. Head h uses KV head h // (nh/nkv).
+- **Output:** `o_proj @ (attn_out · sigmoid(gate))`.
+
+**Indexer (selection), per query at position p:**
+- `qk = index_qk_proj @ x` → [q: n_i heads × d_i | k: one head × d_i]. q = rope(RMSNorm(q, q_layernorm), p).
+- Raw indexer keys are kept per token. A group is R = indexer_compress_ratio consecutive tokens. Group g is *complete* when p ≥ gR+R−1.
+- Compressed key of group g = rope(RMSNorm(mean of its R raw keys, k_layernorm), position gR).
+- Score(g) = Σ_heads relu(q_h · k_g) / √d_i.
+- Selected = the top min(budget/R, #complete) groups (ties go to the lower index), plus every token of the current incomplete group, which includes p itself.
+- With ≤ budget/R complete groups, this **equals full causal attention**. For 35B-A3B (budget 2048, R 4) that holds up to ~2 k tokens.
+
+## PLE (n-gram embedding, layers in ple_layer_ids, 1-based)
+
+Tensors are `ple.*`. n = ngram_size, hpn = heads_per_ngram.
+
+1. **Context:** shifted[s] = the token s back, if no EOS lies between it and the current token (exclusive of the current one); otherwise EOS. A segment restarts after an EOS. At the stream start, history is EOS.
+2. **Hash:** for each order m = 2..n, `mixed = (shifted[0]·mult[0]) xor (shifted[1]·mult[1]) xor …` up to m terms. Use **int64 wrapping multiply**, mult = `layer_multipliers`.
+3. **Ids:** for each head h, `id = floor_mod(mixed, vocab_sizes[hi]) + offsets[hi]`, where hi = (m−2)·hpn + h. The id indexes `ngram_embedding` (rows of dim ple_embed_dim / ((n−1)·hpn)). Concatenate the rows → e.
+4. **Key, value, gate:**
+   - key = RMSNorm_per_H(key_proj @ e, norm_key) → C×H.
+   - val = value_proj @ e (H).
+   - qn = RMSNorm_per_H(hyper, norm_query).
+   - gate_c = signed_sqrt(Σ key_c·qn_c / √H), where signed_sqrt(x) = sign(x)·sqrt(max(|x|, 1e-6)).
+5. gv = sigmoid(gate_c)·val per stream (C·H). gvn = RMSNorm_per_H(gv, norm_conv).
+6. **Dilated causal depthwise conv** over gvn, kernel `ple_conv_kernel_size`, **dilation n**: `conv[t] = Σ_j w[c,0,j]·gvn[t−(K−1−j)·n]`.
+7. Output: `gv + silu(conv)`. State = the last (K−1)·n gvn vectors and the last n−1 token ids.
+
+## MoE
+
+- **Router:** `softmax(gate @ x)`. Take the top-k by probability; renormalise when norm_topk_prob.
+- **Experts:** `gate_up_proj[e]` is (2I, H) = [gate | up]. Each expert computes `down_proj[e] @ (silu(gate)·up)`.
+- **Shared expert:** a dense SwiGLU (gate/up/down_proj), scaled by `sigmoid(shared_expert_gate @ x)`.
+- **Output:** Σ wₑ·expertₑ + shared.
+
+## Per-token state the engine must keep
+
+| Layer kind | State | Size per layer (35B-A3B) |
+|---|---|---|
+| DeltaNet | conv history (K−1)×(2·nk·dk + nv·dv) + S nv×dk×dv | 3×8192 + 32×128×128 floats ≈ 2.2 MB f32 — **constant in context** |
+| QSA | K, V per token (nkv×D each) + raw indexer key (d_i) | (2·2·256 + 128) × 4 B ≈ 4.6 KB per token |
+| PLE | last n−1 ids + (K−1)·n gvn vectors (C·H) | tiny |
+
+At 1 M context, only the 10 QSA layers grow: ≈ 46 GB f32 KV, so contexts on the 16 GB box stay modest. 30 of 40 layers carry constant state.
+
+## Not used / ignored
+
+`mtp.*`, `model.visual.*`, the `mrope_section` vision axes, router aux loss.
+
+## Tiny model knobs (make_tiny.py)
+
+| Knob | Value |
+|---|---|
+| Layers | 8, as [GDN, GDN, GDN, QSA] × 2 |
+| Width / vocab | H = 64, vocab 512 |
+| Experts | 8 experts, top-3, plus shared |
+| Hyper-connections | C = 4, rank 24 |
+| PLE | layer 2 (1-based), n = 3, hpn = 2 |
+| Indexer | budget **8** = 2 groups of 4, so sparse selection is active from token 12 on |
+| Prompt | contains an EOS at index 11 |
+
+Weights are random bf16-representable values. Zeros/ones would hide norm and gate bugs.
