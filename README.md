@@ -173,6 +173,9 @@ layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
   then 0 and auto + 1 for gpt-oss, 1 for Qwen3-MoE), against no VRAM tiers (mode cpu) as the baseline; the same
   identical-greedy-text rule. The VRAM expert tier is not bit-identical to the CPU (gpt-oss-20b: logits relL2 3.1e-7),
   so a candidate whose text differs is rejected, not hidden. The Models tab log has a Clear button next to Stop.
+  Measured (gpt-oss-20b mxf2, `cube_plan.bat`): output layer + 309 experts (4.0 GB) in VRAM 5.54 tok/s; prefetch 0 / 3
+  5.57 / 5.59 (within the 1.7% noise); output layer on the CPU (371 experts, 4.8 GB in VRAM) 4.01; no VRAM tiers 2.41
+  (one prompt, stopped early). Every reply identical. The defaults were already the fastest: +130% over CPU only.
 
 ### Saved prompt cache
 

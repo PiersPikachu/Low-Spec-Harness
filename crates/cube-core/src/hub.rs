@@ -696,14 +696,27 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
     let mut out = json!({"date": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), "settings": b["settings"], "tok_s": b["tok_s"], "results": results});
     if plan_mode {
         // the baseline (no layers held) for the record: what the plan gains on this machine
-        let base = results.iter().find(|r| Some(&r["settings"]) == base_settings.as_ref() && r["sane"] == true).and_then(|r| r["tok_s"].as_f64());
+        // A baseline far slower than the best is stopped after one prompt ("stopped early: slower"), so it has no mean:
+        // take its measured runs then (each one a real, gated reply set), and say so. A rejected run never counts.
+        let base_runs: Vec<f64> = results
+            .iter()
+            .find(|r| Some(&r["settings"]) == base_settings.as_ref())
+            .and_then(|r| r["detail"].as_array())
+            .map(|d| d.iter().filter(|x| x["sane"] == true && x["tok_s"].as_f64().map_or(false, |t| t > 0.0)).filter_map(|x| x["tok_s"].as_f64()).collect())
+            .unwrap_or_default();
+        let base = (!base_runs.is_empty()).then(|| (base_runs.iter().sum::<f64>() / base_runs.len() as f64 * 1000.0).round() / 1000.0);
+        let base_note = match base_runs.len() {
+            0 => "baseline not measured".to_string(),
+            1 => "baseline: 1 run (stopped early: slower)".to_string(),
+            k => format!("baseline: mean of {k} runs"),
+        };
         // (the baseline keeps the Config depth k, so the gain counts both the held layers and the depth)
         let how = b["detail"].as_array().and_then(|d| d.first()).and_then(|d| d["how"].as_str()).unwrap_or("").to_string();
         out["plan"] = json!({"kind": "memory plan (weights unchanged, lossless)", "how": how, "baseline_tok_s": base,
-                             "baseline": base_settings, "gain_pct": base.filter(|&x| x > 0.0).map(|x| ((b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0) * 1000.0).round() / 10.0)});
+                             "baseline": base_settings, "baseline_note": base_note, "gain_pct": base.filter(|&x| x > 0.0).map(|x| ((b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0) * 1000.0).round() / 10.0)});
         if let Some(x) = base {
             let bs = base_settings.as_ref().map(|v| v.to_string()).unwrap_or_default();
-            log(format!("  memory plan: {} tok/s vs {x} tok/s for the baseline {bs} ({:+.1}%)", b["tok_s"], 100.0 * (b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0)));
+            log(format!("  memory plan: {} tok/s vs {x} tok/s for the baseline {bs} ({:+.1}%; {base_note})", b["tok_s"], 100.0 * (b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0)));
         }
         log(format!("  plan: {how}"));
     }
