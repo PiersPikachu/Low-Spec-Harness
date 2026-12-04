@@ -182,6 +182,18 @@ DERIVABLE and counted it in the totals. A bundle that differs from a fresh build
 (xz dictionary, members added or removed, text or lineage changed, both sizes). S1 (`ccs_v1_min`) on another
 writer's file is reported as not applicable, not as a failed trial: Hermes' writer would re-pad its layers.
 
+`cube_bundle.py` refuses a folder with no cube file it can bundle (it used to write an empty `_bundle.cvb`, 292 B, 0
+members) and a first bundle that would not save bytes. `cube_translate.py` accepts `--compat any` (the Optimizer tab's
+default; same readers as `cte`); the tab reported its argparse error (exit 2) as "refused by policy" - an argument
+error now shows as an error.
+
+`cube_bundle.py` refuses a folder with no cube file it can bundle (it used to write an empty `_bundle.cvb`, 292 B, 0
+members) and a first bundle that would not save bytes. `cube_translate.py` accepts `--compat any` (the Optimizer tab's
+default; same readers as `cte`); the tab reported its argparse error (exit 2) as "refused by policy" - an argument
+error now shows as an error. In the tab's S5 table every folder has **remove** buttons: *unbundle ...* (BUNDLED: every
+stub back to its original file, sha256-checked, `_bundle.cvb` moved to the backups; works on an empty bundle too) and
+*hide* (takes the folder off the list, files untouched; Config `optimizer_s5_hidden`, 'show hidden' clears it).
+
 A file a fresh build would add to an existing bundle counts as a new member whatever its own status. The first
 case: `cubes\polykv_shared_pool.skill` (a DUPLICATE of the `compressed_skills` copy, quarantined before) makes the
 `cubes` bundle 45,012 -> 46,399 B while its own 27,694 B become a stub. Stubs for another writer's files need the

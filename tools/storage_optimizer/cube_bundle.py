@@ -338,6 +338,10 @@ def main():
 
     bundle, stubs, skipped = build(folder)
     new = [q for q in stubs if not is_stub(q)]
+    if not stubs:
+        for fn, why in skipped:
+            print(f'  skip {fn}: {why}')
+        env.refuse(f'no cube file in {folder} can be bundled ({len(skipped)} skipped): an empty bundle saves nothing')
     if has_bundle:
         bpath = os.path.join(folder, BUNDLE_NAME)
         print(f'rebundle: {len(stubs) - len(new)} existing members + {len(new)} new files')
@@ -361,6 +365,8 @@ def main():
         print(f'  skip {fn}: {why}')
     print(f'members: {len(stubs)}   gates pass: {ok}/{len(stubs)}   skipped: {len(skipped)}')
     print(f'bytes: {before:,} -> {after:,}  (bundle {len(bundle):,} + stubs {after - len(bundle):,})')
+    if after >= before and not has_bundle:
+        env.refuse(f'a bundle would not save bytes here ({before:,} -> {after:,} B)')
     if args.apply:
         if ok != len(stubs):
             print('GATE_FAIL: not every member passed its gates (all-or-nothing for a bundle).')

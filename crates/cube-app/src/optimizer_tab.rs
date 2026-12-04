@@ -252,13 +252,20 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
             ));
             let counts: Vec<String> = p.status_counts.iter().map(|(k, v)| format!("{k} {v}")).collect();
             ui.label(RichText::new(counts.join("   ")).color(DIM).small());
-            if !p.collection.is_empty() {
-                egui::Grid::new("optcol").num_columns(6).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
-                    for x in ["", "state", "members", "now", "bundled", "folder / next"] {
+            // S5 folders the user removed from this list (Config optimizer_s5_hidden): not shown, never offered here
+            let hidden: Vec<String> = match a.cfg.get("optimizer_s5_hidden") {
+                J::Array(x) => x.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                _ => Vec::new(),
+            };
+            let same = |x: &str, y: &str| x.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(y.trim_end_matches(['\\', '/']));
+            let shown: Vec<_> = p.collection.iter().filter(|f| !hidden.iter().any(|h| same(h, &f.folder))).collect();
+            if !shown.is_empty() {
+                egui::Grid::new("optcol").num_columns(7).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
+                    for x in ["", "state", "members", "now", "bundled", "folder / next", "remove"] {
                         ui.label(RichText::new(x).color(DIM).small());
                     }
                     ui.end_row();
-                    for f in &p.collection {
+                    for f in shown {
                         let pick = ui.add_enabled(!a.t.opt.busy, egui::Button::new("use").small()).on_hover_text("Bundle buttons act on this folder");
                         if pick.clicked() {
                             a.t.opt.folder = f.folder.clone();
@@ -269,7 +276,38 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
                         ui.label(human_bytes(f.now_bytes));
                         ui.label(human_bytes(f.s5_bytes));
                         ui.label(format!("{}\n{}", f.folder, f.action));
+                        ui.horizontal(|ui| {
+                            if f.state == "BUNDLED"
+                                && ui.add_enabled(!a.t.opt.busy, egui::Button::new("unbundle ...").small())
+                                    .on_hover_text("Remove the bundle: every stub back to its original file (sha256-checked), _bundle.cvb moved to the backups")
+                                    .clicked()
+                            {
+                                ask(a, Action::BundleRevert(PathBuf::from(&f.folder)));
+                            }
+                            if ui.add_enabled(!a.t.opt.busy, egui::Button::new("hide").small())
+                                .on_hover_text("Take this folder off the S5 list (files untouched). 'show hidden' below brings it back.")
+                                .clicked()
+                            {
+                                let mut v: Vec<J> = hidden.iter().map(|h| json!(h)).collect();
+                                v.push(json!(f.folder));
+                                a.cfg.set("optimizer_s5_hidden", J::Array(v));
+                                a.save_cfg();
+                                if same(&a.t.opt.folder, &f.folder) {
+                                    a.t.opt.folder.clear();
+                                }
+                            }
+                        });
                         ui.end_row();
+                    }
+                });
+            }
+            if !hidden.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} S5 folder(s) hidden", hidden.len())).color(DIM).small())
+                        .on_hover_text(hidden.join("\n"));
+                    if ui.small_button("show hidden").clicked() {
+                        a.cfg.set("optimizer_s5_hidden", J::Array(Vec::new()));
+                        a.save_cfg();
                     }
                 });
             }

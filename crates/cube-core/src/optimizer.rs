@@ -248,12 +248,13 @@ pub fn run(p: &Paths, o: &OptConfig, a: &Action, log: &mut dyn FnMut(String)) ->
         }
     }
     let st = ch.wait()?;
-    if let Some(e) = err.and_then(|h| h.join().ok()).filter(|e| !e.trim().is_empty()) {
-        for l in e.lines() {
-            out_line(format!("! {l}"), log);
-        }
+    let etext = err.and_then(|h| h.join().ok()).unwrap_or_default();
+    for l in etext.lines().filter(|_| !etext.trim().is_empty()) {
+        out_line(format!("! {l}"), log);
     }
-    let oc = Outcome::from_code(st.code());
+    // argparse exits 2 on bad arguments, the same code as "refused by policy": that is an error, not a refusal
+    let bad_args = st.code() == Some(2) && etext.contains("error: argument");
+    let oc = if bad_args { Outcome::Error(2) } else { Outcome::from_code(st.code()) };
     out_line(format!("= {}: {}", a.label(), oc.text()), log);
     Ok((oc, all))
 }

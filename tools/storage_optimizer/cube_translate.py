@@ -323,7 +323,7 @@ def apply(r, root):
     r['backup'] = bpath
 
 
-COMPAT_ALLOWS = {'hermes': {'hermes'}, 'cte': {'hermes', 'cte'}}
+COMPAT_ALLOWS = {'hermes': {'hermes'}, 'cte': {'hermes', 'cte'}, 'any': {'hermes', 'cte'}}   # any = the planner's 'any readers'
 
 
 def main():
