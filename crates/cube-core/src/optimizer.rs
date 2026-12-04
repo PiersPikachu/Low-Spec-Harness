@@ -128,9 +128,9 @@ impl Action {
         match self {
             Action::Status => "status".into(),
             Action::Plan => "plan".into(),
-            Action::MigrateDry => "migrate S1 (dry run)".into(),
-            Action::MigrateApply => "migrate S1".into(),
-            Action::MigrateRevert => "revert to originals".into(),
+            Action::MigrateDry => "minify skill cubes (dry run)".into(),
+            Action::MigrateApply => "minify skill cubes".into(),
+            Action::MigrateRevert => "un-minify skill cubes".into(),
             Action::BundleDry(d) => format!("bundle {} (dry run)", d.display()),
             Action::BundleApply(d) => format!("bundle {}", d.display()),
             Action::BundleRevert(d) => format!("unbundle {}", d.display()),

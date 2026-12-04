@@ -10,6 +10,42 @@ use std::path::PathBuf;
 
 const MAX_LOG: usize = 200_000;
 
+/// The plain-language description shown under "What it does with your .skill files".
+const ABOUT: &[(&str, &str)] = &[
+    ("What a .skill file is",
+     "A cube file: text (notes, knowledge, conversation context) stored as layers of numbers, each layer with a hash so a \
+      reader can prove it got the text back unchanged. Hermes writes them (cube-context-store), cube_text_encoder writes \
+      them, other tools (cube-local-agent) write their own variants. Stored that way a file is many times the size of its \
+      text (polykv_shared_pool.skill: 2,736 characters in 27,694 bytes)."),
+    ("1. Check (plan, audit, tests)",
+     "Plan reads every .skill file under the scan folders and tries each smaller form in a temporary folder, without \
+      touching your files. Each file gets a label: PLAN (can shrink), AT_FLOOR (already smallest), DUPLICATE (an exact \
+      copy of another file), DERIVABLE (can be rebuilt from another file), BUNDLED (already a stub in a bundle), \
+      QUARANTINE (cannot be read safely, left alone). Audit re-checks every file already changed against the change log. \
+      Tests run the regression suites on temporary copies of the original files."),
+    ("2. Minified skill cubes (S1)",
+     "Rewrites a Hermes .skill file without whitespace and without duplicate snapshots. Same layers, same hashes; Hermes \
+      reads it as before. The plan shows the saving for each file."),
+    ("3. Skills bundled folder (S5)",
+     "Puts the text of every .skill file in one folder into a single compressed _bundle.cvb in that folder. Each .skill \
+      file is replaced by a ~270-byte stub that says where its text is in the bundle and how to rebuild every layer and \
+      hash; the Hermes reader follows it. A folder of 44 files: 84 KB -> 57 KB, and the bundle compresses the text across \
+      files. A new .skill file added later is folded in by Apply again (rebundle)."),
+    ("The rules every step follows",
+     "Before a file is replaced, three checks must pass: the text decoded from the new form equals the original's; the \
+      real Hermes reader loads the new form with every layer's hash valid; and the original file can be rebuilt from the \
+      new form byte for byte. A bundle is all-or-nothing: if one file fails, nothing is written. The original is copied \
+      to the backups first, the replacement is atomic, and the change log (translate_manifest.jsonl) records both \
+      hashes. Revert restores the exact original bytes."),
+    ("What it never does",
+     "It never changes text, never deletes a file you did not ask it to remove, never touches files outside the scan \
+      folders, and never installs anything into Hermes. Files written by other tools whose stubs this Hermes reader \
+      cannot follow are refused (the plan says GATE WILL REFUSE)."),
+    ("Where things are",
+     "Scripts: tools\\storage_optimizer. Plans, backups and the change log: the state folder in Settings. Log: \
+      data\\logs\\optimizer_log.txt. Your own bundles can live in data\\skill_cubes (New folder in harness)."),
+];
+
 #[derive(Default)]
 pub struct OptState {
     pub busy: bool,
@@ -22,6 +58,8 @@ pub struct OptState {
     pub opened: bool,
     /// folder the bundle buttons act on
     pub folder: String,
+    /// actions still to run after the current one ("Check" = plan, audit, tests)
+    pub queue: std::collections::VecDeque<Action>,
 }
 
 /// Background results for this tab (sent through the window's job channel).
@@ -57,7 +95,10 @@ pub fn on_job(a: &mut App, j: OptJob) {
             a.t.opt.busy = false;
             a.t.opt.running.clear();
             a.status = msg;
-            refresh(a);
+            match a.t.opt.queue.pop_front() {
+                Some(next) => start(a, next),
+                None => refresh(a),
+            }
         }
     }
 }
@@ -111,8 +152,8 @@ fn start(a: &mut App, act: Action) {
 /// Ask before anything that writes cube files.
 fn ask(a: &mut App, act: Action) {
     let text = match &act {
-        Action::MigrateApply => "Migrate every Hermes cube that passes its gates to S1 (minified, duplicate snapshots dropped)?\n\nEach file is gated on the real Hermes reader and an exact inverse, backed up, then replaced atomically. Revert restores the original bytes.".to_string(),
-        Action::MigrateRevert => "Restore every migrated cube to its original bytes (sha256-checked)?".to_string(),
+        Action::MigrateApply => "Minify every Hermes .skill file that passes its gates (whitespace and duplicate snapshots dropped)?\n\nEach file is gated on the real Hermes reader and an exact inverse, backed up, then replaced atomically. Revert restores the original bytes.".to_string(),
+        Action::MigrateRevert => "Restore every minified .skill file to its original bytes (sha256-checked)?".to_string(),
         Action::BundleApply(d) => format!("Bundle the cubes in\n{}\n\ninto one _bundle.cvb with a small stub at every path (or rebundle new cubes into it)?\n\nAll members must pass their gates or nothing is written. Revert restores the original files.", d.display()),
         Action::BundleRevert(d) => format!("Unbundle\n{}\n\nevery stub back to its original v1 file (sha256-checked); the bundle is moved to the backups?", d.display()),
         _ => return start(a, act),
@@ -261,7 +302,7 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
             let shown: Vec<_> = p.collection.iter().filter(|f| !hidden.iter().any(|h| same(h, &f.folder))).collect();
             if !shown.is_empty() {
                 egui::Grid::new("optcol").num_columns(7).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
-                    for x in ["", "state", "members", "now", "bundled", "folder / next", "remove"] {
+                    for x in ["", "state", "files", "now", "bundled", "folder / next", "remove"] {
                         ui.label(RichText::new(x).color(DIM).small());
                     }
                     ui.end_row();
@@ -285,7 +326,7 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
                                 ask(a, Action::BundleRevert(PathBuf::from(&f.folder)));
                             }
                             if ui.add_enabled(!a.t.opt.busy, egui::Button::new("hide").small())
-                                .on_hover_text("Take this folder off the S5 list (files untouched). 'show hidden' below brings it back.")
+                                .on_hover_text("Take this folder off the bundled-folders list (files untouched). 'show hidden' below brings it back.")
                                 .clicked()
                             {
                                 let mut v: Vec<J> = hidden.iter().map(|h| json!(h)).collect();
@@ -303,7 +344,7 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
             }
             if !hidden.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} S5 folder(s) hidden", hidden.len())).color(DIM).small())
+                    ui.label(RichText::new(format!("{} bundled folder(s) hidden", hidden.len())).color(DIM).small())
                         .on_hover_text(hidden.join("\n"));
                     if ui.small_button("show hidden").clicked() {
                         a.cfg.set("optimizer_s5_hidden", J::Array(Vec::new()));
@@ -341,46 +382,108 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
         if ui.add_enabled(ready && !a.t.opt.status_busy, egui::Button::new("Refresh status")).clicked() {
             refresh(a);
         }
-        if ui.add_enabled(idle, egui::Button::new(RichText::new("Plan").color(ACCENT))).on_hover_text("Read-only: trial-encodes every candidate step for every cube and folder, writes optimizer_plan.json").clicked() {
+        let check = ui
+            .add_enabled(idle, egui::Button::new(RichText::new("Check").color(ACCENT)))
+            .on_hover_text(
+                "Plan + audit + tests, one after the other (all read-only on your cubes, ~1 min):\n\
+                 plan: trial-encode every possible step for every .skill file and folder, write optimizer_plan.json\n\
+                 audit: re-verify every file already changed against the change log\n\
+                 tests: the regression suites on temporary copies of the original cubes",
+            );
+        if check.clicked() {
+            a.t.opt.queue.clear();
+            a.t.opt.queue.push_back(Action::Audit);
+            if cfg!(windows) {
+                a.t.opt.queue.push_back(Action::Tests);
+            }
             start(a, Action::Plan);
         }
-        if ui.add_enabled(idle, egui::Button::new("Audit")).on_hover_text("Re-verify every migrated cube against the manifest (read-only)").clicked() {
-            start(a, Action::Audit);
-        }
-        if ui.add_enabled(idle && cfg!(windows), egui::Button::new("Run tests")).on_hover_text("All regression suites on temp copies of the original cubes (run_tests.bat, ~30 s)").clicked() {
-            start(a, Action::Tests);
+        if !a.t.opt.queue.is_empty() {
+            ui.label(RichText::new(format!("then: {}", a.t.opt.queue.iter().map(|x| x.label()).collect::<Vec<_>>().join(", "))).color(DIM).small());
         }
     });
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label("S1 minified cubes:");
-        if ui.add_enabled(idle, egui::Button::new("S1 dry run")).on_hover_text("Minify + drop duplicate snapshots in every scanned cube (read-only)").clicked() {
+        ui.label(RichText::new("Minified skill cubes").strong()).on_hover_text(
+            "Every Hermes .skill file that passes its gates is rewritten without whitespace and without duplicate \
+             snapshots (step S1). Hermes reads it unchanged; nothing else about the file changes.",
+        );
+        if ui.add_enabled(idle, egui::Button::new("Dry run")).on_hover_text("Show what would change and how many bytes it saves (writes nothing)").clicked() {
             start(a, Action::MigrateDry);
         }
-        if ui.add_enabled(idle, egui::Button::new("S1 apply ...")).clicked() {
+        if ui.add_enabled(idle, egui::Button::new("Apply ...")).on_hover_text("Back up, gate and replace every file that passes").clicked() {
             ask(a, Action::MigrateApply);
         }
-        if ui.add_enabled(idle, egui::Button::new("S1 revert ...")).clicked() {
+        if ui.add_enabled(idle, egui::Button::new("Revert ...")).on_hover_text("Every minified file back to its original bytes").clicked() {
             ask(a, Action::MigrateRevert);
         }
     });
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label("S5 bundle folder:");
-        ui.add(egui::TextEdit::singleline(&mut a.t.opt.folder).hint_text("pick 'use' in the table, or type a folder").desired_width(f32::INFINITY));
+        ui.label(RichText::new("Skills bundled folder").strong()).on_hover_text(
+            "All .skill files of one folder go into one compressed _bundle.cvb in that folder; each file becomes a small \
+             stub (~270 B) that the Hermes reader follows into the bundle (step S5).",
+        );
+        if ui.add_enabled(!a.t.opt.busy, egui::Button::new("Browse ...")).on_hover_text("Pick the folder in the file explorer").clicked() {
+            let mut d = rfd::FileDialog::new().set_title("Folder of .skill files to bundle");
+            if !a.t.opt.folder.trim().is_empty() {
+                d = d.set_directory(a.t.opt.folder.trim());
+            }
+            if let Some(f) = d.pick_folder() {
+                a.t.opt.folder = f.display().to_string();
+            }
+        }
+        if ui.add_enabled(!a.t.opt.busy, egui::Button::new("New folder in harness ...")).on_hover_text(
+            "Create data\\skill_cubes\\<name> inside the harness for your own bundled .skill files and select it",
+        ).clicked() {
+            let base = a.p.data.join("skill_cubes");
+            let name = chrono_stamp();
+            let d = base.join(format!("bundle_{name}"));
+            match std::fs::create_dir_all(&d) {
+                Ok(()) => {
+                    a.t.opt.folder = d.display().to_string();
+                    a.status = format!("created {}: add .skill files, then Dry run / Apply", d.display());
+                }
+                Err(e) => a.status = format!("could not create {}: {e}", d.display()),
+            }
+        }
     });
+    ui.add(egui::TextEdit::singleline(&mut a.t.opt.folder).hint_text("type a folder, click Browse, or 'use' a row in the table").desired_width(f32::INFINITY));
     let folder = PathBuf::from(a.t.opt.folder.trim());
     let o = cfg(a);
     let target = if a.t.opt.folder.trim().is_empty() { Err("no folder".to_string()) } else { opt::bundle_target_ok(&o, &folder) };
     ui.horizontal_wrapped(|ui| {
         let ok = idle && target.is_ok();
-        if ui.add_enabled(ok, egui::Button::new("Bundle dry run")).on_disabled_hover_text("pick 'use' on a folder in the table first").clicked() {
+        if ui.add_enabled(ok, egui::Button::new("Dry run")).on_hover_text("Build the bundle in memory and run every gate (writes nothing)")
+            .on_disabled_hover_text("choose a folder first").clicked()
+        {
             start(a, Action::BundleDry(folder.clone()));
         }
-        let why = if !reads_s5 { "the installed Hermes reader cannot read bundle stubs" } else { "bundle (or rebundle new cubes) after every gate passes" };
-        if ui.add_enabled(ok && reads_s5, egui::Button::new("Bundle apply ...")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
+        let why = if !reads_s5 { "the installed Hermes reader cannot read bundle stubs" } else { "bundle (or rebundle new files) after every gate passes" };
+        if ui.add_enabled(ok && reads_s5, egui::Button::new("Apply ...")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
             ask(a, Action::BundleApply(folder.clone()));
         }
-        if ui.add_enabled(ok, egui::Button::new("Bundle revert ...")).clicked() {
+        if ui.add_enabled(ok, egui::Button::new("Revert ...")).on_hover_text("Every stub back to its original file; the bundle moves to the backups").clicked() {
             ask(a, Action::BundleRevert(folder.clone()));
+        }
+        if ui.add_enabled(target.is_ok() && !a.t.opt.busy, egui::Button::new("Add .skill files ...")).on_hover_text(
+            "Copy .skill files into this folder (the originals stay where they are; a name already there is skipped)",
+        ).clicked() {
+            if let Some(fs) = rfd::FileDialog::new().set_title("Copy .skill files into the bundle folder").add_filter("cube", &["skill"]).pick_files() {
+                let (mut n, mut skip) = (0, 0);
+                for f in fs {
+                    let dst = folder.join(f.file_name().unwrap_or_default());
+                    if dst.exists() {
+                        skip += 1;
+                    } else if std::fs::copy(&f, &dst).is_ok() {
+                        n += 1;
+                    }
+                }
+                a.status = format!("copied {n} .skill file(s) into {}{}", folder.display(), if skip > 0 { format!(", {skip} skipped (name exists)") } else { String::new() });
+            }
+        }
+        if ui.add_enabled(folder.is_dir(), egui::Button::new("Open folder")).clicked() {
+            let _ = open::that_detached(&folder);
         }
         if let Err(e) = &target {
             if !a.t.opt.folder.trim().is_empty() {
@@ -388,6 +491,23 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
             }
         }
     });
+}
+
+fn chrono_stamp() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // UTC yyyymmdd_hhmmss without a date crate
+    let (days, rem) = (s / 86400, s % 86400);
+    let (h, mi, se) = (rem / 3600, rem % 3600 / 60, rem % 60);
+    let z = days as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}{m:02}{d:02}_{h:02}{mi:02}{se:02}")
 }
 
 /// Model cubes: the memory plan for the selected model vault (weights unchanged). Runs the tuner, which for a dense model
@@ -446,9 +566,16 @@ pub fn optimizer(a: &mut App, ctx: &egui::Context) {
         ScrollArea::vertical().id_salt("optscroll").show(ui, |ui| {
             head(ui, "Storage optimizer");
             ui.label(RichText::new(
-                "Steps cube files down the storage ladder (S1 minified, S4 compact, S5 one bundle per folder) without losing a byte: \
-                 every step is gated on the real Hermes reader and an exact inverse, backed up, and reversible.",
-            ).color(DIM).small());
+                "Makes your .skill cube files (Hermes context stores, cube_text_encoder cubes, other cube writers) smaller on disk \
+                 without changing a single character of what they hold.",
+            ).color(DIM));
+            egui::CollapsingHeader::new("What it does with your .skill files").id_salt("optabout").default_open(false).show(ui, |ui| {
+                for (t, d) in ABOUT {
+                    ui.label(RichText::new(*t).strong());
+                    ui.label(RichText::new(*d).color(DIM).small());
+                    ui.add_space(3.0);
+                }
+            });
             let mut on = a.cfg.bool("optimizer_enabled");
             if ui.checkbox(&mut on, RichText::new("Enabled").strong()).changed() {
                 a.cfg.set("optimizer_enabled", json!(on));
