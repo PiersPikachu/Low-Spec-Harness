@@ -63,7 +63,7 @@ struct KvLayer {
 }
 
 /// Row-by-row access to the embedding without loading it (one row is read per token).
-struct Embed {
+pub(crate) struct Embed {
     /// Some((bits, absolute offset of the QNT1 blob)): the embedding is a size-level matrix
     quant: Option<(u32, u64)>,
     codec: Codec,
@@ -1128,7 +1128,7 @@ fn add_bias(y: &mut [f32], n: usize, d: usize, b: Option<&[f32]>) {
 }
 
 impl Embed {
-    fn open(v: &Vault, m: &ModelMeta) -> Result<Embed> {
+    pub(crate) fn open(v: &Vault, m: &ModelMeta) -> Result<Embed> {
         let s = *v.stream(m.embed_stream);
         let mut h8 = [0u8; 16];
         v.read_at(s.off, &mut h8)?;
@@ -1182,7 +1182,7 @@ impl Embed {
         }
     }
 
-    fn row(&self, v: &Vault, tok: usize, out: &mut [f32]) -> Result<()> {
+    pub(crate) fn row(&self, v: &Vault, tok: usize, out: &mut [f32]) -> Result<()> {
         if tok >= self.rows {
             bail!("token id {tok} out of range ({} rows)", self.rows);
         }

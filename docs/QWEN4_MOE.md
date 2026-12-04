@@ -131,6 +131,27 @@ Released Qwen4-35B-A3B, from the hub index and safetensors headers:
 - **Layer types:** `layer_types` says `full_attention`; transformers maps that to `indexed_attention`.
 - **Tokens:** `bos = eos = 248044` in the text config.
 
+## Engine (`crates/cube-engine/src/qwen4.rs`, CPU)
+
+`Qwen4Engine` implements the same `Backend` as the other engines, so `cube serve`, the chat session and GEN/LOGITS/SETPOS all work with it.
+- **Weights:** layer streams go through `StreamStore` (pinning, read-ahead). Experts go through the RAM `ExpertCache`, in the Qwen3-MoE expert layout.
+- **n-gram rows:** read block by block; the table stream headers are kept in RAM.
+- **Batching:** a prompt runs as one weight pass per chunk. The DeltaNet recurrence and attention go token by token inside the pass.
+- **Rollback:** DeltaNet and PLE state is constant-size, so moving the position back (SETPOS, or a chat turn that edits earlier text) restores the newest snapshot at or before the target. Snapshots are taken after each multi-token forward; 4 are kept. The tokens after the snapshot are then run again.
+- **Not yet:** GPU tiers, weight patches, speculative decoding, prompt-cache files.
+
+Parity: `tools/qwen4/parity.py` against the fixture's transformers golden (`scripts\checks\qwen4_check.bat` on Windows).
+
+| Check | Worst logits relL2 |
+|---|---|
+| Prompt in one pass | 3.2e-6 |
+| Prompt token by token | 9.0e-6 |
+| 24 decode steps | 6.8e-6 |
+| After SETPOS back into the continuation | 4.4e-6 |
+
+- **Greedy:** 24/24 tokens identical. The same holds with rans4, with `--batch 5`, and with streamed weights plus a 3-slot expert cache (241 misses, 0 hits: the experts really were re-read).
+- **Negative controls:** PLE skipped, or full attention in place of QSA selection, gives relL2 0.8–1.5 and 0/24 greedy: **FAIL**.
+
 ## Not used / ignored
 
 `mtp.*`, `model.visual.*`, the `mrope_section` vision axes, router aux loss.

@@ -22,3 +22,6 @@ tools/storage_optimizer/*_log.txt
 *.bin
 /._Cubes/
 /.venv/
+
+# test fixtures that are part of the repo (tiny random models, a few MB)
+!tools/qwen4/fixture/*.safetensors

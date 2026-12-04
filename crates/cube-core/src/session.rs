@@ -821,6 +821,12 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         None => how_cpu.to_string(),
     };
     let how_cpu = how_cpu.as_str();
+    if vault.meta().arch == cube_vault::meta::Arch::Qwen4Moe {
+        anyhow::ensure!(pt.is_none(), "weight patches are not supported for Qwen4-MoE yet");
+        anyhow::ensure!(mode != "gpu" && mode != "split", "Qwen4-MoE runs on the CPU engine for now (mode auto or cpu)");
+        let e = cube_engine::Qwen4Engine::open(vault, o)?;
+        return Ok((Box::new(e), format!("{how_cpu}; Qwen4-MoE CPU engine")));
+    }
     let gpu = if mode == "cpu" { None } else { cube_gpu::gpu() };
     let free = cube_gpu::vram().map_or(0u64, |v| v.0 as u64);
     // size-level vaults have no GPU kernels yet (P4): they run on the CPU

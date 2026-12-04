@@ -737,7 +737,11 @@ fn serve(a: &[String]) -> Result<()> {
     let (gpu_all, gpu_layers) = (a.iter().any(|x| x == "--gpu"), a.iter().position(|x| x == "--gpu-layers").and_then(|i| a.get(i + 1)).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0));
     let moe = v.meta().moe.is_some();
     let pt = cli_patches(a, v.meta())?;
-    let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if gpu_all && !moe {
+    let qwen4 = v.meta().arch == cube_vault::meta::Arch::Qwen4Moe;
+    let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if qwen4 {
+        anyhow::ensure!(pt.is_none() && !gpu_all && gpu_layers == 0, "Qwen4-MoE runs on the CPU engine (no patches or GPU modes yet)");
+        (Box::new(cube_engine::Qwen4Engine::open(v, o)?), None)
+    } else if gpu_all && !moe {
         let mut g = cube_gpu::GpuDense::open(&v, o.ctx, None)?;
         if let Some(p) = &pt {
             g.attach_patches(p)?;
