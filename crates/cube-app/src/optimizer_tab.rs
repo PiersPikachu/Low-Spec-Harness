@@ -130,6 +130,11 @@ fn start(a: &mut App, act: Action) {
     if a.t.opt.busy || !o.enabled {
         return;
     }
+    if matches!(act, Action::FolderMove(..) | Action::FolderDelete(_) | Action::FolderMerge(..) | Action::BundleApply(_) | Action::BundleRevert(_))
+        && !a.t.opt.queue.contains(&Action::Plan)
+    {
+        a.t.opt.queue.push_back(Action::Plan); // the table then shows the folders as they are now
+    }
     a.t.opt.busy = true;
     a.t.opt.running = act.label();
     let (p, tx) = (a.p.clone(), a.jtx.clone());
@@ -156,6 +161,23 @@ fn ask(a: &mut App, act: Action) {
         Action::MigrateRevert => "Restore every minified .skill file to its original bytes (sha256-checked)?".to_string(),
         Action::BundleApply(d) => format!("Bundle the cubes in\n{}\n\ninto one _bundle.cvb with a small stub at every path (or rebundle new cubes into it)?\n\nAll members must pass their gates or nothing is written. Revert restores the original files.", d.display()),
         Action::BundleRevert(d) => format!("Unbundle\n{}\n\nevery stub back to its original v1 file (sha256-checked); the bundle is moved to the backups?", d.display()),
+        Action::FolderMove(x, y) => format!(
+            "Move the whole folder\n{}\nto\n{}\n\n(stubs, _bundle.cvb and every other file). At the new place every stub must rebuild its exact original and the Hermes reader must load it, or it is moved back. The change log follows the files.\n\nAnything that looks for these files at the old path (Hermes' cube_knowledge_base, for one) will not find them there any more.",
+            x.display(), y.display()
+        ),
+        Action::FolderDelete(d) => format!(
+            "Delete\n{}\n\nThe whole folder is moved into the optimizer's backups (backup\\deleted\\<time>__<name>), so it can be recovered by moving it back. Hermes will no longer find these cubes at their old paths.",
+            d.display()
+        ),
+        Action::FolderMerge(x, y) => format!(
+            "Merge the .skill files of\n{}\ninto\n{}\nand bundle them there as one?\n\nChecked first in a temporary folder (no name in both folders, every gate passes), else nothing changes. The first folder's bundle is unbundled and its .skill files move; its other files stay.",
+            x.display(), y.display()
+        ),
+        Action::SkillsFromFolder(d, k) => format!(
+            "Write the text of every .skill file in\n{}\nas a harness skill in\n{}\n\n(one <name>.md each, author: storage-optimizer; in chat type /name to insert one). A skill of yours with the same name is never overwritten. The cubes are not changed.",
+            d.display(), k.display()
+        ),
+        Action::SkillsRemove(k) => format!("Remove every harness skill the optimizer wrote in\n{}\n\n(moved to the backups; your own skills stay)?", k.display()),
         _ => return start(a, act),
     };
     a.ask("Storage optimizer", &text, Confirm::Optimizer(act));
@@ -302,7 +324,7 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
             let shown: Vec<_> = p.collection.iter().filter(|f| !hidden.iter().any(|h| same(h, &f.folder))).collect();
             if !shown.is_empty() {
                 egui::Grid::new("optcol").num_columns(7).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
-                    for x in ["", "state", "files", "now", "bundled", "folder / next", "remove"] {
+                    for x in ["", "state", "files", "now", "bundled", "folder / next", "manage"] {
                         ui.label(RichText::new(x).color(DIM).small());
                     }
                     ui.end_row();
@@ -317,7 +339,26 @@ fn status_panel(a: &mut App, ui: &mut egui::Ui) {
                         ui.label(human_bytes(f.now_bytes));
                         ui.label(human_bytes(f.s5_bytes));
                         ui.label(format!("{}\n{}", f.folder, f.action));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let fp = PathBuf::from(&f.folder);
+                            let free = !a.t.opt.busy;
+                            if ui.add_enabled(free, egui::Button::new("move ...").small()).on_hover_text("Pick the folder to move it into (it keeps its name)").clicked() {
+                                if let Some(parent) = rfd::FileDialog::new().set_title("Move the folder into ...").pick_folder() {
+                                    let name = fp.file_name().map(|x| x.to_owned()).unwrap_or_default();
+                                    ask(a, Action::FolderMove(fp.clone(), parent.join(name)));
+                                }
+                            }
+                            if ui.add_enabled(free, egui::Button::new("merge into ...").small()).on_hover_text("Pick another folder of .skill files: this folder's cubes join its bundle").clicked() {
+                                if let Some(into) = rfd::FileDialog::new().set_title("Merge into which folder?").pick_folder() {
+                                    ask(a, Action::FolderMerge(fp.clone(), into));
+                                }
+                            }
+                            if ui.add_enabled(free, egui::Button::new("as skills ...").small()).on_hover_text("Each cube's text as a harness skill (data\\skills\\<name>.md), /name in chat").clicked() {
+                                ask(a, Action::SkillsFromFolder(fp.clone(), a.p.skills()));
+                            }
+                            if ui.add_enabled(free, egui::Button::new("delete ...").small()).on_hover_text("Move the whole folder into the optimizer's backups (recoverable)").clicked() {
+                                ask(a, Action::FolderDelete(fp.clone()));
+                            }
                             if f.state == "BUNDLED"
                                 && ui.add_enabled(!a.t.opt.busy, egui::Button::new("unbundle ...").small())
                                     .on_hover_text("Remove the bundle: every stub back to its original file (sha256-checked), _bundle.cvb moved to the backups")
@@ -485,10 +526,19 @@ fn actions(a: &mut App, ui: &mut egui::Ui, ready: bool) {
         if ui.add_enabled(folder.is_dir(), egui::Button::new("Open folder")).clicked() {
             let _ = open::that_detached(&folder);
         }
+        if ui.add_enabled(ok, egui::Button::new("As harness skills ...")).on_hover_text("Each cube's text as a harness skill (data\\skills\\<name>.md), /name in chat").clicked() {
+            ask(a, Action::SkillsFromFolder(folder.clone(), a.p.skills()));
+        }
         if let Err(e) = &target {
             if !a.t.opt.folder.trim().is_empty() {
                 ui.label(RichText::new(e).color(BAD).small());
             }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Move, merge, delete: the buttons on each row of the bundled-folders table above.").color(DIM).small());
+        if ui.add_enabled(idle, egui::Button::new("Remove cube skills ...").small()).on_hover_text("Remove every harness skill the optimizer wrote (your own stay)").clicked() {
+            ask(a, Action::SkillsRemove(a.p.skills()));
         }
     });
 }

@@ -77,6 +77,8 @@ def manifest_summary(errors):
                 latest[m['path']] = m
     except Exception as e:
         errors.append(f'manifest: {e}')
+    # a path whose folder was moved or deleted (bundle_folders.py) is history: its new path carries the record
+    latest = {k: m for k, m in latest.items() if m.get('to') not in ('moved', 'deleted')}
     out['paths'] = len(latest)
     for m in latest.values():
         out['latest_step'][m['to']] = out['latest_step'].get(m['to'], 0) + 1

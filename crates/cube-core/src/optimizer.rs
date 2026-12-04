@@ -117,6 +117,13 @@ pub enum Action {
     BundleDry(PathBuf),
     BundleApply(PathBuf),
     BundleRevert(PathBuf),
+    /// folders of .skill files (bundle_folders.py): move to (src, new path), delete into the backups, merge (src, into),
+    /// write each cube's text as a harness skill (folder, skills dir), remove the skills this wrote (skills dir)
+    FolderMove(PathBuf, PathBuf),
+    FolderDelete(PathBuf),
+    FolderMerge(PathBuf, PathBuf),
+    SkillsFromFolder(PathBuf, PathBuf),
+    SkillsRemove(PathBuf),
     /// audit every migrated cube against the manifest
     Audit,
     /// all regression suites on temp copies of the originals (Windows: run_tests.bat)
@@ -134,6 +141,11 @@ impl Action {
             Action::BundleDry(d) => format!("bundle {} (dry run)", d.display()),
             Action::BundleApply(d) => format!("bundle {}", d.display()),
             Action::BundleRevert(d) => format!("unbundle {}", d.display()),
+            Action::FolderMove(a, b) => format!("move {} to {}", a.display(), b.display()),
+            Action::FolderDelete(d) => format!("delete {} (into the backups)", d.display()),
+            Action::FolderMerge(a, b) => format!("merge {} into {}", a.display(), b.display()),
+            Action::SkillsFromFolder(d, _) => format!("harness skills from {}", d.display()),
+            Action::SkillsRemove(_) => "remove the optimizer's harness skills".into(),
             Action::Audit => "audit".into(),
             Action::Tests => "tests".into(),
         }
@@ -141,7 +153,18 @@ impl Action {
 
     /// Writes cube files (needs a confirmation in the UI).
     pub fn writes(&self) -> bool {
-        matches!(self, Action::MigrateApply | Action::MigrateRevert | Action::BundleApply(_) | Action::BundleRevert(_))
+        matches!(
+            self,
+            Action::MigrateApply
+                | Action::MigrateRevert
+                | Action::BundleApply(_)
+                | Action::BundleRevert(_)
+                | Action::FolderMove(..)
+                | Action::FolderDelete(_)
+                | Action::FolderMerge(..)
+                | Action::SkillsFromFolder(..)
+                | Action::SkillsRemove(_)
+        )
     }
 
     /// (program, args) relative to the scripts folder.
@@ -157,6 +180,11 @@ impl Action {
             Action::BundleDry(d) => py(&["cube_bundle.py", &d.display().to_string()]),
             Action::BundleApply(d) => py(&["cube_bundle.py", &d.display().to_string(), "--apply"]),
             Action::BundleRevert(d) => py(&["cube_bundle.py", &d.display().to_string(), "--revert"]),
+            Action::FolderMove(a, b) => py(&["bundle_folders.py", "move", &a.display().to_string(), "--to", &b.display().to_string(), "--apply"]),
+            Action::FolderDelete(d) => py(&["bundle_folders.py", "delete", &d.display().to_string(), "--apply"]),
+            Action::FolderMerge(a, b) => py(&["bundle_folders.py", "merge", &a.display().to_string(), "--into", &b.display().to_string(), "--apply"]),
+            Action::SkillsFromFolder(d, k) => py(&["bundle_folders.py", "skills", &d.display().to_string(), "--skills", &k.display().to_string(), "--apply"]),
+            Action::SkillsRemove(k) => py(&["bundle_folders.py", "unskills", "--skills", &k.display().to_string(), "--apply"]),
             Action::Audit => py(&["verify_applied.py"]),
             Action::Tests => ("cmd.exe".into(), vec!["/D".into(), "/C".into(), "run_tests.bat".into()]),
         }

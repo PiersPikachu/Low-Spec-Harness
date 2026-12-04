@@ -194,6 +194,16 @@ error now shows as an error. In the tab's S5 table every folder has **remove** b
 stub back to its original file, sha256-checked, `_bundle.cvb` moved to the backups; works on an empty bundle too) and
 *hide* (takes the folder off the list, files untouched; Config `optimizer_s5_hidden`, 'show hidden' clears it).
 
+Folders of .skill files (`bundle_folders.py`, buttons on each row of the tab's bundled-folders table): **move**
+(the whole folder; at the new place every stub must rebuild its exact original and Hermes must load it, else it is
+moved back), **merge into** another folder (checked in a temp folder first: no name in both, every gate passes; then
+the first folder is unbundled, its cubes move, the target is bundled again), **delete** (the folder moves into
+`backup\deleted\<time>__<name>`: recoverable), **as skills** (each cube's text as a harness skill
+`data\skills\<name>.md`, author `storage-optimizer`, never over a skill of yours; *Remove cube skills* takes them
+out again). The change log follows: an old path gets a `moved` / `deleted` record pointing at where it went, the new
+path its latest record, and the audit follows each chain to where it ends. `test_folders.py` (suite 5 of
+run_tests.bat) checks all of it on cubes it writes itself, plus the refusals and an audit negative control.
+
 A file a fresh build would add to an existing bundle counts as a new member whatever its own status. The first
 case: `cubes\polykv_shared_pool.skill` (a DUPLICATE of the `compressed_skills` copy, quarantined before) makes the
 `cubes` bundle 45,012 -> 46,399 B while its own 27,694 B become a stub. Stubs for another writer's files need the
