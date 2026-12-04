@@ -988,6 +988,10 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
             if ui.add_enabled(a.t.hub_busy, egui::Button::new("Stop")).clicked() {
                 a.t.hub_stop.store(true, Ordering::SeqCst);
             }
+            // empties the log shown here only (a running job keeps writing to it; saved results are untouched)
+            if ui.add_enabled(!a.t.hub_log.is_empty(), egui::Button::new("Clear")).on_hover_text("Clear this log").clicked() {
+                a.t.hub_log.clear();
+            }
         });
         ScrollArea::vertical().id_salt("hublog").stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
             ui.label(RichText::new(&a.t.hub_log).monospace().small());

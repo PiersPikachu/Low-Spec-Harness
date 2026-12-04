@@ -519,6 +519,8 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
     // and VRAM hold, so the candidates are the drafts that fit (each takes VRAM the target's resident layers could
     // use) with gpu_hold auto, then the largest draft with no layers held (the baseline). Threads stay at n - 2.
     let mut plan_mode = false;
+    // the candidate the plan is measured against (no layers / experts in VRAM)
+    let mut base_settings: Option<serde_json::Value> = None;
     if let Ok(v) = cube_vault::Vault::open(vault) {
         let m = v.meta();
         let total: u64 = (0..v.n_streams()).map(|i| v.stream(i).padded).sum();
@@ -546,6 +548,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
                     cands = vec![json!({"threads": th, "draft": "none", "gpu_hold": "auto"}), json!({"threads": th, "draft": "none", "gpu_hold": "off"})];
                 }
             }
+            base_settings = cands.last().cloned();
             log(format!(
                 "memory plan: {} streams {:.1} GB per token from disk with {:.0} MB pinned in RAM; trying {} draft(s) with layers held in VRAM \
                  (the largest at draft depth k {} and 12), then no layers held. Every candidate must reply with exactly the same greedy text.",
@@ -554,6 +557,34 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
                 cfg.f64("resident_mb"),
                 ds.len().min(3),
                 cfg.i64("k").max(1)
+            ));
+        } else if m.moe.is_some() && m.level.is_none() && (cube_gpu::gpu().is_some() || std::env::var_os("CUBE_PLAN_TEST").is_some()) && cfg.str("mode") != "cpu" {
+            // (CUBE_PLAN_TEST: run the MoE plan's candidates and gate without a GPU - every candidate then runs on the CPU)
+            // A mixture-of-experts model: attention (+ output) pinned, experts in a RAM LRU cache, experts evicted from it
+            // kept in VRAM (the free VRAM - 600 MB), the rest read from disk. What the plan can move: the output layer
+            // (on the GPU it takes VRAM the expert tier could hold; on the CPU it costs CPU time per token), and how many
+            // layers ahead experts are prefetched (Config moe_prefetch; auto = 2 for gpt-oss, 0 for Qwen3-MoE). Baseline:
+            // no VRAM tiers at all (mode cpu). Same rule as dense: every candidate must give the same greedy text.
+            plan_mode = true;
+            let th = n.saturating_sub(2).max(1);
+            let auto_pf: i64 = if m.arch == cube_vault::meta::Arch::Gptoss { 2 } else { 0 };
+            let alt_pf: Vec<i64> = if auto_pf == 0 { vec![1] } else { vec![0, auto_pf + 1] };
+            cands = vec![
+                json!({"threads": th, "mode": "auto", "cpu_head": false, "moe_prefetch": -1}),
+                json!({"threads": th, "mode": "auto", "cpu_head": true, "moe_prefetch": -1}),
+            ];
+            for pf in alt_pf {
+                cands.push(json!({"threads": th, "mode": "auto", "cpu_head": false, "moe_prefetch": pf}));
+            }
+            cands.push(json!({"threads": th, "mode": "cpu", "cpu_head": false, "moe_prefetch": -1}));
+            base_settings = cands.last().cloned();
+            log(format!(
+                "memory plan (mixture of experts): {} has {:.1} GB of weights, {:.0} MB of RAM for pins + the expert cache; trying \
+                 the output layer on the GPU vs the CPU (more VRAM for experts) and expert prefetch auto ({auto_pf}) vs others, \
+                 then no VRAM tiers (CPU only). Every candidate must reply with exactly the same greedy text.",
+                vault.file_name().unwrap_or_default().to_string_lossy(),
+                total as f64 / 1e9,
+                cfg.f64("resident_mb"),
             ));
         }
     }
@@ -665,13 +696,14 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
     let mut out = json!({"date": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), "settings": b["settings"], "tok_s": b["tok_s"], "results": results});
     if plan_mode {
         // the baseline (no layers held) for the record: what the plan gains on this machine
-        let base = results.iter().find(|r| r["settings"]["gpu_hold"] == "off" && r["sane"] == true).and_then(|r| r["tok_s"].as_f64());
+        let base = results.iter().find(|r| Some(&r["settings"]) == base_settings.as_ref() && r["sane"] == true).and_then(|r| r["tok_s"].as_f64());
         // (the baseline keeps the Config depth k, so the gain counts both the held layers and the depth)
         let how = b["detail"].as_array().and_then(|d| d.first()).and_then(|d| d["how"].as_str()).unwrap_or("").to_string();
         out["plan"] = json!({"kind": "memory plan (weights unchanged, lossless)", "how": how, "baseline_tok_s": base,
-                             "gain_pct": base.filter(|&x| x > 0.0).map(|x| ((b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0) * 1000.0).round() / 10.0)});
+                             "baseline": base_settings, "gain_pct": base.filter(|&x| x > 0.0).map(|x| ((b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0) * 1000.0).round() / 10.0)});
         if let Some(x) = base {
-            log(format!("  memory plan: {} tok/s vs {x} tok/s with no layers held in VRAM ({:+.1}%)", b["tok_s"], 100.0 * (b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0)));
+            let bs = base_settings.as_ref().map(|v| v.to_string()).unwrap_or_default();
+            log(format!("  memory plan: {} tok/s vs {x} tok/s for the baseline {bs} ({:+.1}%)", b["tok_s"], 100.0 * (b["tok_s"].as_f64().unwrap_or(0.0) / x - 1.0)));
         }
         log(format!("  plan: {how}"));
     }

@@ -406,12 +406,13 @@ fn model_cube(a: &mut App, ui: &mut egui::Ui) {
         return;
     };
     if let Ok(vv) = cube_vault::Vault::open(&v) {
-        if vv.meta().arch != cube_vault::meta::Arch::Dense {
-            ui.label(RichText::new(format!(
-                "{name} is a mixture-of-experts model: its RAM and VRAM go to the expert caches already. The memory plan \
-                 (draft, depth, layers held) is for dense models that stream from disk; 'Plan memory' tunes threads only here."
-            )).color(DIM).small());
-        }
+        let what = if vv.meta().moe.is_some() {
+            "mixture of experts: tries the output layer on the GPU vs the CPU (more VRAM for the expert tier) and the expert \
+             prefetch depth, against no VRAM tiers"
+        } else {
+            "dense: tries each draft, draft depth 8 / 12 and layers held in VRAM, against no layers held"
+        };
+        ui.label(RichText::new(format!("{name}: {what}.")).color(DIM).small());
     }
     let tuned = std::fs::read(cube_vault::side_file(&v, "tuned.json")).ok().and_then(|b| serde_json::from_slice::<J>(&b).ok());
     match tuned.as_ref() {

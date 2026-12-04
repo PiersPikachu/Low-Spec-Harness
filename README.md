@@ -168,6 +168,11 @@ layer plus buffers (~0.5 GB for the 14B), so it runs next to a GPU draft.
   also at draft depth k=12: measured 0.78 -> 1.10 tok/s on a code reply, 1.00 -> 0.70 on a short explanation), then the
   largest draft with none held (baseline); every candidate must give the same greedy text or it is rejected; the fastest
   goes to the vault's `tuned.json` with the baseline and gain, and selecting the model applies it. Weights unchanged.
+  Mixture-of-experts models (with a GPU): the candidates are the output layer on the GPU vs on the CPU (Config
+  *cpu_head*: on the CPU it leaves its VRAM to the expert tier) and the expert prefetch depth (*moe_prefetch*: auto,
+  then 0 and auto + 1 for gpt-oss, 1 for Qwen3-MoE), against no VRAM tiers (mode cpu) as the baseline; the same
+  identical-greedy-text rule. The VRAM expert tier is not bit-identical to the CPU (gpt-oss-20b: logits relL2 3.1e-7),
+  so a candidate whose text differs is rejected, not hidden. The Models tab log has a Clear button next to Stop.
 
 ### Saved prompt cache
 

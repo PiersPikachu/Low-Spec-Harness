@@ -1,7 +1,8 @@
 @echo off
 REM cube_plan.bat - the storage optimizer's memory plan ("model cube") for the lossless 14B: the Models-tab tuner tries
 REM each draft that fits with layers held in VRAM (gpu_hold auto; the largest draft also at draft depth k=12), then the
-REM largest draft with none held (baseline).
+REM largest draft with none held (baseline). A mixture-of-experts vault as %1 (e.g. data\vaults\vault_gpt-oss-20b_mxf2):
+REM output layer on the GPU vs the CPU and the expert prefetch depth, against no VRAM tiers (mode cpu).
 REM Every candidate must give the same greedy text; the fastest goes to the vault's tuned.json, which the app applies
 REM when you select the model ('Use in chat'). Weights are not touched. An existing tuned.json is copied to
 REM data\optimizer\backup first. Close the app and other GPU programs. Time: ~30 min. Log: data\logs\cube_plan_log.txt
@@ -27,7 +28,7 @@ echo [!time!] planning (each candidate twice; progress lines follow)
 "%CUBE%" tune "%T%" >> "%LOG%" 2>&1
 echo [!time!] done
 >> "%LOG%" echo === tuned.json
-if exist "%T%\tuned.json" type "%T%\tuned.json" | findstr /C:"\"date\"" /C:"\"tok_s\"" /C:"\"draft\"" /C:"\"gpu_hold\"" /C:"\"k\"" /C:"\"how\"" /C:"baseline" /C:"gain_pct" /C:"\"error\"" >> "%LOG%"
+if exist "%T%\tuned.json" type "%T%\tuned.json" | findstr /C:"\"date\"" /C:"\"tok_s\"" /C:"\"draft\"" /C:"\"gpu_hold\"" /C:"\"k\"" /C:"\"cpu_head\"" /C:"\"moe_prefetch\"" /C:"\"mode\"" /C:"\"how\"" /C:"baseline" /C:"gain_pct" /C:"\"error\"" >> "%LOG%"
 findstr /C:"memory plan" /C:"configuration(s)" /C:"run 1:" /C:"run 2:" /C:"mean" /C:"noise" /C:"best:" /C:"plan:" /C:"rejected" /C:"rror" "%LOG%"
 :done
 echo Log: %LOG%
