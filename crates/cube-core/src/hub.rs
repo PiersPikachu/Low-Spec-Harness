@@ -104,7 +104,7 @@ pub fn hardware(p: &Paths, c: &Config) -> Hw {
     let dd = match c.str("hub_download_dir") {
         s if !s.is_empty() && s != "null" => PathBuf::from(s),
         _ => {
-            if cfg!(windows) && Path::new("D:/").exists() {
+            if cfg!(windows) && Path::new("D:/models").is_dir() {
                 PathBuf::from("D:\\models")
             } else {
                 p.data.join("downloads")

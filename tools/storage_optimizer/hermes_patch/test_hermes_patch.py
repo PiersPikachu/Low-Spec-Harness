@@ -11,9 +11,10 @@ ORIG_PATH = os.path.join(env.STATE, 'backup', 'hermes_src', 'cube_context_store.
 PATCHED_DIR = env.HERMES_CCS_DIR if sys.argv[1:2] == ['--installed'] else \
     (sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, 'staging'))
 if not os.path.exists(ORIG_PATH):
-    print(f'FAIL: the original Hermes module backup is missing: {ORIG_PATH}\n'
-          '      (set the state folder to the one holding backup\\hermes_src)')
-    sys.exit(3)
+    # a machine that never patched Hermes (e.g. a fresh install): nothing to compare against
+    print(f'RESULT SKIP: no original Hermes module backup at {ORIG_PATH}\n'
+          '      (only where hermes_patch\\install_hermes_patch.bat ran; set the state folder to the one holding it)')
+    sys.exit(0)
 IV_PATH = env.IV_PATH
 
 

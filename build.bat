@@ -12,6 +12,8 @@ if not errorlevel 1 (
   goto :fail
 )
 set VC=C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat
+rem any other Visual Studio / Build Tools with the C++ tools: vswhere finds it
+if not exist "%VC%" for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VC=%%i\VC\Auxiliary\Build\vcvars64.bat"
 if exist "%VC%" call "%VC%" >nul
 echo build %DATE% %TIME% > "%LOG%"
 echo Building ...
@@ -21,12 +23,12 @@ cargo test --release -p cube-vault -p cube-engine -p cube-core >> "%LOG%" 2>&1 |
 echo BUILD OK >> "%LOG%"
 echo.
 echo BUILD OK - start the window with run.bat  (log: %LOG%)
-pause
+if not defined CUBE_NOPAUSE pause
 exit /b 0
 :fail
 echo BUILD FAILED >> "%LOG%"
 type "%LOG%"
 echo.
 echo BUILD FAILED - log: %LOG%
-pause
+if not defined CUBE_NOPAUSE pause
 exit /b 1

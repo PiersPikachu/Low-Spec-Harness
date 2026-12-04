@@ -12,6 +12,7 @@ pub mod reply;
 pub mod runners;
 pub mod searxng;
 pub mod settings;
+pub mod setup;
 pub mod skills;
 pub mod storage;
 pub mod template;

@@ -41,7 +41,8 @@ impl VmState {
 
 fn src_of(a: &App) -> String {
     let s = a.cfg.str("vault_move_src");
-    if s.trim().is_empty() { DEFAULT_SRC.into() } else { s }
+    // the parked 14B on the machine this was built on; anywhere else the field starts empty
+    if s.trim().is_empty() && Path::new(DEFAULT_SRC).exists() { DEFAULT_SRC.into() } else { s }
 }
 
 fn dir_bytes(p: &Path) -> u64 {

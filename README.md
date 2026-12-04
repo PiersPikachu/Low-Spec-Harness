@@ -3,7 +3,21 @@
 A Rust rewrite of the Low-Spec Harness: run large language models on a modest PC straight from **lossless compressed vaults**,
 streaming weights from the SSD, with a native window (egui) for chat, tools, artifacts, skills and model installs.
 
+## Install (fresh download)
+
+1. Windows 10/11. Install Rust from https://rustup.rs (it asks for the Visual Studio C++ build tools: say yes).
+   Optional: Python 3.10+ (python.org) for the Optimizer and Skill compressor tabs; an NVIDIA driver for the GPU.
+2. Clone or unzip this repository anywhere, e.g. `git clone -b rust https://github.com/PiersPikachu/Low-Spec-Harness.git`.
+3. Double-click **first_time_setup.bat**. It checks the tools, builds (several minutes the first time), creates `data\`
+   and makes every setting fit the folder it is in. Moved or copied the folder later? Run it again - the window also
+   does it by itself when it starts in a new place (settings that pointed inside the old folder are moved to the new
+   one; ones that point at things that do not exist here go back to their defaults; nothing outside the folder is
+   written).
+4. **run.bat** starts the window. Models tab: find a model and install it (converted into a lossless vault in
+   `data\vaults`). Models, conversations, skills, artifacts and logs live in `data\`, which is never in git.
+
 ```
+first_time_setup.bat       once after downloading or moving the folder (checks, build, `cube setup`) (log: data\logs\first_time_setup_log.txt)
 build.bat                  build everything (cargo) + unit tests        (log: data\logs\build_log.txt)
 run.bat                    start the window (target\release\cube-harness.exe)
 target\release\cube.exe     command line (below)

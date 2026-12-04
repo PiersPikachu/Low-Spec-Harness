@@ -5,7 +5,7 @@ REM   storage_optimizer.bat --compat hermes      only steps Hermes CubeContextSt
 REM   storage_optimizer.bat --compat any         also steps needing the new ccs_v2 reader
 REM Writes optimizer_plan.json next to this script. Never modifies a cube.
 setlocal
-if not defined PY set PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe
+call "%~dp0find_py.bat"
 "%PY%" "%~dp0storage_optimizer.py" %*
 endlocal
 pause

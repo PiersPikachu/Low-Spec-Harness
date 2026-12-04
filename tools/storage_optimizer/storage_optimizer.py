@@ -28,7 +28,15 @@ import optimizer_env as env
 SCRIPTS = env.CTE_DIR
 sys.path.insert(0, HERE)
 sys.path.insert(0, SCRIPTS)
-import cube_text_encoder as cte                                   # deployed v2/v3 encoder
+try:
+    import cube_text_encoder as cte                               # deployed v2/v3 encoder (vendor_cte.py copies it)
+except ImportError:
+    class _NoEncoder:
+        """No cube_text_encoder.py (a fresh install): every use is an AttributeError, so hasattr() is False and the
+        steps that need it (S4 compact, text_cube files) are reported as not possible instead of crashing."""
+        def __getattr__(self, name):
+            raise AttributeError(f'cube_text_encoder.py is not available ({SCRIPTS}): {name}')
+    cte = _NoEncoder()
 from phase1_inventory import ccs_decode, ccs_writer_replay, h_cells, unpack, SKIP_DIRS, ccs_layout_decode
 
 LADDER = {

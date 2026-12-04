@@ -110,7 +110,20 @@ impl App {
         let p = Paths::discover();
         p.ensure_dirs();
         seed_data(&p);
+        // a fresh clone, or a harness folder moved / copied since it last ran: make the settings fit this folder
+        let setup_note = if cube_core::setup::needed(&p) {
+            match cube_core::setup::first_time(&p) {
+                Ok(lines) => {
+                    let n = lines.iter().filter(|l| l.starts_with("moved") || l.starts_with("reset") || l.contains("removed")).count();
+                    Some(format!("set up for this folder ({}): {n} setting(s) changed - first_time_setup.bat lists them", p.root.display()))
+                }
+                Err(e) => Some(format!("setup for this folder failed: {e}")),
+            }
+        } else {
+            None
+        };
         let cfg = Config::load(&p);
+        let lock_ok = instance_lock();
         style(&cc.egui_ctx);
         let tools = Arc::new(Mutex::new(Arc::new(Tools::load(&p, &cfg.str("python")))));
         let worker = Worker::start(p.clone(), tools.clone(), cc.egui_ctx.clone());
@@ -120,7 +133,7 @@ impl App {
             p,
             cfg,
             tab: Tab::Messages,
-            status: if instance_lock() { "ready - no model loaded".into() } else { "WARNING: another Cube Harness window is open - each loads its own model into the same RAM and VRAM; close one".into() },
+            status: if !lock_ok { "WARNING: another Cube Harness window is open - each loads its own model into the same RAM and VRAM; close one".into() } else if let Some(n) = setup_note.clone() { n } else if lock_ok { "ready - no model loaded".into() } else { "WARNING: another Cube Harness window is open - each loads its own model into the same RAM and VRAM; close one".into() },
             worker,
             tools,
             busy: false,

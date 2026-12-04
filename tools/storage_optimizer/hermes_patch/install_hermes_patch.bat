@@ -6,8 +6,11 @@ REM Original kept at: storage_optimizer\backup\hermes_src\cube_context_store.py.
 REM Log: storage_optimizer\hermes_patch\install_log.txt
 setlocal
 cd /d "%~dp0"
-if not defined PY set "PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe"
-set "LIVE_DIR=C:\Users\1fred\Desktop\AI\Hermes\skills\cube-context-store\scripts"
+call "%~dp0..\find_py.bat"
+REM the installed Hermes reader: HERMES_CCS_DIR, else Hermes\skills next to the harness folder (<Hermes>\cube-harness-rs)
+set "LIVE_DIR=%HERMES_CCS_DIR%"
+if "%LIVE_DIR%"=="" set "LIVE_DIR=%~dp0..\..\..\..\skills\cube-context-store\scripts"
+if not exist "%LIVE_DIR%\cube_context_store.py" (echo no Hermes cube_context_store.py in %LIVE_DIR% - set HERMES_CCS_DIR to its folder & goto :end_nolog)
 set "LIVE=%LIVE_DIR%\cube_context_store.py"
 set "ORIG=%~dp0..\backup\hermes_src\cube_context_store.py.orig"
 set "LOG=%~dp0install_log.txt"
@@ -42,4 +45,5 @@ copy /y "%ORIG%" "%LIVE%" >nul
 findstr /c:"RESULT" /c:"FAIL" /c:"INSTALLED" /c:"RESTORED" /c:"ABORT" /c:"live sha" "%LOG%"
 echo full log: %LOG%
 endlocal
+:end_nolog
 if not defined CUBE_NOPAUSE pause

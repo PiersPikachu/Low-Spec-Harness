@@ -48,6 +48,7 @@ const USAGE: &str = "usage:
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
   cube chat-bench <vault> [--mode auto|cpu] [--rounds N] [--max-new N] [--threads N] [--cpu-head]
                                         real chat replies in one session, as the app runs them: tok/s per reply, expert tier hits
+  cube setup                            first-time setup: data folders, settings that fit this folder (moved/copied: rebased)
   cube tune <vault>                     what the Models tab's Tune does: measure candidate settings, write <vault>/tuned.json
   cube spec <target> <draft> [--k 8] [--tokens N] [--ctx N] [--temp T --top-p P --top-k K --seed S] [--text TEXT]
             [--draft-cpu] [--patch F] [--draft-patch F] [--dist N]
@@ -164,6 +165,14 @@ fn run() -> Result<()> {
                 println!("{n}");
             }
             println!("{}", serde_json::Value::Object(s));
+            Ok(())
+        }
+        Some("setup") => {
+            // first-time setup: make the settings fit the folder this harness sits in (fresh clone, moved, copied)
+            let p = cube_core::paths::Paths::discover();
+            for l in cube_core::setup::first_time(&p)? {
+                println!("{l}");
+            }
             Ok(())
         }
         Some("tune") => {

@@ -12,3 +12,14 @@ tools/storage_optimizer/*_report.json
 tools/storage_optimizer/optimizer_plan.json
 tools/storage_optimizer/*_log.txt
 tools/storage_optimizer/vendor/
+
+# never uploaded: models, cubes, bundles, patches and your own folders (data\ holds all of them anyway)
+*.skill
+*.cvb
+*.cv8
+*.wpat
+*.safetensors
+*.gguf
+*.bin
+/._Cubes/
+/.venv/

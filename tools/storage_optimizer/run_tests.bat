@@ -14,7 +14,7 @@ REM   + manifest guard: the real translate_manifest.jsonl must be byte-identical
 REM Log: storage_optimizer\run_tests_log.txt
 setlocal
 cd /d "%~dp0"
-if not defined PY set "PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe"
+call "%~dp0find_py.bat"
 set "LOG=%~dp0run_tests_log.txt"
 set "CUBE_NOPAUSE=1"
 > "%LOG%" echo storage optimizer tests %date% %time%
@@ -28,9 +28,14 @@ echo [%time%] 2/5 rebundle suite
 "%PY%" test_rebundle.py >> "%LOG%" 2>&1
 echo [%time%] 3/5 translate round trips
 >> "%LOG%" echo === e2e_translate_test
-call e2e_translate_test.bat > nul
-type e2e_translate_log.txt >> "%LOG%"
-if exist _e2e rmdir /s /q _e2e
+"%PY%" -c "import optimizer_env as e,os,sys;sys.exit(0 if os.path.exists(os.path.join(e.STATE,'translate_manifest.jsonl')) else 1)"
+if errorlevel 1 (
+  >> "%LOG%" echo RESULT SKIP: no change log in the state folder yet ^(the round trips rebuild the originals from it^)
+) else (
+  call e2e_translate_test.bat > nul
+  type e2e_translate_log.txt >> "%LOG%"
+  if exist _e2e rmdir /s /q _e2e
+)
 echo [%time%] 4/5 other writers' files
 >> "%LOG%" echo === test_variants
 REM the staged reader (hermes_patch\staging) is the one these files need; suites 1-3 test the installed one

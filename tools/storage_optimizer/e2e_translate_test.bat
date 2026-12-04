@@ -6,7 +6,7 @@ REM   C: S1 apply -> S4 apply (composed via ccs_v1) -> revert
 REM Also runs the real Hermes CubeContextStore on every S1 file (decompress_all must be lossless).
 setlocal
 cd /d "%~dp0"
-if not defined PY set "PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe"
+call "%~dp0find_py.bat"
 set "E2E=%~dp0_e2e"
 set "LOG=%~dp0e2e_translate_log.txt"
 if exist "%E2E%" rmdir /s /q "%E2E%"

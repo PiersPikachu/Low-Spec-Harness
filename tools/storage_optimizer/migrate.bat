@@ -8,7 +8,7 @@ REM Backups: storage_optimizer\backup\   Manifest: storage_optimizer\translate_m
 REM Log: storage_optimizer\migrate_log.txt
 setlocal
 cd /d "%~dp0"
-if not defined PY set "PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe"
+call "%~dp0find_py.bat"
 set "LOG=%~dp0migrate_log.txt"
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=dry"

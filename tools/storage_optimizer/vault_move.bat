@@ -9,7 +9,7 @@ if not exist data\logs mkdir data\logs
 set "SRC=%~1"
 if "%SRC%"=="" set "SRC=D:\models\vaults_parked\vault_hermes14b_huff"
 set "PY=%~2"
-if "%PY%"=="" set "PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe"
+call "%~dp0find_py.bat"
 if /i "%~3"=="nopause" set "CUBE_NOPAUSE=1"
 set "LOG=%CD%\data\logs\vault_move_log.txt"
 > "%LOG%" echo vault move %date% %time%

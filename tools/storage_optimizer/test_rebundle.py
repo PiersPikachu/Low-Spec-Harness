@@ -10,6 +10,9 @@ import storage_optimizer as so
 
 import optimizer_env as env
 REAL = env.CUBES_DIR
+if not os.path.isfile(os.path.join(REAL, '_bundle.cvb')):
+    print(f'RESULT SKIP: no bundled cubes folder at {REAL} (CUBE_OPT_CUBES / Config optimizer_cubes)')
+    sys.exit(0)
 H = ct.hermes_ccs.CubeContextStore
 RES = []
 sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()

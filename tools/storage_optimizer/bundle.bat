@@ -8,8 +8,10 @@ REM Needs the Phase 4b Hermes patch installed (hermes_patch\install_hermes_patch
 REM After revert, migrate.bat apply brings the files back to S1.
 setlocal
 cd /d "%~dp0"
-if not defined PY set "PY=C:\Users\1fred\Desktop\AI\JEPA\Cubellm\venv\Scripts\python.exe"
-set "DIR=C:\Users\1fred\Desktop\AI\Hermes\cube_knowledge_base\cubes"
+call "%~dp0find_py.bat"
+REM the folder: CUBE_BUNDLE_DIR, else Hermes\cube_knowledge_base\cubes next to the harness folder
+set "DIR=%CUBE_BUNDLE_DIR%"
+if "%DIR%"=="" set "DIR=%~dp0..\..\..\cube_knowledge_base\cubes"
 if not "%~2"=="" set "DIR=%~2"
 set "LOG=%~dp0bundle_log.txt"
 set "MODE=%~1"
