@@ -1,0 +1,2 @@
+cube_text_encoder.py - from the JEPA project's scripts folder, copied here by vendor_cte.py so the optimizer needs nothing outside the harness.
+sha256 03ef5a68a6de6537a208bf388e947f9f0562d1dd0732ca299b674ce74cb162e3
