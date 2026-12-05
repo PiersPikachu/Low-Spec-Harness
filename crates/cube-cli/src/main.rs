@@ -43,7 +43,7 @@ const USAGE: &str = "usage:
   cube download <org/repo> <dir>        download a Hugging Face model's weights, configs and tokenizer (resumable)
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -858,6 +858,7 @@ fn chat(a: &[String]) -> Result<()> {
             "--prompt" => { prompt = Some(v); i += 1; }
             "--tools" => { cfg.set("enabled_plugins", serde_json::json!(v.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>())); i += 1; }
             "--think" => cfg.set("think", serde_json::json!(true)),
+            "--no-think" => cfg.set("think", serde_json::json!(false)),
             "--greedy" => cfg.set("greedy", serde_json::json!(true)),
             "--max-new" => { cfg.set("max_new", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--ctx" => { cfg.set("ctx", serde_json::json!(v.parse::<i64>()?)); i += 1; }

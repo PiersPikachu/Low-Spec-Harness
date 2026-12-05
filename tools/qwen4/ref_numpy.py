@@ -116,7 +116,8 @@ class Layer:
             self.S[h] = S
             out[h] = q[h] @ S
         nw = W[p + '.norm.weight']
-        o = out / np.sqrt((out * out).mean(-1, keepdims=True) + EPS) * nw * silu(z)   # RMSNormGated: weight as is
+        act = sigmoid if (cfg.get('output_gate_type') or cfg.get('hidden_act', 'silu')) == 'sigmoid' else silu
+        o = out / np.sqrt((out * out).mean(-1, keepdims=True) + EPS) * nw * act(z)   # RMSNormGated: weight as is
         return lin(p + '.out_proj.weight', o.reshape(-1))
 
     # -- QSA attention

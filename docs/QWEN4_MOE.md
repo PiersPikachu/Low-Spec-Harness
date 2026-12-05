@@ -45,7 +45,7 @@ Tensors are `linear_attn.*`. nk/nv = linear_num_key/value_heads; dk/dv = head di
    - `δ = (v − kᵀS)·β`
    - `S ← S + k δᵀ`
    - `o = qᵀS`
-7. **Output norm (RMSNormGated):** `o / sqrt(mean(o²)+eps) · w · silu(z)`. Here the weight is used **as is**, not 1+w. It is applied per head of dv.
+7. **Output norm (RMSNormGated):** `o / sqrt(mean(o²)+eps) · w · act(z)`. Here the weight is used **as is**, not 1+w. It is applied per head of dv. **act = `output_gate_type` if set, else `hidden_act`**: it is **sigmoid in the released model** and silu by default. The attention output gate is always a sigmoid.
 8. `out_proj @ o`.
 
 The chunked prefill form in transformers is the same maths. The reference uses only the recurrence and matches the cached decode to 6e-6.
@@ -72,7 +72,7 @@ Tensors are `self_attn.*`. nh heads, nkv KV heads, D = head_dim, rope on the fir
 
 Tensors are `ple.*`. n = ngram_size, hpn = heads_per_ngram.
 
-1. **Context:** shifted[s] = the token s back, if no EOS lies between it and the current token (exclusive of the current one); otherwise EOS. A segment restarts after an EOS. At the stream start, history is EOS.
+1. **Context:** shifted[s] = the token s back, if no EOS lies between it and the current token (exclusive of the current one); otherwise EOS. A segment restarts after an EOS. At the stream start, history is EOS. **EOS is the text config's `eos_token_id`** (248044 `<|endoftext|>` in the release), not generation_config's first entry (248046 `<|im_end|>`).
 2. **Hash:** for each order m = 2..n, `mixed = (shifted[0]·mult[0]) xor (shifted[1]·mult[1]) xor …` up to m terms. Use **int64 wrapping multiply**, mult = `layer_multipliers`.
 3. **Ids:** for each head h, `id = floor_mod(mixed, vocab_sizes[hi]) + offsets[hi]`, where hi = (m−2)·hpn + h. The id indexes `ngram_embedding` (rows of dim ple_embed_dim / ((n−1)·hpn)). Concatenate the rows → e.
 4. **Key, value, gate:**
@@ -164,6 +164,14 @@ Parity: `tools/qwen4/parity.py` against the fixture's transformers golden (`scri
 - **Greedy:** 24/24 tokens identical. The same holds with rans4, with `--batch 5`, and with streamed weights plus a 3-slot expert cache (241 misses, 0 hits: the experts really were re-read).
 - **Negative controls:** PLE skipped, or full attention in place of QSA selection, gives relL2 0.8–1.5 and 0/24 greedy: **FAIL**.
 
+## Fixed after the first real run
+
+The first reply from the real 35B-A3B vault was word salad, although the tiny model had passed. The tiny config had left two settings at their defaults, so it hid two bugs:
+- **DeltaNet gate:** the output norm used silu(z); the release sets `output_gate_type: sigmoid`.
+- **n-gram EOS:** the engine took the vault's first EOS id, which comes from generation_config (`<|im_end|>`), but the hashes use the config's `<|endoftext|>`.
+
+The fixture now sets both as the release does. The old behaviour of either one fails parity on it (relL2 0.7–1.7, greedy 0–1/24). Vaults packed before the fix record neither value, so the engine reads both from the vault's embedded config.json; that path also passes parity.
+
 ## Not used / ignored
 
 `mtp.*`, `model.visual.*`, the `mrope_section` vision axes, router aux loss.
@@ -179,5 +187,7 @@ Parity: `tools/qwen4/parity.py` against the fixture's transformers golden (`scri
 | PLE | layer 2 (1-based), n = 3, hpn = 2 |
 | Indexer | budget **8** = 2 groups of 4, so sparse selection is active from token 12 on |
 | Prompt | contains an EOS at index 11 |
+| DeltaNet gate | `output_gate_type` sigmoid, as released |
+| EOS | generation_config lists `[5, 3]`, config says 3, as in the release's `[im_end, endoftext]` vs `endoftext` |
 
 Weights are random bf16-representable values. Zeros/ones would hide norm and gate bugs.

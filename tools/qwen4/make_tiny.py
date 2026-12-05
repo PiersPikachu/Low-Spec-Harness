@@ -33,6 +33,7 @@ cfg = Qwen4MoeTextConfig(
                      'mrope_section': [2, 1, 1]},
     max_position_embeddings=4096, rms_norm_eps=1e-6, eos_token_id=3, bos_token_id=None, pad_token_id=None,
     tie_word_embeddings=False,
+    output_gate_type='sigmoid',     # as released: the DeltaNet output norm gates with sigmoid, not hidden_act (silu)
 )
 cfg._attn_implementation = 'eager'
 model = Qwen4MoeForCausalLM(cfg).eval()

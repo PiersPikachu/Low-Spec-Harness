@@ -52,9 +52,10 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     let act = tc.get("hidden_act").and_then(|x| x.as_str()).unwrap_or("silu");
     ensure!(act == "silu", "activation {act}: the engine has SiLU only");
     ensure!(!tc.get("attention_bias").and_then(|x| x.as_bool()).unwrap_or(false), "attention biases are not supported for Qwen4");
-    if let Some(t) = tc.get("output_gate_type").and_then(|x| x.as_str()) {
-        ensure!(t == "sigmoid", "attention output gate {t} is not supported");
-    }
+    // the DeltaNet output norm's gate activation (the attention output gate is always a sigmoid)
+    let gate_act = tc.get("output_gate_type").and_then(|x| x.as_str()).unwrap_or(act).to_string();
+    ensure!(gate_act == "silu" || gate_act == "sigmoid", "DeltaNet output gate {gate_act} is not supported");
+    let ngram_eos = ids_of(tc.get("eos_token_id")).first().copied();
     let tie = ck.config.get("tie_word_embeddings").or_else(|| tc.get("tie_word_embeddings")).and_then(|x| x.as_bool()).unwrap_or(false);
     ensure!(!tie, "tied embeddings are not supported for Qwen4");
     let rope = rope_of(&tc)?;
@@ -401,6 +402,8 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         mixer_stream,
         ple: ple_meta,
         resident_len: resident.len(),
+        gate_act: Some(gate_act),
+        ngram_eos,
     };
     ensure!(g("indexer_kv_heads").unwrap_or(1) == 1, "the QSA indexer must have one key head");
     let meta = ModelMeta {

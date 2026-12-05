@@ -62,7 +62,7 @@ echo [%time%] 4/4 settings and a first reply (greedy, no tools, thinking off; se
 echo == recommend == >> "%LOG%"
 "%CUBE%" recommend "%V%" >> "%LOG%" 2>&1
 echo == chat: What is the capital of France? == >> "%LOG%"
-"%CUBE%" chat "%V%" --prompt "What is the capital of France? Answer in one sentence." --tools "" --greedy --max-new 24 >> "%LOG%" 2>&1
+"%CUBE%" chat "%V%" --prompt "What is the capital of France? Answer in one sentence." --tools "" --no-think --greedy --max-new 24 >> "%LOG%" 2>&1
 echo [%time%] done >> "%LOG%"
 echo [%time%] done
 

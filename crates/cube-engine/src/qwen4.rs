@@ -94,6 +94,8 @@ pub struct Qwen4Engine {
     mixer: Vec<u8>,
     inv: Vec<f32>,
     eos: u32,
+    /// DeltaNet output gate: sigmoid (released model) or silu
+    gate_sigmoid: bool,
     pub pos: usize,
     toks: Vec<u32>,
     snaps: Vec<Snap>,
@@ -234,7 +236,26 @@ impl Qwen4Engine {
         };
         let rot = q.rot_dim;
         let inv: Vec<f32> = (0..rot / 2).map(|i| (1.0 / theta.powf((2 * i) as f64 / rot as f64)) as f32).collect();
-        let eos = m.eos.first().copied().filter(|&e| e >= 0).context("no eos id (the n-gram hashes need it)")? as u32;
+        // vaults packed before gate_act / ngram_eos were recorded: the source config.json kept in the vault
+        let src_tc = vault.file("config.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(|c| c.get("text_config").cloned().unwrap_or(c));
+        let gate_act = match &q.gate_act {
+            Some(a) => a.clone(),
+            None => {
+                let tc = src_tc.as_ref().context("this Qwen4 vault records no DeltaNet gate activation and holds no config.json: re-pack it")?;
+                tc.get("output_gate_type").and_then(|x| x.as_str()).or_else(|| tc.get("hidden_act").and_then(|x| x.as_str())).unwrap_or("silu").to_string()
+            }
+        };
+        ensure!(gate_act == "silu" || gate_act == "sigmoid", "DeltaNet output gate {gate_act} is not supported");
+        let eos = match q.ngram_eos {
+            Some(e) => e,
+            None => {
+                let tc = src_tc.as_ref().context("this Qwen4 vault records no n-gram EOS and holds no config.json: re-pack it")?;
+                let e = tc.get("eos_token_id").context("config.json: no eos_token_id")?;
+                e.as_i64().or_else(|| e.as_array().and_then(|a| a.first()).and_then(|x| x.as_i64())).context("config.json: eos_token_id")?
+            }
+        };
+        ensure!(eos >= 0 && (eos as usize) < m.vocab, "n-gram EOS id {eos}");
+        let eos = eos as u32;
         // RAM: pinned layer streams first, the rest goes to the expert cache (as the Qwen3-MoE engine)
         let io = crate::store::Io::for_vault(&vault, &opt, opt.io_mode != crate::model::IoMode::Buffered)?;
         let mut store = StreamStore::new(&vault, &m, opt.resident_mb * 1e6, 0.0, io.clone())?;
@@ -261,6 +282,7 @@ impl Qwen4Engine {
             mixer_norm,
             inv,
             eos,
+            gate_sigmoid: gate_act == "sigmoid",
             pos: 0,
             toks: vec![],
             snaps: vec![],
@@ -391,6 +413,7 @@ impl Qwen4Engine {
         let cw = self.res(conv).to_vec(); // [cd, 1, K]
         let (al, dt, nw) = (self.res(a_log).to_vec(), self.res(dt_bias).to_vec(), self.res(norm).to_vec());
         let eps = self.m.rms_eps as f32;
+        let gact: fn(f32) -> f32 = if self.gate_sigmoid { sigmoid } else { silu };
         let St::Lin { conv: hist, s } = &mut self.st[l] else { unreachable!() };
         let rep = nv / nk;
         let mut o = vec![0f32; n * nv * dv];
@@ -449,12 +472,12 @@ impl Qwen4Engine {
                         oh[j] += qi * row[j];
                     }
                 }
-                // RMSNormGated (weight as is) * silu(z)
+                // RMSNormGated (weight as is) * act(z), act = output_gate_type (sigmoid) or hidden_act (silu)
                 let ss: f32 = oh.iter().map(|x| x * x).sum::<f32>() / dv as f32;
                 let inv = 1.0 / (ss + eps).sqrt();
                 let zt = &zz[(t * nv + h) * dv..(t * nv + h + 1) * dv];
                 for j in 0..dv {
-                    oh[j] = oh[j] * inv * nw[j] * silu(zt[j]);
+                    oh[j] = oh[j] * inv * nw[j] * gact(zt[j]);
                 }
             });
         }

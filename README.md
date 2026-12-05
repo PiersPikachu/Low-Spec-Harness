@@ -34,6 +34,7 @@ scripts\checks\            checks you run on your machine, each writing data\log
   bench_gptoss.bat [V]       gpt-oss on real chat replies: output layer on the CPU vs on the GPU
   qwen4_check.bat            Qwen4-MoE on the tiny fixture: pack, verify-source, engine vs transformers' logits
   qwen4_install.bat [DL] [V] Qwen/Qwen4-35B-A3B: download (resumable), pack, verify-source, a first reply
+  qwen4_answer.bat [V]       one short greedy reply from a packed Qwen4 vault (sanity check)
 tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
 crates\  docs\             the source and the vault format spec
 data\                      everything the harness writes (created on first run; not in git): settings, vaults,

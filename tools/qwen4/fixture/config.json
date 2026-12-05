@@ -52,7 +52,7 @@
     "num_key_value_heads": 2,
     "num_mtp_layers": null,
     "number_of_conv_states": 3,
-    "output_gate_type": null,
+    "output_gate_type": "sigmoid",
     "output_router_logits": false,
     "pad_token_id": null,
     "ple_conv_kernel_size": 4,

@@ -61,7 +61,9 @@ idx['weight_map']['mtp.fc_hidden.weight'] = os.path.basename(files[-1])
 for f, d in data.items():
     save_file({k: v.contiguous() for k, v in d.items()}, f, metadata={'format': 'pt'})
 json.dump(idx, open(os.path.join(out, 'model.safetensors.index.json'), 'w'), indent=1)
-json.dump({'eos_token_id': tc['eos_token_id']}, open(os.path.join(out, 'generation_config.json'), 'w'))
+# as released: generation_config lists another EOS first ([<|im_end|>, <|endoftext|>]); the n-gram hashes use the
+# text config's eos_token_id, which an engine must not confuse with generation_config's first entry
+json.dump({'eos_token_id': [5, tc['eos_token_id']]}, open(os.path.join(out, 'generation_config.json'), 'w'))
 
 # load back and compare with the golden logits
 back = Qwen4MoeForConditionalGeneration.from_pretrained(out, dtype=torch.float32).eval()

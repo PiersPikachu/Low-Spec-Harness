@@ -139,6 +139,14 @@ pub struct Qwen4 {
     pub ple: Vec<Ple>,
     /// f32 count of `RESI`
     pub resident_len: usize,
+    /// activation of the DeltaNet output gate (RMSNormGated): config `output_gate_type` or `hidden_act` - "sigmoid" in
+    /// the released model, "silu" by default. None in vaults packed before it was recorded: read the vault's config.json
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_act: Option<String>,
+    /// the EOS id the n-gram hashes use: the text config's `eos_token_id` (its first), not generation_config's list.
+    /// None in vaults packed before it was recorded: read the vault's config.json
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_eos: Option<i64>,
 }
 
 /// One n-gram embedding (PLE) layer. Its table (`rows` x `dim`, bf16) is split over `table_streams` streams from
