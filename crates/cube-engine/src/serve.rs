@@ -12,6 +12,7 @@
 //! <- VERIFYP n temp topp topk \n tokens -> P k id p .. (per token) \n END verifyp n pos ms
 //! <- TIERS                     -> X ram_hits dev_hits misses ram_slots dev_slots
 //! <- ROUTES                    -> R <report of expert-route guesses> (with --route-probe; "R none" otherwise)
+//! <- HOT                       -> H <experts in the NVMe expert file> <misses read from it> <copies not matching the vault>
 //! <- MOESTATS                  -> M hits misses read_ms slots 0 0 0 0 0 0 0 0 0
 //! <- QUIT
 //! ```
@@ -159,6 +160,10 @@ impl Server {
                     writeln!(out, "X {r} {d} {m} {rc} {dc}")?
                 }
                 "ROUTES" => writeln!(out, "R {}", self.e.route_probe().unwrap_or_else(|| "none".into()))?,
+                "HOT" => {
+                    let (n, h, bad) = self.e.hot_stats().unwrap_or((0, 0, 0));
+                    writeln!(out, "H {n} {h} {bad}")?
+                }
                 "MOESTATS" => {
                     let (h, m, c) = self.e.expert_stats().unwrap_or((0, 0, 0));
                     let ms = 0.0f64;

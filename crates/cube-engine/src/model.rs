@@ -43,6 +43,8 @@ pub struct Options {
     pub expert_read_threads: usize,
     /// Qwen4: wait for an expert layer's disk reads before computing anything (as before the overlap; for A/B benches)
     pub no_expert_overlap: bool,
+    /// MoE: read the experts held by this NVMe expert file (`hot::build`) from it instead of the vault
+    pub hot_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -55,7 +57,7 @@ pub enum IoMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false, route_probe: false, expert_read_threads: 0, no_expert_overlap: false }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false, route_probe: false, expert_read_threads: 0, no_expert_overlap: false, hot_dir: None }
     }
 }
 
@@ -175,7 +177,7 @@ impl Engine {
         store.choose_streaming(&m, opt.io_mode);
         let experts = if let Some(mo) = &m.moe {
             let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
-            Some(ExpertCache::new(&vault, mo, m.layers, budget, io.buffered_only()).with_read_threads(opt.expert_read_threads))
+            Some(ExpertCache::new(&vault, mo, m.layers, budget, io.buffered_only()).with_read_threads(opt.expert_read_threads).with_hot(opt.hot_dir.as_deref(), &vault, &m)?)
         } else {
             None
         };
@@ -1572,5 +1574,11 @@ impl crate::backend::Backend for Engine {
     }
     fn expert_cache(&self) -> Option<(u64, usize)> {
         self.experts.as_ref().map(|e| (e.bytes().0, e.capacity()))
+    }
+    fn expert_use(&self) -> Option<crate::hot::Counts> {
+        self.experts.as_ref().map(|e| crate::hot::Counts { uses: e.uses.clone(), reads: e.reads.clone() })
+    }
+    fn hot_stats(&self) -> Option<(usize, u64, u64)> {
+        self.experts.as_ref().and_then(|e| e.hot_stats())
     }
 }

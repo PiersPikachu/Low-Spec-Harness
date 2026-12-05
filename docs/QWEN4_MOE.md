@@ -218,7 +218,28 @@ Changes the schedule, never which experts run or how their outputs are summed:
 Checked bit-identical against the build before it (logits printed to 9 significant digits = exact float32: prompt in
 one pass, token by token, 24 greedy tokens, SETPOS and on): Qwen4 fixture with RAM / streamed / VRAM stand-in /
 batch 5, Qwen3-MoE (+ device stand-in), gpt-oss with read-ahead, each with 1 / 3 / 8 reads and overlap on / off;
-hit counts identical over 6 runs. Speed: `scripts\checks\qwen4_overlap.bat`.
+hit counts identical over 6 runs. Speed: `scripts\checks\qwen4_overlap.bat`. Real 35B-A3B, 24 tokens, same session:
+overlap on 0.172 / 0.174 / 0.173 tok/s (8 reads, 1 read, 8 reads again), off 0.164; per token, the time not covered
+by reads fell from 1.46 s to 1.13 s. 8 vs 1 reads at once: no difference beyond the run-to-run drift (0.6%).
+
+## NVMe expert file (exact)
+
+A tier between RAM / VRAM and the vault for MoE models whose vault sits on a slow drive (`crates/cube-engine/src/hot.rs`):
+byte-for-byte copies of the experts most often read from disk, in `data/hot_experts/<vault>/` (hot.bin + hot.json).
+- **Counts:** `cube chat ... --expert-use [FILE]` adds the run's uses and disk reads per expert to
+  `data/expert_use/<vault>.json`. The most-used experts already sit in VRAM / RAM, so disk reads are what to rank by.
+- **Build:** `cube hot-experts <vault> --gb N [--by reads|uses|auto --held FILE]` copies the best-ranked experts that fit
+  (keeping 2 GB free), each checked against the vault's stream hash before writing and after reading back. `--by auto`
+  picks the ranking that serves more of a held-out run's disk reads; `--cover FILE` only reports that share.
+- **Use:** a chat attaches the file when it exists and every record matches the vault's stream table (a re-packed
+  vault makes it stale: not used, with a note); `--no-hot` turns it off. Misses it holds are read from it while the
+  rest come from the vault, and **every copy read is checked against the vault's hash**: a mismatch is read from the
+  vault instead and reported. Serve: `--hot DIR`, command `HOT` -> `H <experts> <reads from it> <mismatches>`.
+
+Checked bit-identical against the build before it (Qwen4 fixture streamed / VRAM stand-in / batch 5, Qwen3-MoE; with
+1 or 8 reads at once, overlap on or off): 876 of 1733 disk reads came from the file on the fixture. With every copy in
+the file corrupted, every one was caught (876 of 876), read from the vault, and the output was still identical.
+Real model: `scripts\checks\qwen4_hot_setup.bat`, then `qwen4_hot_bench.bat`.
 
 ## Not used / ignored
 

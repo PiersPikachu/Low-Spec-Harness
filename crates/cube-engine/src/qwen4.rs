@@ -329,7 +329,7 @@ impl Qwen4Engine {
         let mut store = StreamStore::new(&vault, &m, opt.resident_mb * 1e6, 0.0, io.clone())?;
         store.choose_streaming(&m, opt.io_mode);
         let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
-        let experts = ExpertCache::new(&vault, &mo, m.layers, budget, io.buffered_only()).with_read_threads(opt.expert_read_threads);
+        let experts = ExpertCache::new(&vault, &mo, m.layers, budget, io.buffered_only()).with_read_threads(opt.expert_read_threads).with_hot(opt.hot_dir.as_deref(), &vault, &m)?;
         let embed = Embed::open(&vault, &m)?;
         let mixer = vault.read_stream_checked(q.mixer_stream)?;
         let probe = opt.route_probe.then(|| RouteProbe { top_k: mo.top_k, prev: vec![None; m.layers], ..Default::default() });
@@ -1125,6 +1125,12 @@ impl crate::backend::Backend for Qwen4Engine {
     }
     fn expert_cache(&self) -> Option<(u64, usize)> {
         Some((self.experts.bytes().0, self.experts.capacity()))
+    }
+    fn expert_use(&self) -> Option<crate::hot::Counts> {
+        Some(crate::hot::Counts { uses: self.experts.uses.clone(), reads: self.experts.reads.clone() })
+    }
+    fn hot_stats(&self) -> Option<(usize, u64, u64)> {
+        self.experts.hot_stats()
     }
     fn route_probe(&self) -> Option<String> {
         self.probe.as_ref().map(|p| p.report())

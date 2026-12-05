@@ -46,9 +46,14 @@ const USAGE: &str = "usage:
   cube adapt-list                       architecture files and their gate results
   cube compress <checkpoint> <dir>      pack a checkpoint into <dir>/vault_<name>_huff and check it (as the Models tab)
   cube adapt-gate [model_type]          parity gates for the architecture files (default configs; needs .venv)
+  cube hot-experts <vault> [--gb N] [--by reads|uses|auto --held FILE] [--counts FILE] [--cover FILE]
+                                        copy the experts most often read from disk (counts from chat --expert-use) to an
+                                        NVMe expert file in data/hot_experts/<vault> (default 5 GB, keeps 2 GB free);
+                                        --cover FILE: only report the share of FILE's disk reads it would serve;
+                                        --by auto: the ranking that serves more of FILE's (--held) disk reads
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N] [--route-probe] [--expert-read-threads N] [--no-overlap]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N] [--route-probe] [--expert-read-threads N] [--no-overlap] [--no-hot] [--expert-use [FILE]]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -75,6 +80,7 @@ fn run() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("info") => info(a.get(2).context(USAGE)?),
+        Some("hot-experts") => hot_experts(&a),
         Some("check") => check(a.get(2).context(USAGE)?, a.iter().any(|x| x == "--decode")),
         Some("convert") if a.iter().any(|x| x == "--single" || x == "--folder") => {
             let pos: Vec<&String> = a[2..].iter().filter(|x| !x.starts_with("--")).collect();
@@ -467,6 +473,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--resident-mb" => { o.resident_mb = if val(i)? == "auto" { -1.0 } else { val(i)?.parse()? }; i += 1; }
             "--expert-mb" => { o.expert_cache_mb = val(i)?.parse()?; i += 1; }
             "--kv16" => o.kv16 = true,
+            "--hot" => { o.hot_dir = Some(std::path::PathBuf::from(val(i)?)); i += 1; }
             "--log" => { log = Some(val(i)?.clone()); i += 1; }
             // accepted for compatibility with nvme_engine_u; no effect here
             "--cached" | "--gpu" => {}
@@ -968,6 +975,7 @@ fn chat(a: &[String]) -> Result<()> {
     cfg.set("vault", serde_json::json!(cube_core::paths::canon(std::path::Path::new(vault)).to_string_lossy().into_owned()));
     let mut prompt: Option<String> = None;
     let mut count = false; // --count: print the prompt's token count (system, tools, history) and exit before generating
+    let mut use_file: Option<Option<std::path::PathBuf>> = None;
     let mut i = 3;
     while i < a.len() {
         let v = a.get(i + 1).cloned().unwrap_or_default();
@@ -994,6 +1002,12 @@ fn chat(a: &[String]) -> Result<()> {
             "--route-probe" => cfg.set("route_probe", serde_json::json!(true)),
             "--expert-read-threads" => { cfg.set("expert_read_threads", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--no-overlap" => cfg.set("no_expert_overlap", serde_json::json!(true)),
+            "--no-hot" => cfg.set("no_hot", serde_json::json!(true)),
+            "--expert-use" => {
+                // add this run's per-expert uses / disk reads to FILE (default data/expert_use/<vault>.json)
+                use_file = Some(a.get(i + 1).filter(|x| !x.starts_with("--")).map(std::path::PathBuf::from));
+                if matches!(use_file, Some(Some(_))) { i += 1; }
+            }
             x => bail!("unknown option {x}"),
         }
         i += 1;
@@ -1044,6 +1058,64 @@ fn chat(a: &[String]) -> Result<()> {
         println!("\n[{stats}]");
         history.extend(new);
     }
+    if let Some(f) = use_file {
+        let c = s.eng.expert_use().context("--expert-use: not a mixture-of-experts model")?;
+        let f = f.unwrap_or_else(|| cube_engine::hot::counts_path(&p.data, &s.vault_path));
+        let all = c.merge_into(&f, &s.name)?;
+        eprintln!("[expert use: this run {} uses / {} disk reads added to {} (now {} / {})]", c.uses.iter().sum::<u64>(), c.reads.iter().sum::<u64>(), f.display(), all.uses.iter().sum::<u64>(), all.reads.iter().sum::<u64>());
+    }
+    Ok(())
+}
+
+fn hot_experts(a: &[String]) -> Result<()> {
+    use cube_engine::hot;
+    let vdir = std::path::PathBuf::from(a.get(2).context(USAGE)?);
+    let arg = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let p = cube_core::paths::Paths::discover();
+    let v = Vault::open(&vdir)?;
+    let m = v.meta().clone();
+    let mo = m.moe.clone().context("not a mixture-of-experts model")?;
+    let n = mo.n_experts_total(m.layers);
+    let cf = arg("--counts").map(std::path::PathBuf::from).unwrap_or_else(|| hot::counts_path(&p.data, &vdir));
+    let c = hot::Counts::load(&cf, n).with_context(|| format!("no use counts: run cube chat ... --expert-use first ({})", cf.display()))?;
+    let gb: f64 = arg("--gb").map(|x| x.parse()).transpose()?.unwrap_or(5.0);
+    let mut by = arg("--by").unwrap_or_else(|| "reads".into());
+    anyhow::ensure!(by == "reads" || by == "uses" || by == "auto", "--by reads|uses|auto");
+    let out = hot::dir_for(&p.data, &vdir);
+    println!("{}: {n} experts; counts {}: {} uses, {} disk reads", vdir.display(), cf.display(), c.uses.iter().sum::<u64>(), c.reads.iter().sum::<u64>());
+    if let Some(f) = arg("--cover") {
+        let held = hot::Counts::load(std::path::Path::new(&f), n)?;
+        for b in ["reads", "uses"] {
+            let ch = hot::choose(&v, &m, &c, b, (gb * 1e9) as u64)?;
+            println!("ranked by {b}: {} experts in {gb} GB would serve {:.1}% of the {} disk reads in {f}", ch.len(), 100.0 * hot::cover(&ch, &held), held.reads.iter().sum::<u64>());
+        }
+        return Ok(());
+    }
+    // keep 2 GB free on the drive (an existing file is replaced, so its size counts as free)
+    let old = std::fs::metadata(out.join("hot.bin")).map(|x| x.len()).unwrap_or(0);
+    std::fs::create_dir_all(&out)?;
+    let free = cube_core::storage::free_bytes(&out) + old;
+    let budget = ((gb * 1e9) as u64).min(free.saturating_sub(2_000_000_000));
+    anyhow::ensure!(budget > 0, "{} has {:.1} GB free: not enough to keep 2 GB free", out.display(), free as f64 / 1e9);
+    if by == "auto" {
+        let f = arg("--held").context("--by auto needs --held FILE (use counts of a run left out of --counts)")?;
+        let held = hot::Counts::load(std::path::Path::new(&f), n)?;
+        let cv = |b: &str| -> Result<f64> { Ok(hot::cover(&hot::choose(&v, &m, &c, b, budget)?, &held)) };
+        let (r, u) = (cv("reads")?, cv("uses")?);
+        by = if u > r { "uses".into() } else { "reads".into() };
+        println!("held-out {f}: ranked by reads serves {:.1}%, by uses {:.1}% of its disk reads: by {by}", 100.0 * r, 100.0 * u);
+    }
+    let ch = hot::choose(&v, &m, &c, &by, budget)?;
+    println!("copying {} experts ranked by {by} ({:.2} GB of {:.2} GB allowed) to {}", ch.len(), ch.iter().map(|&i| v.stream(mo.expert_stream0 + i).padded).sum::<u64>() as f64 / 1e9, budget as f64 / 1e9, out.display());
+    let t0 = Instant::now();
+    let bytes = hot::build(&v, &m, &ch, &out, |k, t| {
+        if k % 50 == 0 || k == t {
+            eprint!("\r  {k}/{t} copied and checked ({:.0} s)   ", t0.elapsed().as_secs_f64());
+        }
+    })?;
+    eprintln!();
+    let h = hot::HotFile::open(&out, &v, &m)?;
+    println!("{} ({:.2} GB written, every copy checked against the vault's hash twice, {:.0} s)", h.describe(), bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
     Ok(())
 }
 

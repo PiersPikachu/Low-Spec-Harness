@@ -415,46 +415,65 @@ pub struct ExpertCache {
     pub read_threads: usize,
     /// misses read as part of a larger read (experts next to each other in the file, read as one)
     pub merged: u64,
+    /// per expert since load: uses, and reads from disk (NVMe file or vault): what `cube hot-experts` ranks by
+    pub uses: Vec<u64>,
+    pub reads: Vec<u64>,
+    /// the NVMe expert file: its reader and where each expert it holds is in it
+    hot: Option<(Io, HashMap<usize, (StreamEntry, cube_vault::hash::HashKind, u64)>)>,
+    /// misses read from the NVMe expert file
+    pub hot_hits: u64,
+    /// reads from the NVMe expert file whose bytes did not match the vault's hash (read from the vault instead)
+    pub hot_bad: u64,
 }
 
 /// The misses of one `start_many` call, being read on a background thread.
 pub struct MissRead {
     keys: Vec<usize>,
     stamp: u64,
-    handle: Option<std::thread::JoinHandle<Result<(Vec<(usize, AlignedBuf)>, f64, u64)>>>,
+    handle: Option<std::thread::JoinHandle<Result<(Vec<(usize, AlignedBuf)>, f64, u64, u64)>>>,
 }
 
 /// Read the experts `miss` (sorted by file offset): neighbours in the file become one read, split afterwards (the same
 /// bytes as one read each); up to `threads` reads in flight, issued in file order. Returns the blobs, the reading time
 /// (ms) and how many experts came from a merged read.
+#[cfg(test)]
 fn read_ordered(io: &Io, ents: &[StreamEntry], miss: &[usize], threads: usize) -> Result<(Vec<(usize, AlignedBuf)>, f64, u64)> {
+    let items: Vec<(usize, StreamEntry)> = miss.iter().map(|&k| (k, ents[k])).collect();
+    read_items(io, &items, threads)
+}
+
+/// `read_ordered` for (key, entry) pairs in file order.
+fn read_items(io: &Io, items: &[(usize, StreamEntry)], threads: usize) -> Result<(Vec<(usize, AlignedBuf)>, f64, u64)> {
     let t0 = Instant::now();
+    let ent: HashMap<usize, StreamEntry> = items.iter().copied().collect();
+    let ents = |k: usize| ent[&k];
     let mut runs: Vec<Vec<usize>> = Vec::new();
-    for &k in miss {
+    for &(k, _) in items {
         match runs.last_mut() {
-            Some(r) if { let p = &ents[*r.last().unwrap()]; p.off + p.padded == ents[k].off } => r.push(k),
+            Some(r) if { let p = ents(*r.last().unwrap()); p.off + p.padded == ents(k).off } => r.push(k),
             _ => runs.push(vec![k]),
         }
     }
     let merged: u64 = runs.iter().filter(|r| r.len() > 1).map(|r| r.len() as u64).sum();
     let read_run = |r: &Vec<usize>| -> Result<Vec<(usize, AlignedBuf)>> {
         if r.len() == 1 {
-            return Ok(vec![(r[0], io.read(&ents[r[0]], 1)?)]);
+            return Ok(vec![(r[0], io.read(&ents(r[0]), 1)?)]);
         }
-        let (a, z) = (&ents[r[0]], &ents[*r.last().unwrap()]);
+        let (a, z) = (ents(r[0]), ents(*r.last().unwrap()));
         let span = StreamEntry { off: a.off, size: z.off + z.padded - a.off, padded: z.off + z.padded - a.off, raw: 0, hash: 0 };
         let all = io.read(&span, 1)?;
         Ok(r.iter()
             .map(|&k| {
-                let o = (ents[k].off - a.off) as usize;
+                let e = ents(k);
+                let o = (e.off - a.off) as usize;
                 let mut b = AlignedBuf::new();
-                b.resize(ents[k].padded as usize);
-                b.copy_from_slice(&all[o..o + ents[k].padded as usize]);
+                b.resize(e.padded as usize);
+                b.copy_from_slice(&all[o..o + e.padded as usize]);
                 (k, b)
             })
             .collect())
     };
-    let mut out = Vec::with_capacity(miss.len());
+    let mut out = Vec::with_capacity(items.len());
     if threads <= 1 {
         for r in &runs {
             out.extend(read_run(r)?);
@@ -508,7 +527,22 @@ impl ExpertCache {
             queued: None,
             read_threads: 8,
             merged: 0,
+            uses: vec![0; nx],
+            reads: vec![0; nx],
+            hot: None,
+            hot_hits: 0,
+            hot_bad: 0,
         }
+    }
+
+    /// Read the experts the NVMe expert file holds from it from now on (same bytes, checked when it was opened).
+    pub fn attach_hot(&mut self, h: &crate::hot::HotFile, io: Io) {
+        self.hot = Some((io, h.at.clone()));
+    }
+
+    /// (experts in the NVMe expert file, misses read from it, of those not matching the vault's hash)
+    pub fn hot_stats(&self) -> Option<(usize, u64, u64)> {
+        self.hot.as_ref().map(|h| (h.1.len(), self.hot_hits, self.hot_bad))
     }
 
     /// Read the experts `ids` of layer `l` in the background, starting when the next `get_many` has read its own misses
@@ -538,6 +572,16 @@ impl ExpertCache {
     pub fn with_read_threads(mut self, n: usize) -> Self {
         self.read_threads = if n == 0 { 8 } else { n };
         self
+    }
+
+    /// Attach the NVMe expert file in `dir` (if set): checked against the vault's stream table first.
+    pub fn with_hot(mut self, dir: Option<&std::path::Path>, v: &Vault, m: &ModelMeta) -> Result<Self> {
+        if let Some(d) = dir {
+            let h = crate::hot::HotFile::open(d, v, m)?;
+            let io = Io::open(&h.path, 1, 8, false)?;
+            self.attach_hot(&h, io);
+        }
+        Ok(self)
     }
 
     /// `bytes` more RAM for the cache
@@ -628,6 +672,12 @@ impl ExpertCache {
         let miss_all: Vec<usize> = keys.iter().copied().filter(|k| !self.map.contains_key(k) && !on_dev(k, self)).collect();
         self.hits += (keys.len() - miss_all.len()) as u64;
         self.misses += miss_all.len() as u64;
+        for &k in &keys {
+            self.uses[k] += 1;
+        }
+        for &k in &miss_all {
+            self.reads[k] += 1;
+        }
         // in flight from the previous layer's prediction: joined in finish_many instead of read again
         let mut miss: Vec<usize> = miss_all.iter().copied().filter(|k| !self.pending.contains_key(k)).collect();
         miss.sort_by_key(|&k| self.entries[k].off);
@@ -645,10 +695,49 @@ impl ExpertCache {
                 None => None,
             })
             .collect();
+        // misses the NVMe expert file holds are read from it, at the same time as the rest from the vault
+        // check of a copy read from the NVMe file: (vault entry, hash kind, vault hash)
+        type Check = HashMap<usize, (StreamEntry, cube_vault::hash::HashKind, u64)>;
+        let (hot_items, cold, check): (Vec<(usize, StreamEntry)>, Vec<(usize, StreamEntry)>, Check) = match &self.hot {
+            Some((_, at)) => {
+                let (h, c): (Vec<usize>, Vec<usize>) = miss.iter().partition(|k| at.contains_key(k));
+                let mut hi: Vec<(usize, StreamEntry)> = h.iter().map(|k| (*k, at[k].0)).collect();
+                hi.sort_by_key(|x| x.1.off);
+                let check: Check = h.iter().map(|k| (*k, (self.entries[*k], at[k].1, at[k].2))).collect();
+                (hi, c.into_iter().map(|k| (k, self.entries[k])).collect(), check)
+            }
+            None => (vec![], miss.iter().map(|&k| (k, self.entries[k])).collect(), HashMap::new()),
+        };
+        self.hot_hits += hot_items.len() as u64;
         let handle = (!miss.is_empty()).then(|| {
             let (io, th) = (self.io.clone(), self.read_threads);
-            let ents: Vec<StreamEntry> = self.entries.clone();
-            std::thread::spawn(move || read_ordered(&io, &ents, &miss, th))
+            let hot_io = self.hot.as_ref().map(|h| h.0.clone());
+            std::thread::spawn(move || -> Result<(Vec<(usize, AlignedBuf)>, f64, u64, u64)> {
+                if hot_items.is_empty() {
+                    let (a, ms, mg) = read_items(&io, &cold, th)?;
+                    return Ok((a, ms, mg, 0));
+                }
+                let hio = hot_io.expect("NVMe items without the file");
+                std::thread::scope(|sc| {
+                    let h = sc.spawn(|| -> Result<(Vec<(usize, AlignedBuf)>, f64, u64, u64)> {
+                        let (mut b, ms, mg) = read_items(&hio, &hot_items, th)?;
+                        // every copy against the vault's hash; a mismatch is read from the vault instead
+                        let mut bad = 0;
+                        for (k, buf) in b.iter_mut() {
+                            let (e, kind, hash) = check[k];
+                            if kind.of(buf) != hash {
+                                bad += 1;
+                                *buf = io.read(&e, 1)?;
+                            }
+                        }
+                        Ok((b, ms, mg, bad))
+                    });
+                    let (mut a, ms, mg) = if cold.is_empty() { (vec![], 0.0, 0) } else { read_items(&io, &cold, th)? };
+                    let (b, ms2, mg2, bad) = h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??;
+                    a.extend(b);
+                    Ok((a, ms.max(ms2), mg + mg2, bad))
+                })
+            })
         });
         (now, MissRead { keys, stamp, handle })
     }
@@ -659,10 +748,11 @@ impl ExpertCache {
         let MissRead { keys, stamp, handle } = r;
         let got = match handle {
             Some(h) => {
-                let (got, ms, merged) = h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??;
+                let (got, ms, merged, bad) = h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??;
                 self.read_ms += ms;
                 t.read_ms += ms;
                 self.merged += merged;
+                self.hot_bad += bad;
                 got
             }
             None => vec![],

@@ -5,6 +5,7 @@ pub mod backend;
 pub mod kernels;
 pub mod model;
 pub mod graph;
+pub mod hot;
 pub mod patch;
 pub mod qwen4;
 pub mod sample;

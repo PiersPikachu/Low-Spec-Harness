@@ -63,6 +63,14 @@ pub trait Backend: Send {
     fn expert_cache(&self) -> Option<(u64, usize)> {
         None
     }
+    /// per expert since load: uses and disk reads (MoE)
+    fn expert_use(&self) -> Option<crate::hot::Counts> {
+        None
+    }
+    /// the NVMe expert file: (experts it holds, misses read from it, of those not matching the vault's hash)
+    fn hot_stats(&self) -> Option<(usize, u64, u64)> {
+        None
+    }
     /// measurement report of expert-route guesses (Qwen4 with `Options::route_probe`)
     fn route_probe(&self) -> Option<String> {
         None

@@ -208,7 +208,23 @@ impl Session {
         // the draft first: on the GPU it takes its VRAM before the target sizes its split
         let streams = m.moe.is_none() && o.resident_mb < total_mb;
         let draft = pool.install(|| open_draft(p, cfg, &vp, &vault, &o, streams))?;
+        // the NVMe expert file (cube hot-experts), if one was made for this vault and still matches it
+        let mut o = o;
+        let mut hot_note = None;
+        let hot_dir = cube_engine::hot::dir_for(&p.data, &vp);
+        if m.moe.is_some() && !cfg.bool("no_hot") && hot_dir.join("hot.json").exists() {
+            match cube_engine::hot::HotFile::open(&hot_dir, &vault, &m) {
+                Ok(h) => {
+                    hot_note = Some(h.describe());
+                    o.hot_dir = Some(hot_dir);
+                }
+                Err(e) => hot_note = Some(format!("NVMe expert file not used: {e:#}")),
+            }
+        }
         let (eng, mut how) = pool.install(|| open_backend(vault, o, cfg, how))?;
+        if let Some(n) = hot_note {
+            how = format!("{how}; {n}");
+        }
         // how that RAM was split (after the VRAM tiers: an output layer moved to the GPU gives its RAM to the cache)
         if let Some((cb, slots)) = eng.expert_cache() {
             how = format!("{how}; RAM split: {:.0} MB pinned, {:.0} MB expert cache (about {slots} experts)", eng.pinned_bytes() as f64 / 1e6, cb as f64 / 1e6);
@@ -480,9 +496,19 @@ impl Session {
                 let (eng, fed, stp, eosv, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &mut self.spec);
                 self.pool.install(|| gen_with(eng, sp, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
             };
+            let hot = self.eng.hot_stats();
             let experts = self.eng.expert_tiers().map(|(r, d, m, rc, dc)| {
                 let t = (r + d + m).max(1) as f64;
-                format!("experts since load: {:.0}% RAM ({rc} slots), {:.0}% VRAM ({dc} slots), {:.0}% read", 100.0 * r as f64 / t, 100.0 * d as f64 / t, 100.0 * m as f64 / t)
+                let base = format!("experts since load: {:.0}% RAM ({rc} slots), {:.0}% VRAM ({dc} slots)", 100.0 * r as f64 / t, 100.0 * d as f64 / t);
+                match hot {
+                    Some((hn, hh, bad)) => format!(
+                        "{base}, {:.0}% NVMe file ({hn} experts{}), {:.0}% read from the vault",
+                        100.0 * hh as f64 / t,
+                        if bad > 0 { format!(", {bad} copies did not match the vault and were read from it: rebuild the file") } else { String::new() },
+                        100.0 * m.saturating_sub(hh) as f64 / t
+                    ),
+                    None => format!("{base}, {:.0}% read", 100.0 * m as f64 / t),
+                }
             });
             let io = (st.decode_tokens > 0 && st.streamed_mb_tok > 0.0).then(|| {
                 let read_s = if st.read_mbps > 0.0 { st.streamed_mb_tok / st.read_mbps } else { 0.0 };
