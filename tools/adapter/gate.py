@@ -25,7 +25,7 @@ torch.manual_seed(a.seed)
 if a.src:
     base = json.load(open(a.src))
     base = base.get('text_config', base)
-    cfg = AutoConfig.for_model(a.model_type, **{k: v for k, v in base.items() if k not in ('architectures', 'auto_map', 'transformers_version')})
+    cfg = AutoConfig.for_model(a.model_type, **{k: v for k, v in base.items() if k not in ('architectures', 'auto_map', 'transformers_version', 'model_type', 'dtype', 'torch_dtype')})
 else:
     cfg = AutoConfig.for_model(a.model_type)
 small = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,

@@ -181,14 +181,22 @@ pub fn assess(repo: &str, hw: &Hw) -> Assessment {
         if mt == "gpt_oss" { "gptoss" } else { "moe" }
     } else if DENSE.contains(&mt.as_str()) && !(mt == "mistral" && !c["sliding_window"].is_null()) {
         "dense"
+    } else if let Some(af) = crate::adapter::for_model_type(&Paths::discover(), &mt) {
+        let gate = crate::adapter::gate_record(&Paths::discover(), &af, &mt);
+        step(&mut r, "Architecture", format!("{mt}: no built-in engine; architecture file {} runs it on the CPU graph engine ({})", af.arch.name, gate.as_ref().map_or("parity gate not run yet: Models > Adapter".to_string(), |g| format!("parity gate {}", g["result"].as_str().unwrap_or("?")))), if gate.as_ref().is_some_and(|g| g["result"] == "PASS") { "ok" } else { "warn" });
+        "graph"
     } else {
         let mut sup: Vec<&str> = DENSE.iter().chain(MOE.iter()).copied().collect();
         sup.sort();
-        step(&mut r, "Architecture", format!("{mt}: not supported by this engine (supported: {})", sup.join(", ")), "bad");
+        step(&mut r, "Architecture", format!("{mt}: not supported by this engine (supported: {}), and no architecture file lists it (docs/ADAPTER.md)", sup.join(", ")), "bad");
         r.verdict = "not compatible".into();
         return r;
     };
-    step(&mut r, "Architecture", format!("{mt} ({}) - supported", if kind != "dense" { "mixture of experts" } else { "dense decoder" }), "ok");
+    // the graph engine's speed: a dense or MoE decoder on the CPU
+    let graph_moe = kind == "graph" && (c["num_experts"].is_number() || c["num_local_experts"].is_number());
+    if kind != "graph" {
+        step(&mut r, "Architecture", format!("{mt} ({}) - supported", if kind != "dense" { "mixture of experts" } else { "dense decoder" }), "ok");
+    }
     let params: Vec<(String, f64)> = st["parameters"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(0.0))).collect()).unwrap_or_default();
     let total = st["total"].as_f64().unwrap_or_else(|| params.iter().map(|x| x.1).sum());
     let qm = q["quant_method"].as_str().unwrap_or("").to_lowercase();
@@ -230,8 +238,8 @@ pub fn assess(repo: &str, hw: &Hw) -> Assessment {
     let hid = c["hidden_size"].as_f64().unwrap_or(0.0);
     let fast = hw.ram_w + hw.vram;
     let (tier, tps);
-    if kind == "dense" {
-        if vault <= hw.vram - 0.5e9 && crate::gpu_available() {
+    if kind == "dense" || (kind == "graph" && !graph_moe) {
+        if kind == "dense" && vault <= hw.vram - 0.5e9 && crate::gpu_available() {
             tier = "fits in GPU memory".to_string();
             tps = GPU_GBPS / vault;
         } else if vault <= hw.ram_w {
@@ -358,6 +366,9 @@ pub struct Local {
     pub bytes: u64,
     /// its vault, when one with the expected name exists in a model folder
     pub vault: Option<PathBuf>,
+    /// kind "graph": the architecture file's name and its parity-gate result for this model type (None: not run)
+    pub arch: Option<String>,
+    pub gate: Option<String>,
 }
 
 pub fn kind_of(cfg: &J) -> (String, Option<String>) {
@@ -373,6 +384,16 @@ pub fn kind_of(cfg: &J) -> (String, Option<String>) {
         None
     };
     (mt, k.map(str::to_string))
+}
+
+/// `kind_of`, then an architecture file for the model type ("graph": the graph engine runs it).
+pub fn kind_of_p(p: &Paths, cfg: &J) -> (String, Option<String>) {
+    let (mt, k) = kind_of(cfg);
+    if k.is_some() {
+        return (mt, k);
+    }
+    let g = crate::adapter::for_model_type(p, &mt).map(|_| "graph".to_string());
+    (mt, g)
 }
 
 /// Checkpoint folders directly inside every model folder and the download folder.
@@ -397,10 +418,13 @@ pub fn local_checkpoints(p: &Paths, c: &Config) -> Vec<Local> {
                 continue;
             }
             let cfg: J = std::fs::read(d.join("config.json")).ok().and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or(J::Null);
-            let (mt, kind) = kind_of(&cfg);
+            let (mt, kind) = kind_of_p(p, &cfg);
             let name = d.file_name().unwrap().to_string_lossy().into_owned();
             let vn = vault_name(&name, kind.as_deref().unwrap_or(""));
+            let af = if kind.as_deref() == Some("graph") { crate::adapter::for_model_type(p, &mt) } else { None };
             out.push(Local {
+                arch: af.as_ref().map(|a| a.arch.name.clone()),
+                gate: af.as_ref().and_then(|a| crate::adapter::gate_record(p, a, &mt)).and_then(|g| g["result"].as_str().map(String::from)),
                 bytes: st.iter().map(|f| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)).sum(),
                 vault: vaults.iter().find(|(n, _)| *n == vn).map(|x| x.1.clone()),
                 dir: d,
@@ -416,15 +440,21 @@ pub fn local_checkpoints(p: &Paths, c: &Config) -> Vec<Local> {
 /// pack -> check -> tune a checkpoint folder into `dst_dir`; returns the vault path
 pub fn compress_local(p: &Paths, c: &Config, src: &Path, dst_dir: &Path, repo: Option<&str>, tune_after: bool, log: &mut dyn FnMut(String), stop: &(dyn Fn() -> bool + Sync)) -> Result<PathBuf> {
     let cfg: J = serde_json::from_slice(&std::fs::read(src.join("config.json")).context("config.json")?)?;
-    let (mt, kind) = kind_of(&cfg);
-    let kind = kind.ok_or_else(|| anyhow!("{mt}: not supported by this engine"))?;
+    let (mt, kind) = kind_of_p(p, &cfg);
+    let kind = kind.ok_or_else(|| anyhow!("{mt}: not supported by this engine, and no architecture file lists it (docs/ADAPTER.md)"))?;
+    let arch_file = if kind == "graph" { crate::adapter::for_model_type(p, &mt) } else { None };
+    if let Some(af) = &arch_file {
+        let r = crate::adapter::report(p, src)?;
+        anyhow::ensure!(r.can_pack(), "architecture file {} does not cover this checkpoint:\n{}", af.path.display(), r.lines().join("\n"));
+        log(format!("{mt}: no built-in engine; architecture file {} ({}) - {}", af.arch.name, af.path.display(), r.gate.as_ref().map_or("parity gate not run yet".to_string(), |g| format!("parity gate {}", g["result"].as_str().unwrap_or("?")))));
+    }
     let name = src.file_name().unwrap().to_string_lossy().into_owned();
     let vd = dst_dir.join(vault_name(&name, &kind));
     let need: u64 = std::fs::read_dir(src)?.flatten().filter(|e| e.path().extension().map_or(false, |x| x == "safetensors")).map(|e| e.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     std::fs::create_dir_all(dst_dir)?;
     let free = crate::storage::free_bytes(dst_dir);
     anyhow::ensure!(free > need + 2_000_000_000, "{} has {:.1} GB free; the vault needs up to {:.1} GB + 2 GB margin", dst_dir.display(), free as f64 / 1e9, need as f64 / 1e9);
-    log(format!("[1/3] compressing {} into {} ({})", src.display(), vd.display(), if kind == "gptoss" { "huffman4 + MXF2 experts, exact to the release" } else { "huffman4, lossless" }));
+    log(format!("[1/3] compressing {} into {} ({})", src.display(), vd.display(), if kind == "gptoss" { "huffman4 + MXF2 experts, exact to the release" } else if kind == "graph" { "huffman4, lossless, by tensor name with the architecture file" } else { "huffman4, lossless" }));
     if vd.exists() {
         std::fs::remove_dir_all(&vd)?;
     }
@@ -432,12 +462,16 @@ pub fn compress_local(p: &Paths, c: &Config, src: &Path, dst_dir: &Path, repo: O
     let t0 = Instant::now();
     let last = std::cell::Cell::new(Instant::now());
     let lg = std::cell::RefCell::new(&mut *log);
-    let r = cube_pack::pack(src, &vd, &opt, &|s: &str| {
+    let progress = |s: &str| {
         if last.get().elapsed().as_secs_f64() > 2.0 {
             last.set(Instant::now());
             (lg.borrow_mut())(format!("  {}", s.trim()));
         }
-    });
+    };
+    let r = match &arch_file {
+        Some(af) => cube_pack::pack_with_arch(src, &vd, &opt, &af.path, &progress),
+        None => cube_pack::pack(src, &vd, &opt, &progress),
+    };
     drop(lg);
     let r = match r {
         Ok(r) => r,
@@ -558,7 +592,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
                 ds.len().min(3),
                 cfg.i64("k").max(1)
             ));
-        } else if m.moe.is_some() && m.arch != cube_vault::meta::Arch::Qwen4Moe && m.level.is_none() && (cube_gpu::gpu().is_some() || std::env::var_os("CUBE_PLAN_TEST").is_some()) && cfg.str("mode") != "cpu" {
+        } else if m.moe.is_some() && m.arch != cube_vault::meta::Arch::Qwen4Moe && m.arch != cube_vault::meta::Arch::Graph && m.level.is_none() && (cube_gpu::gpu().is_some() || std::env::var_os("CUBE_PLAN_TEST").is_some()) && cfg.str("mode") != "cpu" {
             // (CUBE_PLAN_TEST: run the MoE plan's candidates and gate without a GPU - every candidate then runs on the CPU)
             // A mixture-of-experts model: attention (+ output) pinned, experts in a RAM LRU cache, experts evicted from it
             // kept in VRAM (the free VRAM - 600 MB), the rest read from disk. What the plan can move: the output layer

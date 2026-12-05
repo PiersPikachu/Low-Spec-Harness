@@ -37,6 +37,8 @@ scripts\checks\            checks you run on your machine, each writing data\log
   qwen4_answer.bat [V]       one short greedy reply from a packed Qwen4 vault (sanity check)
   qwen4_bench.bat [V] [N]    Qwen4 speed: CPU only vs VRAM tiers, with expert hit rates and disk reads per token
   adapter_check.bat [CK] [V] [A] an architecture file on a real model: pack --arch, verify-source, vs the native vault
+  adapter_gates.bat [TYPE]   parity gates of the architecture files against transformers (needs .venv)
+scripts\adapter\           venv_setup.bat: .venv with torch (CPU) + transformers 5.26.0 for the parity gates (~1 GB)
 tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
 crates\  docs\             the source and the vault format spec
 data\                      everything the harness writes (created on first run; not in git): settings, vaults,
@@ -335,6 +337,9 @@ windows and soft-caps, activations, residual arithmetic. Each value is an expres
 The graph engine runs it, from `cube serve` and the Chat tab. The packer stops and lists the tensors when the file
 and the checkpoint disagree.
 
+In the app, the Models tab shows which architecture file runs a downloaded checkpoint. **Adapter report** lists the
+blocks a file is missing; **Parity gate** checks the file against transformers with that checkpoint's config; then
+**Compress selected** packs it for the Chat tab. On the command line: `cube adapt`, `cube adapt-list`, `cube adapt-gate`.
 A file is checked against transformers on a tiny random model of that type (`tools/adapter/check_arch.py`).
 `docs/ADAPTER.md` has the format and the results:
 * 19 model types pass at relL2 ≤ 3.1e-6: Llama, Mistral, Qwen2, Qwen3, Gemma2, Gemma3, Phi-3, OLMo2, Granite,

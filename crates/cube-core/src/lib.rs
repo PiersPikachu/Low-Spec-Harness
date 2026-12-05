@@ -1,6 +1,7 @@
 //! The harness core: everything the app does that is not drawing — paths and settings, tokenizer and chat templates,
 //! reply parsing, tools, skills, conversations and the model session that runs the engine.
 
+pub mod adapter;
 pub mod convs;
 pub mod gate;
 pub mod hub;

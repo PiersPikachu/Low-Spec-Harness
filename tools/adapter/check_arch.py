@@ -21,8 +21,11 @@ def run(args, **kw):
     return r.returncode == 0
 
 
-ok = run([sys.executable, os.path.join(here, 'gate.py'), mt, ck] + extra)
-ok = ok and run([exe, 'pack', ck, v, '--arch', arch])
+if not run([sys.executable, os.path.join(here, 'gate.py'), mt, ck] + extra):
+    # no reference: transformers could not build this model type / config - says nothing about the file
+    print(f'GATE {mt} with {os.path.basename(arch)}: ERROR (no transformers reference model)')
+    sys.exit(2)
+ok = run([exe, 'pack', ck, v, '--arch', arch])
 ok = ok and run([exe, 'verify-source', v, ck])
 ok = ok and run([sys.executable, os.path.join(here, 'parity.py'), exe, v, os.path.join(ck, 'golden.json')])
 print(f'GATE {mt} with {os.path.basename(arch)}:', 'PASS' if ok else 'FAIL')

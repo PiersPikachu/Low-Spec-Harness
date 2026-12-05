@@ -905,6 +905,39 @@ fn hub_compress(a: &mut App, src: PathBuf, dst: PathBuf) {
     });
 }
 
+/// The adapter for a local checkpoint: its report, then (gate) the parity gate with its own config; the list refreshes.
+fn hub_adapt(a: &mut App, dir: PathBuf, gate: bool) {
+    if a.t.hub_busy {
+        return;
+    }
+    a.t.hub_busy = true;
+    let (p, tx) = (a.p.clone(), a.jtx.clone());
+    std::thread::spawn(move || {
+        let log = |s: String| {
+            let _ = tx.send(Job::Log(Tab::Models, s));
+        };
+        log(format!("adapter: {}", dir.display()));
+        match cube_core::adapter::report(&p, &dir) {
+            Ok(r) => {
+                for l in r.lines() {
+                    log(format!("  {l}"));
+                }
+                if gate {
+                    if let Some(af) = cube_core::adapter::for_model_type(&p, &r.model_type) {
+                        match cube_core::adapter::run_gate(&p, &af, &r.model_type, Some(&dir.join("config.json")), &mut |s| log(s)) {
+                            Ok(true) => log("the architecture file reproduces transformers for this model: 'Compress selected' packs it, the Chat tab runs it".into()),
+                            Ok(false) => log("the gate did not pass: the architecture file needs fixing for this model (docs/ADAPTER.md)".into()),
+                            Err(e) => log(format!("gate: {e:#}")),
+                        }
+                    }
+                }
+            }
+            Err(e) => log(format!("  {e:#}")),
+        }
+        let _ = tx.send(Job::Done(Tab::Models));
+    });
+}
+
 pub(crate) fn hub_tune(a: &mut App, v: PathBuf) {
     if a.t.hub_busy || !release_chat(a) {
         return;
@@ -1083,10 +1116,15 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
                                 ui.label(format!("{:.1} GB", l.bytes as f64 / 1e9));
                             });
                             r.col(|ui| {
+                                let arch = match (&l.arch, &l.gate) {
+                                    (Some(n), Some(g)) => format!(" - architecture file {n}, gate {g}"),
+                                    (Some(n), None) => format!(" - architecture file {n}, gate not run"),
+                                    _ => String::new(),
+                                };
                                 ui.label(match (&l.kind, &l.vault) {
-                                    (None, _) => RichText::new("not supported by this engine").color(BAD),
-                                    (_, Some(v)) => RichText::new(format!("compressed: {}", v.display())).color(ASST),
-                                    _ => RichText::new("not compressed yet").color(TOOL),
+                                    (None, _) => RichText::new("no engine or architecture file (Adapter report)").color(BAD),
+                                    (_, Some(v)) => RichText::new(format!("compressed: {}{arch}", v.display())).color(ASST),
+                                    _ => RichText::new(format!("not compressed yet{arch}")).color(if l.gate.as_deref().is_some_and(|g| g != "PASS") { BAD } else { TOOL }),
                                 });
                             });
                         });
@@ -1127,6 +1165,26 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
                     if l.vault.is_some() { "\n\nA vault for it already exists and will be replaced." } else { "" }
                 );
                 a.ask("Compress checkpoint", &msg, Confirm::Compress(l.dir, dst));
+            }
+            if ui
+                .add_enabled(sel.is_some() && !a.t.hub_busy, egui::Button::new("Adapter report"))
+                .on_hover_text("Which engine or architecture file (architectures\\, data\\architectures\\) runs this checkpoint, and the tensors the file does not cover - the blocks it is missing")
+                .clicked()
+            {
+                hub_adapt(a, sel.clone().unwrap().dir, false);
+            }
+            let venv = cube_core::adapter::venv_python(&a.p).is_some();
+            let graph = sel.as_ref().is_some_and(|l| l.kind.as_deref() == Some("graph"));
+            if ui
+                .add_enabled(graph && venv && !a.t.hub_busy, egui::Button::new("Parity gate"))
+                .on_hover_text(if venv {
+                    "Check the architecture file against transformers: a tiny random model with this checkpoint's config settings, packed with the file, logits and greedy tokens compared (a few seconds)"
+                } else {
+                    "Needs the Python venv: run scripts\\adapter\\venv_setup.bat (transformers + torch in .venv, about 1 GB)"
+                })
+                .clicked()
+            {
+                hub_adapt(a, sel.clone().unwrap().dir, true);
             }
             if ui.add_enabled(sel.is_some() && !a.t.hub_busy, egui::Button::new("Uninstall checkpoint")).on_hover_text("Delete the selected downloaded checkpoint from disk (its vault, if any, stays)").clicked() {
                 let l = sel.clone().unwrap();

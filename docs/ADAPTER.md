@@ -130,9 +130,41 @@ Two mistakes were caught on the way:
 - **Older configs:** llama.json first read only `rope_parameters`, so Llama-3.2's `rope_scaling` was missed
   (relL2 6e-3, greedy still 12/12). The files now read both.
 
+## In the app and the command line (A3)
+
+- **Where files live:** `architectures\` (shipped) and `data\architectures\` (yours, searched first).
+- **Models tab, unsupported model type:**
+  - A local checkpoint whose type has no built-in engine but has a file shows as "architecture file X, gate PASS / not run".
+  - **Adapter report** lists what the file does not cover: tensors no op uses (the missing blocks) and tensors the ops
+    need.
+  - **Parity gate** runs the gate with that checkpoint's own config settings (in the `.venv`).
+  - **Compress selected** packs with the file and checks the vault; the Chat tab then runs it.
+- **Models tab, search and install:** the assessment of a Hugging Face repo accepts such types as well ("architecture
+  file X runs it on the CPU graph engine").
+- **Command line:**
+  - `cube adapt <checkpoint> [--gate] [--pack VAULT]`: the report, the gate with its config, packing.
+  - `cube adapt-list`: the files and their gate results.
+  - `cube adapt-gate [model_type]`: the gate for every file, default configs.
+  - `cube compress <checkpoint> <dir>`: what the Models tab's Compress does.
+- **Gate results** are kept in `data\adapter_gates.json` per file content, so an edited file needs a new gate.
+  - **ERROR:** transformers could not build a reference model. That says nothing about the file.
+- **Windows Python environment:** `scripts\adapter\venv_setup.bat` makes `.venv` in the harness folder: torch (CPU)
+  and transformers 5.26.0, about 1 GB. `scripts\checks\adapter_gates.bat` runs every gate.
+
+Checked in the container:
+- **CLI gates:** `cube adapt-gate` passes all 19 model types in 97 s.
+- **`cube adapt`:**
+  - Reports a built-in engine for qwen3.
+  - Reports "no architecture file" for falcon.
+  - Lists the 24 q/k LayerNorm tensors of a StableLM with `qk_layernorm` as the missing block, and `cube compress`
+    refuses that checkpoint.
+- **Real model:** OLMo-2-0425-1B-Instruct (olmo2, no built-in engine) is reported covered and packs (2.97 → 1.99 GB).
+  Its first 4 layers of real weights match transformers float32 at relL2 3.6e-6, greedy 12/12. The whole model in
+  float32 does not fit the container's 7 GB RAM.
+
 ## Not yet
 
 - **Blocks:** longrope and dynamic rope, attention sinks, MLA (DeepSeek), linear-attention / state-space layers
   (those need code, as Qwen4 did), StableLM / Cohere q-k LayerNorms.
 - **Engine:** GPU paths, saved prompt caches.
-- **App:** `cube adapt` and the Models tab (phase A3).
+- **App:** an editor for architecture files. Today you write the JSON by hand; the report says what is missing.

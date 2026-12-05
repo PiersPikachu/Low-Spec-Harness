@@ -41,6 +41,11 @@ const USAGE: &str = "usage:
                                         how often the target's next token is in each draft's top 1/2/3/4 (fixed text)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
   cube download <org/repo> <dir>        download a Hugging Face model's weights, configs and tokenizer (resumable)
+  cube adapt <checkpoint> [--gate] [--pack VAULT]   which engine / architecture file runs it, what the file misses;
+                                        --gate: parity gate with its config (needs .venv); --pack: pack with the file
+  cube adapt-list                       architecture files and their gate results
+  cube compress <checkpoint> <dir>      pack a checkpoint into <dir>/vault_<name>_huff and check it (as the Models tab)
+  cube adapt-gate [model_type]          parity gates for the architecture files (default configs; needs .venv)
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
   cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
@@ -162,6 +167,51 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("serve") => serve(&a),
+        Some("adapt") => adapt(&a),
+        Some("compress") => {
+            // what the Models tab's "Compress selected" does: pack (built-in engine or architecture file), check
+            let p = cube_core::paths::Paths::discover();
+            let c = cube_core::paths::Config::load(&p);
+            let (src, dst) = (std::path::PathBuf::from(a.get(2).context(USAGE)?), std::path::PathBuf::from(a.get(3).context(USAGE)?));
+            let v = cube_core::hub::compress_local(&p, &c, &src, &dst, None, false, &mut |s| println!("{s}"), &|| false)?;
+            println!("vault: {}", v.display());
+            Ok(())
+        }
+        Some("adapt-list") => {
+            let p = cube_core::paths::Paths::discover();
+            let (files, errs) = cube_core::adapter::list(&p);
+            for f in &files {
+                let gates: Vec<String> = f.arch.model_types.iter().map(|mt| format!("{mt}: {}", cube_core::adapter::gate_record(&p, f, mt).map_or("not gated".to_string(), |g| g["result"].as_str().unwrap_or("?").to_string()))).collect();
+                println!("{:<12} {}  [{}]", f.arch.name, f.path.display(), gates.join(", "));
+            }
+            for e in errs {
+                println!("unreadable: {e}");
+            }
+            Ok(())
+        }
+        Some("adapt-gate") => {
+            // the parity gate for every model type of every architecture file (default configs), or one model type
+            let p = cube_core::paths::Paths::discover();
+            let only = a.get(2).filter(|x| !x.starts_with("--")).cloned();
+            let (files, _) = cube_core::adapter::list(&p);
+            let mut bad = 0;
+            let mut n = 0;
+            for f in &files {
+                for mt in &f.arch.model_types {
+                    if only.as_ref().is_some_and(|o| o != mt) || cube_core::adapter::for_model_type(&p, mt).map(|x| x.path) != Some(f.path.clone()) {
+                        continue;
+                    }
+                    n += 1;
+                    if !cube_core::adapter::run_gate(&p, f, mt, None, &mut |s| println!("{s}"))? {
+                        bad += 1;
+                    }
+                }
+            }
+            println!("adapt-gate: {n} model types, {bad} failed");
+            anyhow::ensure!(n > 0, "no architecture file lists {}", only.unwrap_or_default());
+            anyhow::ensure!(bad == 0, "{bad} gates failed");
+            Ok(())
+        }
         Some("download") => {
             // resumable: files already complete are skipped, a partial one continues where it stopped
             let repo = a.get(2).context(USAGE)?;
@@ -861,6 +911,36 @@ fn bench(a: &[String]) -> Result<()> {
     if let Some(l) = tiers_line(&e) { println!("{l}"); }
     if let Some((pi, pu)) = e.prefetch_stats().filter(|_| e.opt.prefetch > 0) {
         println!("P prefetch={} issued={pi} used={pu} ({:.0}% of prefetches used)", e.opt.prefetch, 100.0 * pu as f64 / pi.max(1) as f64);
+    }
+    Ok(())
+}
+
+/// `cube adapt <checkpoint> [--gate] [--pack VAULT]`: which engine or architecture file runs a checkpoint, what the
+/// file misses; the parity gate with the checkpoint's own config; packing with the file.
+fn adapt(a: &[String]) -> Result<()> {
+    let p = cube_core::paths::Paths::discover();
+    let ck = std::path::PathBuf::from(a.get(2).context(USAGE)?);
+    let r = cube_core::adapter::report(&p, &ck)?;
+    for l in r.lines() {
+        println!("{l}");
+    }
+    if r.native.is_some() {
+        return Ok(());
+    }
+    let af = r.arch.as_ref().and_then(|_| cube_core::adapter::for_model_type(&p, &r.model_type));
+    if a.iter().any(|x| x == "--gate") {
+        let af = af.as_ref().context("no architecture file to gate")?;
+        let pass = cube_core::adapter::run_gate(&p, af, &r.model_type, Some(&ck.join("config.json")), &mut |s| println!("{s}"))?;
+        anyhow::ensure!(pass, "parity gate FAILED: the architecture file does not reproduce transformers for this config");
+    }
+    if let Some(i) = a.iter().position(|x| x == "--pack") {
+        let out = a.get(i + 1).context("--pack needs a vault folder")?;
+        anyhow::ensure!(r.can_pack(), "the architecture file does not cover this checkpoint (see above)");
+        let af = af.context("no architecture file")?;
+        let t0 = Instant::now();
+        let rep = cube_pack::pack_with_arch(&ck, std::path::Path::new(out), &cube_pack::Options::default(), &af.path, &|s: &str| eprint!("\r{s}      "))?;
+        eprintln!();
+        println!("packed {:?} with {}: {} streams, raw {:.1} MB -> {:.1} MB ({:.4}), lossy={}, {:.1}s", rep.arch, af.arch.name, rep.streams, rep.raw as f64 / 1e6, rep.stored as f64 / 1e6, rep.stored as f64 / rep.raw.max(1) as f64, rep.lossy, t0.elapsed().as_secs_f64());
     }
     Ok(())
 }
