@@ -376,7 +376,12 @@ pub struct ExpertCache {
     /// index of each layer among the MoE layers (None: dense layer, no experts)
     slots: Vec<Option<usize>>,
     entries: Vec<StreamEntry>,
-    cap: usize,
+    /// RAM for cached experts (bytes) and what they take now: the cache is full by bytes, not by a count sized for
+    /// the largest expert (compressed experts differ in size)
+    budget: u64,
+    used: u64,
+    /// the mean stored expert size, for `capacity()` (experts that fit in the budget)
+    mean: u64,
     map: HashMap<usize, (Blob, u64)>,
     tick: u64,
     pub hits: u64,
@@ -395,8 +400,14 @@ impl ExpertCache {
         let nx = mo.n_experts_total(layers);
         let entries: Vec<StreamEntry> = (0..nx).map(|i| *v.stream(mo.expert_stream0 + i)).collect();
         let xsz = entries.iter().map(|e| e.padded).max().unwrap_or(1).max(1);
-        let cap = ((budget / xsz as f64) as usize).max(mo.top_k).min(nx);
+        let total: u64 = entries.iter().map(|e| e.padded).sum();
+        let mean = (total / entries.len().max(1) as u64).max(1);
+        // at least one token's experts (top_k of the largest), at most all of them
+        let budget = (budget.max(0.0) as u64).max(mo.top_k as u64 * xsz).min(total.max(mo.top_k as u64 * xsz));
         ExpertCache {
+            budget,
+            used: 0,
+            mean,
             dev: None,
             dev_hits: 0,
             io,
@@ -404,7 +415,6 @@ impl ExpertCache {
             ne: mo.experts,
             slots: (0..layers).map(|l| mo.slot(l)).collect(),
             entries,
-            cap,
             map: HashMap::new(),
             tick: 0,
             hits: 0,
@@ -442,12 +452,34 @@ impl ExpertCache {
     }
     /// `bytes` more RAM for the cache
     pub fn grow(&mut self, bytes: u64) {
-        let xsz = self.entries.iter().map(|e| e.padded).max().unwrap_or(1).max(1);
-        self.cap = (self.cap + (bytes / xsz) as usize).min(self.entries.len());
+        self.budget += bytes;
     }
 
+    /// experts of the mean stored size that fit in the RAM budget
     pub fn capacity(&self) -> usize {
-        self.cap
+        ((self.budget / self.mean) as usize).min(self.entries.len())
+    }
+
+    /// RAM budget and what the cached experts take (bytes)
+    pub fn bytes(&self) -> (u64, u64) {
+        (self.budget, self.used)
+    }
+
+    /// Evict least recently used experts (not used by the call in progress, `stamp`) into the device tier until
+    /// `need` more bytes fit; false when only this call's experts are left.
+    fn make_room(&mut self, need: u64, stamp: u64) -> Result<bool> {
+        while self.used + need > self.budget {
+            let victim = self.map.iter().filter(|(_, v)| v.1 < stamp).min_by_key(|(_, v)| v.1).map(|(k, _)| *k);
+            let Some(vk) = victim else { return Ok(false) };
+            if let Some((vb, _)) = self.map.remove(&vk) {
+                self.used -= vb.len() as u64;
+                // RAM evicts into the device tier: together they hold more experts than either alone
+                if let Some(d) = self.dev.as_mut() {
+                    d.insert(vk, &vb)?;
+                }
+            }
+        }
+        Ok(true)
     }
     pub fn first_stream(&self) -> usize {
         self.s0
@@ -527,38 +559,21 @@ impl ExpertCache {
         }
         let out: Vec<Option<Blob>> = keys.iter().map(|k| self.map.get(k).map(|x| x.0.clone()).or_else(|| fresh.get(k).cloned())).collect();
         for (k, b) in fresh {
-            if self.map.len() >= self.cap {
-                let victim = self.map.iter().filter(|(_, v)| v.1 < stamp).min_by_key(|(_, v)| v.1).map(|(k, _)| *k);
-                match victim {
-                    Some(vk) => {
-                        // RAM evicts into the device tier: together they hold more experts than either alone
-                        if let Some((vb, _)) = self.map.remove(&vk) {
-                            if let Some(d) = self.dev.as_mut() {
-                                d.insert(vk, &vb)?;
-                            }
-                        }
-                    }
-                    None => {
-                        // RAM holds only this call's experts: the device tier takes the overflow instead of dropping it
-                        if let Some(d) = self.dev.as_mut() {
-                            d.insert(k, &b)?;
-                        }
-                        continue;
-                    }
+            if !self.make_room(b.len() as u64, stamp)? {
+                // RAM holds only this call's experts: the device tier takes the overflow instead of dropping it
+                if let Some(d) = self.dev.as_mut() {
+                    d.insert(k, &b)?;
                 }
+                continue;
             }
+            self.used += b.len() as u64;
             self.map.insert(k, (b, stamp));
         }
         for (k, b) in extra {
-            if self.map.len() >= self.cap {
-                let victim = self.map.iter().filter(|(_, v)| v.1 < stamp).min_by_key(|(_, v)| v.1).map(|(k, _)| *k);
-                let Some(vk) = victim else { break };
-                if let Some((vb, _)) = self.map.remove(&vk) {
-                    if let Some(d) = self.dev.as_mut() {
-                        d.insert(vk, &vb)?;
-                    }
-                }
+            if !self.make_room(b.len() as u64, stamp)? {
+                break;
             }
+            self.used += b.len() as u64;
             self.map.insert(k, (b, stamp - 1));
         }
         Ok(out)

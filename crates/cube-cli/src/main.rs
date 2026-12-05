@@ -306,6 +306,14 @@ fn info(dir: &str) -> Result<()> {
         v.legacy_version.is_none(),
         if v.single_file() { ", single file" } else { "" }
     );
+    if let Some(mo) = &m.moe {
+        // what the RAM expert cache works with: experts differ in stored size
+        let n = mo.n_experts_total(m.layers);
+        let sz: Vec<u64> = (0..n).map(|i| v.stream(mo.expert_stream0 + i).padded).collect();
+        let (mn, mx) = (sz.iter().min().copied().unwrap_or(0), sz.iter().max().copied().unwrap_or(0));
+        let mean = sz.iter().sum::<u64>() as f64 / n.max(1) as f64;
+        println!("experts: {n} streams, stored size min {:.2} / mean {:.2} / max {:.2} MB", mn as f64 / 1e6, mean / 1e6, mx as f64 / 1e6);
+    }
     println!("{}", serde_json::to_string_pretty(m)?);
     let total: u64 = v.manifest.streams.iter().map(|s| s.e.padded).sum();
     println!("{} streams, {:.3} GB; resident {} floats; rope table {}", v.n_streams(), total as f64 / 1e9, v.resident().len(), v.manifest.rope_inv.len());

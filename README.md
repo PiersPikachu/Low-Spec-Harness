@@ -259,6 +259,11 @@ writes a random test patch; `scripts\checks\patch_check.bat <vault>` checks that
 
 ## MoE: VRAM expert tier and next-layer prefetch
 
+* The RAM expert cache is filled by bytes: experts of different stored sizes share its budget. It used to count slots
+  sized for the largest expert. `cube info <vault>` shows the min / mean / max stored expert size.
+  Tiny Qwen4 fixture parity passes with byte budgets of 0.05 / 0.2 / 0.5 MB: at 0.5 MB, 1449 RAM hits and 1362 reads.
+  With a device stand-in, 552 experts came from the device tier.
+
 * Qwen3-MoE now has the VRAM tier gpt-oss has: experts evicted from the RAM cache move to VRAM (compressed, as in the
   vault, with their decode tables) and run there on the dense engine's huffman4 / rans4 kernels; the output layer
   goes to VRAM too. On by default when a CUDA device is present (both MoE kinds), `cube serve <moe vault> --gpu`.
