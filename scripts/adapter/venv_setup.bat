@@ -8,17 +8,28 @@ cd /d "%~dp0..\.."
 set "ROOT=%CD%\"
 if not exist data\logs mkdir data\logs
 set "LOG=data\logs\adapter_venv_log.txt"
-call "%ROOT%tools\storage_optimizer\find_py.bat"
-if not defined PY (
-  echo no Python found: install Python 3.10 or newer from python.org > "%LOG%"
+rem a released Python 3.10 or newer (pip refuses transformers on a pre-release such as 3.10.0rc2): the py launcher's
+rem newest first, then the Python the other tools use
+set "VPY="
+for %%V in (3.13 3.12 3.11 3.10) do if not defined VPY (
+  py -%%V -c "import sys; sys.exit(0 if sys.version_info.releaselevel == 'final' else 1)" >nul 2>&1 && set "VPY=py -%%V"
+)
+if not defined VPY (
+  call "%ROOT%tools\storage_optimizer\find_py.bat"
+)
+if not defined VPY if defined PY (
+  "%PY%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.version_info.releaselevel == 'final' else 1)" >nul 2>&1 && set VPY="%PY%"
+)
+if not defined VPY (
+  echo no released Python 3.10 or newer found: install one from python.org > "%LOG%"
   type "%LOG%"
   goto :end
 )
-echo [%date% %time%] Python: %PY% > "%LOG%"
-"%PY%" --version >> "%LOG%" 2>&1
+echo [%date% %time%] Python: %VPY% > "%LOG%"
+%VPY% --version >> "%LOG%" 2>&1
 if not exist .venv\Scripts\python.exe (
   echo [%time%] 1/4 creating .venv
-  "%PY%" -m venv .venv >> "%LOG%" 2>&1
+  %VPY% -m venv .venv >> "%LOG%" 2>&1
 )
 if not exist .venv\Scripts\python.exe (
   echo [%time%] could not create .venv - see %LOG%
