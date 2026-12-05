@@ -47,6 +47,11 @@ pub trait Backend: Send {
     fn load_kv(&mut self, _path: &std::path::Path, _tokens: &[u32]) -> Result<()> {
         anyhow::bail!("this backend cannot load a KV cache")
     }
+    /// The engine can save its state only at the end of a forward (recurrent layers): the session then runs the shared
+    /// prompt prefix as forwards of its own, so a prompt cache can be saved at exactly its end.
+    fn prefix_split(&self) -> bool {
+        false
+    }
     fn expert_stats(&self) -> Option<(u64, u64, usize)> {
         None
     }

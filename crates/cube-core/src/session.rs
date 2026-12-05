@@ -110,6 +110,30 @@ pub fn think_shape(template: &str, think: bool, msgs: &[J]) -> Vec<J> {
         .collect()
 }
 
+/// The rendered prompt ends with `<think>` (optionally a new line after it): the template opened the reasoning block.
+fn ends_in_think(tok: &Tok, ids: &[u32]) -> bool {
+    let tail = &ids[ids.len().saturating_sub(3)..];
+    tok.decode(tail, false).trim_end().ends_with("<think>")
+}
+
+/// Templates that read an earlier assistant turn's reasoning from `reasoning_content` and keep it (Qwen4's
+/// `preserve_thinking`): give them the reasoning the harness stores as `thinking`.
+pub fn reasoning_shape(template: &str, msgs: Vec<J>) -> Vec<J> {
+    if !(template.contains("reasoning_content") && template.contains("preserve_thinking")) {
+        return msgs;
+    }
+    msgs.into_iter()
+        .map(|mut m| {
+            if m["role"] == "assistant" && m.get("reasoning_content").is_none() {
+                if let Some(t) = m["thinking"].as_str().filter(|t| !t.trim().is_empty()) {
+                    m["reasoning_content"] = J::String(t.to_string());
+                }
+            }
+            m
+        })
+        .collect()
+}
+
 fn kw_think(think: bool) -> Map<String, J> {
     let mut m = Map::new();
     m.insert("enable_thinking".into(), J::Bool(think));
@@ -147,8 +171,12 @@ impl Session {
         // tokens per weight pass when reading a prompt: a dense model that streams pays one SSD read per pass, so read more
         // tokens per pass (Config prefill_batch, 0 = auto: 64 when it streams; at least 32, the tree's node limit)
         let pb = cfg.i64("prefill_batch");
+        let qwen4 = m.arch == cube_vault::meta::Arch::Qwen4Moe;
         if pb > 0 {
-            o.batch = (pb as usize).clamp(32, 512);
+            o.batch = (pb as usize).clamp(32, if qwen4 { 4096 } else { 512 });
+        } else if qwen4 {
+            // a pass over a batch of prompt tokens reads nearly every expert of every layer: fewer, larger passes
+            o.batch = 1024;
         } else if m.moe.is_none() && o.resident_mb < total_mb {
             o.batch = 64;
         }
@@ -260,7 +288,8 @@ impl Session {
     fn ids(&self, msgs: &[J], tools: &[J]) -> Result<Vec<u32>> {
         let t = if tools.is_empty() { None } else { Some(J::Array(tools.to_vec())) };
         let think = self.cfg.bool("think");
-        let msgs = think_shape(self.tok.chat_template.as_deref().unwrap_or(""), think, msgs);
+        let tpl = self.tok.chat_template.as_deref().unwrap_or("");
+        let msgs = reasoning_shape(tpl, think_shape(tpl, think, msgs));
         self.tok.apply(&J::Array(msgs), t.as_ref(), &kw_think(think))
     }
 
@@ -362,6 +391,8 @@ impl Session {
                 }
             }
             let pre = cont.clone();
+            // a template that opens the reasoning itself (Qwen4: the prompt ends in `<think>`): the output starts inside it
+            let open_think = self.chat_mode && ends_in_think(&self.tok, &ids);
             if self.chat_mode {
                 ids.extend_from_slice(&pre);
             }
@@ -395,6 +426,7 @@ impl Session {
                     all.extend_from_slice(o);
                     let v: Vec<u32> = all.iter().copied().filter(|t| !eos.contains(t)).collect();
                     let raw_now = tok_ref.decode(&v, false).replace("<|endoftext|>", "");
+                    let raw_now = if open_think { format!("<think>{raw_now}") } else { raw_now };
                     let r = parse_reply(&raw_now);
                     let pc = if has_tools { partial_call(&raw_now) } else { None };
                     if let Some(pc) = &pc {
@@ -458,6 +490,7 @@ impl Session {
                 continue;
             }
             let raw = self.decode(&out_all);
+            let raw = if open_think { format!("<think>{raw}") } else { raw };
             let r = parse_reply(&raw);
             if cut_at.is_none() && end == End::Max && has_tools {
                 // the token limit hit mid-file: save what is complete
@@ -551,11 +584,19 @@ impl Session {
             } else if chunk.is_some() {
                 // <tool_call> models: store the call we completed, not the cut-off text
                 let before = parse_reply(raw.split("<tool_call>").next().unwrap_or("")).answer;
-                msg["content"] = J::String(format!(
-                    "{}<tool_call>\n{}\n</tool_call>",
-                    if before.is_empty() { String::new() } else { before + "\n" },
+                let call = if raw.contains("<function=") {
+                    // the XML form the model wrote (Qwen4)
+                    let mut x = format!("<function={}>\n", calls[0].0);
+                    if let J::Object(o) = &calls[0].1 {
+                        for (k, v) in o {
+                            x += &format!("<parameter={k}>\n{}\n</parameter>\n", v.as_str().map_or_else(|| v.to_string(), str::to_string));
+                        }
+                    }
+                    x + "</function>"
+                } else {
                     serde_json::to_string(&json!({"name": calls[0].0, "arguments": calls[0].1})).unwrap()
-                ));
+                };
+                msg["content"] = J::String(format!("{}<tool_call>\n{call}\n</tool_call>", if before.is_empty() { String::new() } else { before + "\n" }));
             }
             new_msgs.push(msg);
             if calls.is_empty() || cut_ui || should_stop() {
@@ -736,6 +777,18 @@ fn gen_with(
             }
         }
     }
+    let prefill_all = ids.len() - lcp;
+    // an engine with recurrent state (Qwen4) can save it only where a forward ends: run the shared prefix on its own
+    if let Some(c) = pc.as_ref().filter(|c| eng.prefix_split() && !loaded && !c.file.exists() && lcp < c.prefix.len()) {
+        let bs = eng.batch().max(1);
+        for ch in ids[lcp..c.prefix.len()].chunks(bs) {
+            if let Err(e) = eng.forward(ch, 0, false) {
+                reset(eng, draft, fed);
+                return Err(e);
+            }
+        }
+        lcp = c.prefix.len();
+    }
     let new = &ids[lcp..];
     stop.store(false, Ordering::SeqCst);
     let st2 = stop.clone();
@@ -774,7 +827,7 @@ fn gen_with(
             return Err(e);
         }
     };
-    st.prefill_tokens = new.len();
+    st.prefill_tokens = prefill_all;
     if let (Some(c), Some(d)) = (pc.as_ref(), draft.as_ref()) {
         if let Some(f) = c.draft_file.as_ref().filter(|f| !f.exists() && d.pos() >= c.prefix.len()) {
             if std::fs::create_dir_all(f.parent().unwrap()).is_ok() {

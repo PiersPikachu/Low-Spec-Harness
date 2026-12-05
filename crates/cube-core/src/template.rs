@@ -213,7 +213,11 @@ pub fn render_template(src: &str, messages: &J, tools: Option<&J>, add_generatio
     env.add_filter("tojson", tojson);
     env.add_function("raise_exception", |msg: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, msg)) });
     env.add_function("strftime_now", |fmt: String| -> String { chrono::Local::now().format(&fmt).to_string() });
-    env.add_template("chat", src).map_err(|e| anyhow!("chat template: {e:#}"))?;
+    // transformers' `{% generation %}...{% endgeneration %}` only marks the assistant tokens for training masks: it
+    // renders its body as is. minijinja has no such tag, so it becomes an always-true `if` (whitespace control kept).
+    let gen = regex::Regex::new(r"\{%(-?)\s*(end)?generation\s*(-?)%\}").unwrap();
+    let src = gen.replace_all(src, |c: &regex::Captures| if c.get(2).is_some() { format!("{{%{} endif {}%}}", &c[1], &c[3]) } else { format!("{{%{} if true {}%}}", &c[1], &c[3]) });
+    env.add_template_owned("chat", src.into_owned()).map_err(|e| anyhow!("chat template: {e:#}"))?;
     let mut ctx = serde_json::Map::new();
     for (k, v) in special {
         ctx.insert(k.clone(), v.clone());
@@ -248,6 +252,14 @@ pub fn check_vocab(tok: &Tok, rows: usize, vault: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod vocab_tests {
+    #[test]
+    fn generation_tags_render_their_body() {
+        let src = "{%- for m in messages -%}<{{ m.role }}>{%- generation -%}{{ m.content }}{%- endgeneration -%}\n{%- endfor -%}{% generation %}!{% endgeneration %}";
+        let msgs = serde_json::json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]);
+        let out = super::render_template(src, &msgs, None, false, &Default::default(), &Default::default()).unwrap();
+        assert_eq!(out, "<user>a<assistant>b!"); // `-%}` also eats the new line after it, as in Jinja2
+    }
+
     use super::*;
 
     fn tok(vocab: &str) -> Tok {

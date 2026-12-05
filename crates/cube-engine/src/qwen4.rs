@@ -90,6 +90,8 @@ pub struct Qwen4Engine {
     /// stream headers of the n-gram tables (sub-blob offsets), read once
     tab_hdr: HashMap<usize, Vec<u64>>,
     mixer_norm: (usize, usize),
+    /// the final hyper-connection mixer stream (two small matrices), read once
+    mixer: Vec<u8>,
     inv: Vec<f32>,
     eos: u32,
     pub pos: usize,
@@ -240,7 +242,9 @@ impl Qwen4Engine {
         let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
         let experts = ExpertCache::new(&vault, &mo, m.layers, budget, io.buffered_only());
         let embed = Embed::open(&vault, &m)?;
+        let mixer = vault.read_stream_checked(q.mixer_stream)?;
         let mut e = Qwen4Engine {
+            mixer,
             abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             logits: vec![0.0; m.vocab],
             all_logits: vec![],
@@ -759,8 +763,7 @@ impl Qwen4Engine {
         if logits > 0 {
             let t0 = Instant::now();
             let nlg = if logits == 2 { n } else { 1 };
-            let mb = self.vault.read_stream(self.q.mixer_stream)?;
-            let ms = stream::sub_blobs(&mb)?;
+            let ms = stream::sub_blobs(&self.mixer)?;
             let mm: Vec<Mat> = ms.iter().map(|b| kernels::mat_of(self.m.codec, b)).collect::<Result<_>>()?;
             let hc = Hc { down: 0, up: 1, inject: usize::MAX, norm: self.mixer_norm };
             let (xn, _) = self.gated_residual(&mm, &hc, &hyper[(n - nlg) * c * h..], nlg, false);
@@ -779,8 +782,8 @@ impl Qwen4Engine {
             self.timing.lm_ms = t0.elapsed().as_secs_f64() * 1e3;
             self.timing.comp_ms += self.timing.lm_ms;
         }
-        // a state to come back to: after a prompt (several tokens), the newest SNAPS of them
-        if n > 1 {
+        // a state to come back to: after a prompt (several tokens, or a part of one: no logits), the newest SNAPS of them
+        if n > 1 || logits == 0 {
             self.snaps.retain(|s| s.pos < self.pos);
             self.snaps.push(self.snapshot());
             if self.snaps.len() > SNAPS {
@@ -865,5 +868,134 @@ impl crate::backend::Backend for Qwen4Engine {
     }
     fn expert_stats(&self) -> Option<(u64, u64, usize)> {
         Some((self.experts.hits, self.experts.misses, self.experts.capacity()))
+    }
+    fn kv_tag(&self) -> Option<String> {
+        Some("qwen4-cpu-f32".into())
+    }
+    fn prefix_split(&self) -> bool {
+        true
+    }
+    fn save_kv(&self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        Qwen4Engine::save_kv(self, path, tokens)
+    }
+    fn load_kv(&mut self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        Qwen4Engine::load_kv(self, path, tokens)
+    }
+}
+
+const Q4KV: &[u8; 4] = b"Q4KV";
+
+fn put_f32(w: &mut dyn std::io::Write, x: &[f32]) -> Result<()> {
+    w.write_all(&(x.len() as u64).to_le_bytes())?;
+    w.write_all(crate::model::as_bytes(x))?;
+    Ok(())
+}
+
+fn get_f32(r: &mut dyn std::io::Read, x: &mut Vec<f32>) -> Result<()> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    let n = u64::from_le_bytes(b) as usize;
+    ensure!(n <= 1 << 34, "prompt cache: bad length");
+    x.resize(n, 0.0);
+    r.read_exact(crate::model::as_bytes_mut(&mut x[..]))?;
+    Ok(())
+}
+
+impl Qwen4Engine {
+    /// Saved prompt cache: the attention layers' K / V / indexer keys of positions [0, n) and the DeltaNet + PLE state
+    /// at n - which exists only as the snapshot a forward ending at n left (the session runs the prefix that way).
+    pub fn save_kv(&self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        use std::io::Write;
+        let n = tokens.len();
+        ensure!(n <= self.pos && self.toks[..n] == *tokens, "save_kv: the engine does not hold these {n} tokens");
+        let snap = if n == self.pos { self.snapshot() } else { self.snaps.iter().find(|s| s.pos == n).cloned().with_context(|| format!("no state saved at position {n}"))? };
+        let tmp = path.with_extension("tmp");
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&tmp)?);
+        w.write_all(Q4KV)?;
+        for v in [n as u32, self.m.layers as u32, (self.m.kv_heads * self.m.head_dim) as u32, self.q.idx_dim as u32] {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        w.write_all(crate::model::as_bytes(tokens))?;
+        let (kvd, di, rr) = (self.m.kv_heads * self.m.head_dim, self.q.idx_dim, self.q.idx_ratio);
+        for (l, st) in self.st.iter().enumerate() {
+            match st {
+                St::Qsa { k, v, ik, gk } => {
+                    put_f32(&mut w, &k[..n * kvd])?;
+                    put_f32(&mut w, &v[..n * kvd])?;
+                    put_f32(&mut w, &ik[..n * di])?;
+                    put_f32(&mut w, &gk[..n / rr * di])?;
+                }
+                St::Lin { .. } => {
+                    let (c, s) = snap.lin[l].as_ref().context("snapshot layout")?;
+                    for h in c {
+                        put_f32(&mut w, h)?;
+                    }
+                    put_f32(&mut w, s)?;
+                }
+            }
+        }
+        for p in &snap.ple {
+            w.write_all(&(p.ids.len() as u32).to_le_bytes())?;
+            w.write_all(crate::model::as_bytes(&p.ids))?;
+            w.write_all(&(p.hist.len() as u32).to_le_bytes())?;
+            for h in &p.hist {
+                put_f32(&mut w, h)?;
+            }
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load_kv(&mut self, path: &std::path::Path, tokens: &[u32]) -> Result<()> {
+        use std::io::Read;
+        let n = tokens.len();
+        ensure!(n < self.opt.ctx, "cached prompt of {n} tokens does not fit the context {}", self.opt.ctx);
+        let mut r = std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(path)?);
+        let mut hd = [0u8; 20];
+        r.read_exact(&mut hd)?;
+        let u = |i: usize| u32::from_le_bytes(hd[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+        let (kvd, di, rr) = (self.m.kv_heads * self.m.head_dim, self.q.idx_dim, self.q.idx_ratio);
+        ensure!(&hd[..4] == Q4KV && u(0) == n && u(1) == self.m.layers && u(2) == kvd && u(3) == di, "prompt cache {} does not match this model", path.display());
+        let mut tb = vec![0u32; n];
+        r.read_exact(crate::model::as_bytes_mut(&mut tb))?;
+        ensure!(tb == tokens, "prompt cache {} holds other tokens", path.display());
+        self.fresh_state();
+        self.snaps.clear();
+        let mut buf = vec![];
+        for st in self.st.iter_mut() {
+            match st {
+                St::Qsa { k, v, ik, gk } => {
+                    for (dst, len) in [(&mut *k, n * kvd), (&mut *v, n * kvd), (&mut *ik, n * di), (&mut *gk, n / rr * di)] {
+                        get_f32(&mut r, &mut buf)?;
+                        ensure!(buf.len() == len, "prompt cache: size mismatch");
+                        dst[..len].copy_from_slice(&buf);
+                    }
+                }
+                St::Lin { conv, s } => {
+                    for h in conv.iter_mut() {
+                        get_f32(&mut r, &mut buf)?;
+                        ensure!(buf.len() == h.len(), "prompt cache: size mismatch");
+                        h.copy_from_slice(&buf);
+                    }
+                    get_f32(&mut r, &mut buf)?;
+                    ensure!(buf.len() == s.len(), "prompt cache: size mismatch");
+                    s.copy_from_slice(&buf);
+                }
+            }
+        }
+        for p in self.ple_st.iter_mut() {
+            let mut b4 = [0u8; 4];
+            r.read_exact(&mut b4)?;
+            p.ids = vec![0u32; u32::from_le_bytes(b4) as usize];
+            r.read_exact(crate::model::as_bytes_mut(&mut p.ids))?;
+            r.read_exact(&mut b4)?;
+            p.hist = (0..u32::from_le_bytes(b4)).map(|_| get_f32(&mut r, &mut buf).map(|_| buf.clone())).collect::<Result<_>>()?;
+        }
+        self.pos = n;
+        self.toks = tokens.to_vec();
+        self.snaps.push(self.snapshot());
+        Ok(())
     }
 }

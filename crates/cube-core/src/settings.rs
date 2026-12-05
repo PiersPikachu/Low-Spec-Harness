@@ -22,6 +22,7 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
     let moe = m.moe.is_some();
     let gptoss = m.arch == Arch::Gptoss || mtype == "gpt_oss";
     let qwen = mtype.starts_with("qwen3") || name.contains("qwen3");
+    let qwen4 = m.arch == Arch::Qwen4Moe || mtype.starts_with("qwen4");
     let hermes = name.contains("hermes");
     let think = gptoss || tmpl.contains("enable_thinking") || tmpl.contains("<think>");
     let mut notes: Vec<String> = Vec::new();
@@ -34,6 +35,14 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
     } else if hermes {
         s = json!({"temp": 0.6, "top_p": 0.95, "top_k": 20, "max_new": 2048, "ctx": 8192}).as_object().unwrap().clone();
         notes.push("Hermes 4 (model card): temperature 0.6, top_p 0.95, top_k 20; reasons inside <think>.".into());
+    } else if qwen4 {
+        s = json!({"temp": 1.0, "top_p": 0.95, "top_k": 20, "max_new": 4096, "ctx": 16384}).as_object().unwrap().clone();
+        notes.push("Qwen4 (generation_config): temperature 1.0, top_p 0.95, top_k 20. It reasons inside <think> unless thinking is off.".into());
+        if let Some(q) = &m.qwen4 {
+            let qsa = q.layer_kinds.iter().filter(|&&k| k == 1).count();
+            let fixed = crate::hw::kv_bytes(&m, 0, false);
+            notes.push(format!("Only its {qsa} attention layers keep per-token state; its {} DeltaNet layers keep {:.0} MB in all (with 4 rollback copies), whatever the length.", m.layers - qsa, fixed / 1e6));
+        }
     } else if qwen {
         s = if think { json!({"temp": 0.6, "top_p": 0.95, "top_k": 20, "ctx": 8192}) } else { json!({"temp": 0.7, "top_p": 0.8, "top_k": 20, "ctx": 8192}) }.as_object().unwrap().clone();
         notes.push("Qwen3 (model card): thinking 0.6 / 0.95 / top-k 20, non-thinking 0.7 / 0.8 / 20; never greedy with thinking on (it can loop).".into());
@@ -60,7 +69,8 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
     let full = m.layers - sliding;
     let kv16 = gptoss;
     let bpe = if kv16 { 2 } else { 4 };
-    let per_tok = (2 * full * m.kv_heads * m.head_dim * bpe) as f64;
+    // Qwen4: only the QSA layers grow with the context (hw::kv_bytes knows its layout)
+    let per_tok = if m.qwen4.is_some() { crate::hw::kv_bytes(&m, 2, false) - crate::hw::kv_bytes(&m, 1, false) } else { (2 * full * m.kv_heads * m.head_dim * bpe) as f64 };
     let native = cfgj["max_position_embeddings"].as_i64().unwrap_or(32768).max(2048) as f64;
     let ex_gb: f64 = m.moe.as_ref().map_or(0.0, |mo| (mo.expert_stream0..v.n_streams()).map(|i| v.stream(i).padded as f64).sum::<f64>() / 1e9);
     let kv_of = |ctx: usize| crate::hw::kv_bytes(&m, ctx, kv16);

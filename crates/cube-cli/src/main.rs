@@ -40,6 +40,7 @@ const USAGE: &str = "usage:
   cube draftcheck <target vault> <draft vault>... [--tokens N] [--chunk N] [--text FILE]
                                         how often the target's next token is in each draft's top 1/2/3/4 (fixed text)
   cube verify-source <vault> <model_dir>   compare every tensor of a vault with its source checkpoint
+  cube download <org/repo> <dir>        download a Hugging Face model's weights, configs and tokenizer (resumable)
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
   cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
@@ -157,6 +158,13 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("serve") => serve(&a),
+        Some("download") => {
+            // resumable: files already complete are skipped, a partial one continues where it stopped
+            let repo = a.get(2).context(USAGE)?;
+            let dir = std::path::Path::new(a.get(3).context(USAGE)?);
+            // progress lines (indented) on stderr, the rest on stdout (a bat can log stdout and still show progress)
+            cube_core::hub::download(repo, dir, &mut |s: String| if s.starts_with("  ") { eprintln!("{s}") } else { println!("{s}") }, &|| false)
+        }
         Some("bench") => bench(&a),
         Some("chat-bench") => chat_bench(&a),
         Some("recommend") => {
@@ -217,7 +225,7 @@ fn run() -> Result<()> {
         Some("gpu-check") => gpu_check(&a),
         Some("verify-source") => {
             let v = Vault::open(a.get(2).context(USAGE)?)?;
-            let (n, bad) = cube_pack::verify_against_source(&v, std::path::Path::new(a.get(3).context(USAGE)?))?;
+            let (n, bad) = cube_pack::verify_against_source_with(&v, std::path::Path::new(a.get(3).context(USAGE)?), &|s: &str| eprintln!("{s}"))?;
             println!("verify-source: {n} tensors compared, {bad} mismatches");
             if bad > 0 {
                 bail!("{bad} mismatches");

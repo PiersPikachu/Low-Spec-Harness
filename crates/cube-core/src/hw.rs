@@ -36,6 +36,16 @@ pub fn threads() -> usize {
 pub fn kv_bytes(m: &ModelMeta, ctx: usize, kv16: bool) -> f64 {
     let kvd = (m.kv_heads * m.head_dim) as f64;
     let bpe = if kv16 { 2.0 } else { 4.0 };
+    if let Some(q) = &m.qwen4 {
+        // Qwen4 engine (f32): K, V and the raw indexer key per token in the QSA layers, plus the compressed group keys;
+        // DeltaNet layers keep a fixed state (conv history + nv x dk x dv)
+        let qsa = q.layer_kinds.iter().filter(|&&k| k == 1).count() as f64;
+        let lin = m.layers as f64 - qsa;
+        let per_tok = (2.0 * kvd + q.idx_dim as f64 * (1.0 + 1.0 / q.idx_ratio as f64)) * 4.0;
+        let cdim = (2 * q.lin_key_heads * q.lin_key_dim + q.lin_value_heads * q.lin_value_dim) as f64;
+        let fixed = lin * (cdim * (q.lin_conv as f64 - 1.0) + (q.lin_value_heads * q.lin_key_dim * q.lin_value_dim) as f64) * 4.0;
+        return qsa * per_tok * ctx as f64 + fixed * 5.0; // the live state + 4 rollback snapshots
+    }
     (0..m.layers)
         .map(|l| {
             let sliding = m.gptoss.as_ref().map_or(false, |g| g.sliding_window > 0 && g.layer_sliding.get(l).copied() == Some(1));

@@ -26,6 +26,8 @@ fn re(s: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
     s.get_or_init(|| Regex::new(p).unwrap())
 }
 static TOOL_RE: OnceLock<Regex> = OnceLock::new();
+static XCALL_RE: OnceLock<Regex> = OnceLock::new();
+static XPARAM_RE: OnceLock<Regex> = OnceLock::new();
 static CH_RE: OnceLock<Regex> = OnceLock::new();
 static TO_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -140,6 +142,19 @@ pub fn parse_tool_calls(text: &str) -> Vec<(String, J)> {
             }
             Err(_) => calls.push((String::new(), bad_json(blob))),
         }
+    }
+    // XML calls (Qwen4, Qwen3-Coder): <tool_call><function=NAME><parameter=P>VALUE</parameter>...</function></tool_call>.
+    // A value is text; one that reads as JSON other than a string (number, true/false, object, array) is taken as that.
+    let xr = re(&XCALL_RE, r"(?s)<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>");
+    let pr = re(&XPARAM_RE, r"(?s)<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>");
+    for m in xr.captures_iter(text) {
+        let mut args = serde_json::Map::new();
+        for p in pr.captures_iter(&m[2]) {
+            let v = &p[2];
+            let typed = serde_json::from_str::<J>(v.trim()).ok().filter(|j| !j.is_string() && !v.trim().is_empty());
+            args.insert(p[1].trim().to_string(), typed.unwrap_or_else(|| J::String(v.to_string())));
+        }
+        calls.push((m[1].trim().to_string(), J::Object(args)));
     }
     if let Some(i) = text.rfind("<tool_call>") {
         if !text[i..].contains("</tool_call>") {
@@ -493,6 +508,22 @@ pub fn resolve_tool(tools: &[(String, Vec<String>)], name: &str, args: &J) -> (S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xml_tool_calls() {
+        let t = "ok\n<tool_call>\n<function=artifact>\n<parameter=action>\nwrite\n</parameter>\n<parameter=content>\nline 1\n  line 2\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=id>\n\"75001\"\n</parameter>\n</function>\n</tool_call>";
+        let c = super::parse_tool_calls(t);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, "artifact");
+        assert_eq!(c[0].1["action"], "write");
+        assert_eq!(c[0].1["content"], "line 1\n  line 2");
+        assert_eq!(c[0].1["n"], 3);
+        assert_eq!(c[0].1["id"], "\"75001\"");
+        // cut off: reported as such
+        let c = super::parse_tool_calls("<tool_call>\n<function=web>\n<parameter=q>\nabc");
+        assert_eq!(c.len(), 1);
+        assert!(c[0].0.is_empty());
+    }
+
     use super::*;
 
     #[test]

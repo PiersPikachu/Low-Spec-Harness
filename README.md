@@ -32,6 +32,8 @@ scripts\checks\            checks you run on your machine, each writing data\log
   single_check.bat V         single-file vault: convert, check, gpu-check
   web_check.bat              live test of the web plugin: search, read, loop protection, unsafe-site blocking
   bench_gptoss.bat [V]       gpt-oss on real chat replies: output layer on the CPU vs on the GPU
+  qwen4_check.bat            Qwen4-MoE on the tiny fixture: pack, verify-source, engine vs transformers' logits
+  qwen4_install.bat [DL] [V] Qwen/Qwen4-35B-A3B: download (resumable), pack, verify-source, a first reply
 tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
 crates\  docs\             the source and the vault format spec
 data\                      everything the harness writes (created on first run; not in git): settings, vaults,
@@ -45,7 +47,7 @@ harness folder first. Set `CUBE_NOPAUSE=1` to skip the final pause (the app does
 | crate | what |
 |---|---|
 | `cube-vault` | the vault format: v8 manifest (`vault.cv8`, spec in `docs/VAULT_V8.md`) + `vault.bin`; reads v3–v7 vaults (`vault.idx`) directly and converts them in place without touching the weights; huffman4 / rans4 / MXF4 / MXF2 codecs |
-| `cube-pack` | lossless packer for Hugging Face checkpoints (dense Qwen2/3, Llama, Mistral; Qwen3-MoE; gpt-oss with MXF2 experts) |
+| `cube-pack` | lossless packer for Hugging Face checkpoints (dense Qwen2/3, Llama, Mistral; Qwen3-MoE; Qwen4-MoE; gpt-oss with MXF2 experts) |
 | `cube-engine` | CPU engine: streaming with pinned-RAM budget and one-ahead prefetch, MoE expert LRU cache, fp32/fp16 KV, sliding-window rings; AVX2/FMA kernels; the `nvme_engine_u` serve protocol |
 | `cube-gpu` | CUDA engine (cudarc): weights stay compressed in VRAM; GPU-resident mode and split mode (first N layers on the GPU) |
 | `cube-core` | tokenizer + chat templates, reply parsing (harmony / `<think>` / `<tool_call>`), tools, skills, conversations, the reply loop, Hugging Face hub, model folders |
@@ -286,6 +288,35 @@ if still downloaded, stays and can be compressed again. Both ask first (path, si
 (no Recycle Bin), unload the chat model first (Windows cannot delete files the engine holds open), and clear Config's
 chat model when it was the deleted vault. They refuse anything that is not one model inside a folder: a model folder
 itself, the harness folder, `data`, a drive root, a vault given as a checkpoint or the reverse.
+
+## Qwen4-MoE (Qwen4-35B-A3B, text)
+
+Its layers are a different kind from the other models: hyper-connections, Gated DeltaNet, sparse QSA attention, an n-gram
+embedding table of 160 M rows, and 256 experts plus a shared one. `docs/QWEN4_MOE.md` has the maths, the vault layout
+and the checks.
+* `cube pack` packs it losslessly. A fused expert tensor becomes one stream per expert, and the n-gram table becomes
+  row blocks so a token reads 16 small blocks. The vision tower and the MTP head are left out.
+* The engine is `Qwen4Engine`, CPU only for now. It uses the same RAM pinning and expert cache as the others, and
+  `cube serve`, `cube chat` and the Chat tab use it.
+* **Rollback:** DeltaNet state does not grow with the context, so an edited chat turn rolls back to a saved copy of the
+  state and runs the tokens after it again.
+* **Saved prompt cache:** the system and tools prefix is run as its own pass, so it can be saved and loaded.
+* **Prompt batch:** 1024 tokens a pass, because every pass reads nearly all the experts.
+* **Chat template:** the `tokenizer-compat` Jinja template; `{% generation %}` tags render their body.
+  - Prompts and token ids are identical to `transformers.apply_chat_template` on 5 conversations: thinking on and off,
+    a system prompt, history with reasoning, and tools with an XML tool call and its result.
+  - Replies start inside `<think>`.
+  - XML tool calls (`<function=..><parameter=..>`) are parsed.
+  - Known difference: the official encoder tokenizes a literal `<think>` typed in a message as text; the compat
+    tokenizer makes it the special token.
+* Checked here:
+  - **Engine vs transformers 5.26** on a tiny random model in the release layout (`tools/qwen4/fixture`): logits relL2
+    ≤ 9e-6 for prefill, token by token, decode, and after a rollback; greedy 24/24. The same with rans4, streamed
+    weights with a 3-slot expert cache (241 re-reads), and batch 5. The Windows build gives the same (`qwen4_check.bat`).
+  - **Negative controls:** with the n-gram embedding off, or full attention in place of QSA selection, the check FAILS.
+  - **verify-source** finds exactly the 3 tensors tampered in the source.
+  - **Prompt cache:** greedy text identical without a cache, saving it, and loading it twice.
+* Not yet: GPU tiers, speculative decoding, weight patches, size levels.
 
 ## Not ported yet
 

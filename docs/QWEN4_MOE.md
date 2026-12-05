@@ -138,7 +138,19 @@ Released Qwen4-35B-A3B, from the hub index and safetensors headers:
 - **n-gram rows:** read block by block; the table stream headers are kept in RAM.
 - **Batching:** a prompt runs as one weight pass per chunk. The DeltaNet recurrence and attention go token by token inside the pass.
 - **Rollback:** DeltaNet and PLE state is constant-size, so moving the position back (SETPOS, or a chat turn that edits earlier text) restores the newest snapshot at or before the target. Snapshots are taken after each multi-token forward; 4 are kept. The tokens after the snapshot are then run again.
-- **Not yet:** GPU tiers, weight patches, speculative decoding, prompt-cache files.
+- **Prompt cache:** saved (`Q4KV` file) as the QSA layers' K/V/indexer keys of the prefix plus the DeltaNet and PLE state at its end. That state exists only where a forward ended, so the session runs the shared prefix as forwards of its own (`Backend::prefix_split`).
+- **Prompt batch:** 1024 tokens a pass, because a pass over many prompt tokens reads nearly every expert of every layer.
+- **Not yet:** GPU tiers, weight patches, speculative decoding.
+
+## Chat (tokenizer-compat)
+
+The release has a tiktoken tokenizer and a Python chat encoder, and puts a conventional `tokenizer.json` and Jinja template in `tokenizer-compat/`. The packer takes those when the top level has no `tokenizer.json`.
+- **Rendering:** transformers' `{% generation %}` tags become an always-true `if`.
+- **Reasoning history:** earlier assistant reasoning is handed over as `reasoning_content`, which the template keeps (`preserve_thinking`).
+- **Open think block:** the prompt ends in `<think>`, so the reply is parsed as starting inside it.
+- **Tool calls:** the template's XML calls `<tool_call><function=NAME><parameter=P>value</parameter></function></tool_call>` are parsed. A value is taken as JSON when it reads as a number, true/false, object or array; otherwise it stays text.
+- **Checked:** the harness's rendered prompt and token ids equal `transformers.apply_chat_template` with the compat tokenizer on 5 conversations: thinking on and off, a system prompt, history with reasoning, and tools with an XML call and a tool result.
+- **Known difference:** the official encoder (`encoding_qwen4.py`) tokenizes a literal `<think>` typed inside a message as text (3 tokens); a compat tokenizer turns it into the special token.
 
 Parity: `tools/qwen4/parity.py` against the fixture's transformers golden (`scripts\checks\qwen4_check.bat` on Windows).
 

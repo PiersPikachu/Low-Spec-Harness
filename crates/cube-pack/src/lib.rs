@@ -331,7 +331,17 @@ fn layer_layout(streams: &[PStream], nl: usize, res: &[String], ck: &Checkpoint,
 }
 
 fn copy_files(dir: &Path) -> Vec<([u8; 4], Vec<u8>)> {
-    FILE_SECTIONS.iter().filter_map(|(t, n)| std::fs::read(dir.join(n)).ok().map(|b| (**t, b))).collect()
+    // Qwen4 ships a tiktoken tokenizer at the top and a conventional tokenizer.json + Jinja template (and their
+    // tokenizer_config.json) in tokenizer-compat/: the harness reads the latter
+    let compat = dir.join("tokenizer-compat");
+    let from_compat = !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists();
+    FILE_SECTIONS
+        .iter()
+        .filter_map(|(t, n)| {
+            let d = if from_compat && matches!(*n, "tokenizer.json" | "tokenizer_config.json" | "chat_template.jinja") { &compat } else { dir };
+            std::fs::read(d.join(n)).ok().map(|b| (**t, b))
+        })
+        .collect()
 }
 
 struct Writer {
@@ -780,11 +790,53 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
 
 /// Compare every tensor of a vault with the source checkpoint (decoded bits vs source bits; resident f32 vs source).
 pub fn verify_against_source(vault: &cube_vault::Vault, model: &Path) -> Result<(usize, usize)> {
+    verify_against_source_with(vault, model, &|_: &str| {})
+}
+
+/// `verify_against_source` with progress lines. Each stream is read once for all the tensors it holds (a Qwen4 expert
+/// stream holds three), streams in parallel.
+pub fn verify_against_source_with(vault: &cube_vault::Vault, model: &Path, log: &(dyn Fn(&str) + Sync)) -> Result<(usize, usize)> {
     let ck = Checkpoint::open(model)?;
     let m = vault.meta();
     ensure!(!m.tensors.is_empty(), "this vault has no tensor table");
     let bad = std::sync::atomic::AtomicUsize::new(0);
-    m.tensors.par_iter().try_for_each(|t| -> Result<()> {
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let last = std::sync::Mutex::new(std::time::Instant::now());
+    let total = m.tensors.len();
+    // the stream a tensor's bytes are in (an alias: its target's), None for residents / meta
+    let stream_of = |t: &TensorRef| -> Option<usize> {
+        if t.store == "alias" {
+            m.tensors.iter().find(|x| Some(&x.name) == t.alias_of.as_ref()).and_then(|x| x.stream)
+        } else {
+            t.stream
+        }
+    };
+    let mut groups: BTreeMap<Option<usize>, Vec<&TensorRef>> = BTreeMap::new();
+    for t in &m.tensors {
+        groups.entry(stream_of(t)).or_default().push(t);
+    }
+    let groups: Vec<(Option<usize>, Vec<&TensorRef>)> = groups.into_iter().collect();
+    groups.par_iter().try_for_each(|(si, ts)| -> Result<()> {
+        let buf = match si {
+            Some(i) => Some(vault.read_stream(*i)?),
+            None => None,
+        };
+        for t in ts {
+            check_one(vault, m, &ck, t, buf.as_deref(), &bad)?;
+        }
+        let d = done.fetch_add(ts.len(), std::sync::atomic::Ordering::Relaxed) + ts.len();
+        let mut l = last.lock().unwrap();
+        if l.elapsed().as_secs_f64() > 5.0 {
+            *l = std::time::Instant::now();
+            log(&format!("verify-source: {d}/{total} tensors"));
+        }
+        Ok(())
+    })?;
+    Ok((total, bad.into_inner()))
+}
+
+fn check_one(vault: &cube_vault::Vault, m: &ModelMeta, ck: &Checkpoint, t: &TensorRef, buf: Option<&[u8]>, bad: &std::sync::atomic::AtomicUsize) -> Result<()> {
+    {
         let src = ck.get(&t.name)?;
         let ok = match t.store.as_str() {
             "resident" => {
@@ -808,17 +860,15 @@ pub fn verify_against_source(vault: &cube_vault::Vault, model: &Path) -> Result<
             }
             "table" => {
                 // Qwen4 n-gram table shard: its blocks in order
-                let buf = vault.read_stream(t.stream.context("stream")?)?;
                 let mut dec = Vec::with_capacity(src.numel());
-                for b in stream::sub_blobs(&buf)? {
+                for b in stream::sub_blobs(buf.context("stream")?)? {
                     dec.extend(huff4::Huff4::parse(b)?.decode_bits());
                 }
                 dec == ck.bf16_bits(src, false)?
             }
             "huff4" | "rans4" | "alias" | "q8" | "q6" | "q5" | "q4" => {
                 let tr = if t.store == "alias" { m.tensors.iter().find(|x| Some(&x.name) == t.alias_of.as_ref()).context("alias target")? } else { t };
-                let buf = vault.read_stream(tr.stream.context("stream")?)?;
-                let subs = stream::sub_blobs(&buf)?;
+                let subs = stream::sub_blobs(buf.context("stream")?)?;
                 let blob = subs[tr.sub.context("sub")?];
                 let want = match t.part {
                     // rows r0..r1 of [e] of a 3-D source tensor
@@ -848,9 +898,8 @@ pub fn verify_against_source(vault: &cube_vault::Vault, model: &Path) -> Result<
             eprintln!("MISMATCH {}", t.name);
             bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(())
-    })?;
-    Ok((m.tensors.len(), bad.into_inner()))
+    }
+    Ok(())
 }
 
 /// Make a size-level vault from a lossless one (`cube level`): every huff4/rans4 matrix is decoded (bit-exact = the

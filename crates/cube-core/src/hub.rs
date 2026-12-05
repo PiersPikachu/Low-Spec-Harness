@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const DENSE: [&str; 4] = ["llama", "qwen2", "qwen3", "mistral"];
-pub const MOE: [&str; 2] = ["qwen3_moe", "gpt_oss"];
+pub const MOE: [&str; 4] = ["qwen3_moe", "gpt_oss", "qwen4_moe", "qwen4_moe_text"];
 const K_MOE_MXF: f64 = 0.065; // s per billion active parameters, MXFP4 experts
 const K_MOE_BF16: f64 = 0.136; // s per billion active parameters, huffman bf16 experts (CPU)
 const GPU_GBPS: f64 = 45e9;
@@ -365,7 +365,7 @@ pub fn kind_of(cfg: &J) -> (String, Option<String>) {
     let mt = c["model_type"].as_str().unwrap_or("?").to_string();
     let k = if mt == "gpt_oss" {
         Some("gptoss")
-    } else if mt == "qwen3_moe" {
+    } else if mt == "qwen3_moe" || mt.starts_with("qwen4_moe") {
         Some("moe")
     } else if DENSE.contains(&mt.as_str()) && !(mt == "mistral" && !c["sliding_window"].is_null()) {
         Some("dense")
@@ -558,7 +558,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
                 ds.len().min(3),
                 cfg.i64("k").max(1)
             ));
-        } else if m.moe.is_some() && m.level.is_none() && (cube_gpu::gpu().is_some() || std::env::var_os("CUBE_PLAN_TEST").is_some()) && cfg.str("mode") != "cpu" {
+        } else if m.moe.is_some() && m.arch != cube_vault::meta::Arch::Qwen4Moe && m.level.is_none() && (cube_gpu::gpu().is_some() || std::env::var_os("CUBE_PLAN_TEST").is_some()) && cfg.str("mode") != "cpu" {
             // (CUBE_PLAN_TEST: run the MoE plan's candidates and gate without a GPU - every candidate then runs on the CPU)
             // A mixture-of-experts model: attention (+ output) pinned, experts in a RAM LRU cache, experts evicted from it
             // kept in VRAM (the free VRAM - 600 MB), the rest read from disk. What the plan can move: the output layer
