@@ -858,7 +858,7 @@ impl GpuQwenExperts {
         g.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
         let k = kernels(&g)?;
         let m = v.meta();
-        ensure!(m.arch == Arch::QwenMoe, "GpuQwenExperts is for Qwen3-MoE vaults");
+        ensure!(m.arch == Arch::QwenMoe || m.arch == Arch::Qwen4Moe, "GpuQwenExperts is for Qwen3-MoE / Qwen4-MoE vaults");
         let mo = m.moe.as_ref().context("no MoE metadata")?;
         let nx = mo.n_experts_total(m.layers);
         let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(0);
@@ -1058,6 +1058,31 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
         parts.push(d.describe_short());
         e.attach_expert_device(Box::new(d));
     }
+    Ok(format!("{} in VRAM on {}", parts.join(" + "), g.name))
+}
+
+/// Qwen4-MoE (`Qwen4Engine`): the output layer (unless `head` is false), then expert slots in what is left of free VRAM
+/// minus `reserve` (experts are stored as in the vault, [gate, up, down] like Qwen3-MoE, and computed there).
+pub fn attach_qwen4_tiers(e: &mut cube_engine::Qwen4Engine, head: bool, reserve: u64, budget: Option<u64>) -> Result<String> {
+    let g = gpu().context("no CUDA device")?;
+    let mut parts = Vec::new();
+    if head {
+        let free = vram().map_or(0u64, |v| v.0 as u64);
+        if GpuHead::vram_needed(&e.vault) + reserve < free {
+            match GpuHead::open(&e.vault) {
+                Ok(h) => {
+                    parts.push(format!("output layer ({:.0} MB)", h.mem.bytes as f64 / 1e6));
+                    e.attach_head(Box::new(h));
+                }
+                Err(err) => parts.push(format!("output layer on the CPU ({err:#})")),
+            }
+        }
+    }
+    let free = vram().map_or(0u64, |v| v.0 as u64);
+    let b = budget.unwrap_or(free.saturating_sub(reserve));
+    let d = GpuQwenExperts::open(&e.vault, b)?;
+    parts.push(d.describe_short());
+    e.attach_expert_device(Box::new(d));
     Ok(format!("{} in VRAM on {}", parts.join(" + "), g.name))
 }
 

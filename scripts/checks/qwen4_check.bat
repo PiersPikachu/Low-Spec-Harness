@@ -2,7 +2,8 @@
 rem qwen4_check.bat - the Qwen4-MoE path on the tiny release-layout fixture (tools\qwen4\fixture, made with
 rem   transformers 5.26): pack it, compare every packed tensor with the checkpoint, then run the Qwen4 engine against
 rem   transformers' golden logits and greedy tokens (prefill, token by token, decode, SETPOS rollback), once with the
-rem   default RAM settings and once with weights streamed and a 3-slot expert cache. Needs Python (no packages).
+rem   default RAM settings, once with weights streamed and a 3-slot expert cache, once with the VRAM tiers (GPU output
+rem   layer, experts in VRAM; it must serve some experts from VRAM). Needs Python (no packages).
 setlocal
 cd /d "%~dp0..\.."
 set "ROOT=%CD%\"
@@ -29,6 +30,9 @@ echo == parity: default RAM == >> "%LOG%"
 echo [%time%] parity (streamed, 3 expert slots)
 echo == parity: streamed weights, 3-slot expert cache == >> "%LOG%"
 "%PY%" tools\qwen4\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" --resident-mb 0 --expert-mb 0.001 >> "%LOG%" 2>&1
+echo [%time%] parity (VRAM tiers: output layer + experts on the GPU, 3 RAM slots)
+echo == parity: GPU output layer + VRAM expert tier == >> "%LOG%"
+"%PY%" tools\qwen4\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" --gpu --expert-mb 0.001 >> "%LOG%" 2>&1
 echo [%time%] done
 type "%LOG%"
 :end

@@ -10,6 +10,7 @@
 //!                              -> T tok (per token) \n S tok_s=... \n END reason new pos   (STOP line aborts)
 //! <- VERIFY n \n tokens        -> A argmax1 .. argmaxN \n END verify n pos ms
 //! <- VERIFYP n temp topp topk \n tokens -> P k id p .. (per token) \n END verifyp n pos ms
+//! <- TIERS                     -> X ram_hits dev_hits misses ram_slots dev_slots
 //! <- MOESTATS                  -> M hits misses read_ms slots 0 0 0 0 0 0 0 0 0
 //! <- QUIT
 //! ```
@@ -150,6 +151,11 @@ impl Server {
                         self.e.set_pos(p as usize)?;
                         writeln!(out, "OK {p}")?
                     }
+                }
+                "TIERS" => {
+                    // expert tiers since load: RAM hits, device (VRAM) hits, disk reads, RAM slots, device slots
+                    let (r, d, m, rc, dc) = self.e.expert_tiers().unwrap_or((0, 0, 0, 0, 0));
+                    writeln!(out, "X {r} {d} {m} {rc} {dc}")?
                 }
                 "MOESTATS" => {
                     let (h, m, c) = self.e.expert_stats().unwrap_or((0, 0, 0));

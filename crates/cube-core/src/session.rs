@@ -476,7 +476,15 @@ impl Session {
                 let (eng, fed, stp, eosv, sp) = (&mut self.eng, &mut self.fed, &self.stop, &self.eos, &mut self.spec);
                 self.pool.install(|| gen_with(eng, sp, fed, stp, eosv, &ids, max_new, temp, topp, topk, seed, &mut on_tok))?
             };
-            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s, "cache": self.spec.pcache_note.clone()})));
+            let experts = self.eng.expert_tiers().map(|(r, d, m, rc, dc)| {
+                let t = (r + d + m).max(1) as f64;
+                format!("experts since load: {:.0}% RAM ({rc} slots), {:.0}% VRAM ({dc} slots), {:.0}% read", 100.0 * r as f64 / t, 100.0 * d as f64 / t, 100.0 * m as f64 / t)
+            });
+            let io = (st.decode_tokens > 0 && st.streamed_mb_tok > 0.0).then(|| {
+                let read_s = if st.read_mbps > 0.0 { st.streamed_mb_tok / st.read_mbps } else { 0.0 };
+                format!("{:.0} MB read per token at {:.0} MB/s = {:.0}% of the token time", st.streamed_mb_tok, st.read_mbps, 100.0 * read_s / (st.ms_tok / 1e3).max(1e-9))
+            });
+            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s, "cache": self.spec.pcache_note.clone(), "experts": experts, "io": io})));
             let mut out_all = pre.clone();
             out_all.extend_from_slice(&out);
             cont.clear();
@@ -877,7 +885,17 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     if vault.meta().arch == cube_vault::meta::Arch::Qwen4Moe {
         anyhow::ensure!(pt.is_none(), "weight patches are not supported for Qwen4-MoE yet");
         anyhow::ensure!(mode != "gpu" && mode != "split", "Qwen4-MoE runs on the CPU engine for now (mode auto or cpu)");
-        let e = cube_engine::Qwen4Engine::open(vault, o)?;
+        let mut e = cube_engine::Qwen4Engine::open(vault, o)?;
+        // VRAM: the output layer, then experts evicted from the RAM cache (computed there, not re-read from disk)
+        if mode != "cpu" && cube_gpu::gpu().is_some() {
+            match cube_gpu::attach_qwen4_tiers(&mut e, !cfg.bool("cpu_head"), 600_000_000, None) {
+                Ok(what) => {
+                    let how = if e.head.is_some() { how_cpu.replace("attention + output pinned", "attention pinned, output layer on the GPU") } else { how_cpu.to_string() };
+                    return Ok((Box::new(e), format!("{how}; Qwen4-MoE engine, {what}")));
+                }
+                Err(err) => return Ok((Box::new(e), format!("{how_cpu}; Qwen4-MoE CPU engine (no VRAM tiers: {err:#})"))),
+            }
+        }
         return Ok((Box::new(e), format!("{how_cpu}; Qwen4-MoE CPU engine")));
     }
     let gpu = if mode == "cpu" { None } else { cube_gpu::gpu() };

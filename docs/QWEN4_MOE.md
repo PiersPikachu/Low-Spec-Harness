@@ -140,7 +140,9 @@ Released Qwen4-35B-A3B, from the hub index and safetensors headers:
 - **Rollback:** DeltaNet and PLE state is constant-size, so moving the position back (SETPOS, or a chat turn that edits earlier text) restores the newest snapshot at or before the target. Snapshots are taken after each multi-token forward; 4 are kept. The tokens after the snapshot are then run again.
 - **Prompt cache:** saved (`Q4KV` file) as the QSA layers' K/V/indexer keys of the prefix plus the DeltaNet and PLE state at its end. That state exists only where a forward ended, so the session runs the shared prefix as forwards of its own (`Backend::prefix_split`).
 - **Prompt batch:** 1024 tokens a pass, because a pass over many prompt tokens reads nearly every expert of every layer.
-- **Not yet:** GPU tiers, weight patches, speculative decoding.
+- **VRAM tiers:** `cube_gpu::attach_qwen4_tiers` puts the output layer in VRAM and frees its pinned RAM for the expert cache. Experts evicted from RAM go to `GpuQwenExperts` (the Qwen3-MoE expert tier; same [gate, up, down] layout, no biases) and are computed there. Prompt caches are tagged with the tiers in use.
+- **n-gram rows:** the blocks for a forward's tokens are deduplicated and read in parallel (16 at a time).
+- **Not yet:** weight patches, speculative decoding.
 
 ## Chat (tokenizer-compat)
 

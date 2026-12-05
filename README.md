@@ -35,6 +35,7 @@ scripts\checks\            checks you run on your machine, each writing data\log
   qwen4_check.bat            Qwen4-MoE on the tiny fixture: pack, verify-source, engine vs transformers' logits
   qwen4_install.bat [DL] [V] Qwen/Qwen4-35B-A3B: download (resumable), pack, verify-source, a first reply
   qwen4_answer.bat [V]       one short greedy reply from a packed Qwen4 vault (sanity check)
+  qwen4_bench.bat [V] [N]    Qwen4 speed: CPU only vs VRAM tiers, with expert hit rates and disk reads per token
 tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
 crates\  docs\             the source and the vault format spec
 data\                      everything the harness writes (created on first run; not in git): settings, vaults,
@@ -317,7 +318,13 @@ and the checks.
   - **Negative controls:** with the n-gram embedding off, or full attention in place of QSA selection, the check FAILS.
   - **verify-source** finds exactly the 3 tensors tampered in the source.
   - **Prompt cache:** greedy text identical without a cache, saving it, and loading it twice.
-* Not yet: GPU tiers, speculative decoding, weight patches, size levels.
+* **VRAM tiers** (mode auto with a GPU): the output layer runs on the GPU, which frees its pinned RAM for experts.
+  Experts evicted from the RAM cache move to VRAM and are computed there: the Qwen3-MoE expert tier, since the vault
+  uses the same expert layout. The tiny model passes parity with stand-ins for both tiers (2613 experts served from
+  the device tier); `qwen4_check.bat` runs the real GPU tiers.
+* **n-gram rows:** a token's 16 table blocks are read in parallel; a prompt's blocks are read once each.
+* Every chat round reports where the experts came from (RAM / VRAM / disk) and how much of a token's time is reading.
+* Not yet: speculative decoding, weight patches, size levels.
 
 ## Not ported yet
 

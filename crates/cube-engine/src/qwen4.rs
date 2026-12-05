@@ -102,6 +102,8 @@ pub struct Qwen4Engine {
     pub logits: Vec<f32>,
     pub all_logits: Vec<f32>,
     pub timing: Timing,
+    /// output layer on another device (VRAM): logits from the mixed hidden state
+    pub head: Option<Box<dyn crate::backend::HeadDevice>>,
 }
 
 const SNAPS: usize = 4;
@@ -287,6 +289,7 @@ impl Qwen4Engine {
             toks: vec![],
             snaps: vec![],
             timing: Timing::default(),
+            head: None,
             m,
         };
         e.fresh_state();
@@ -315,6 +318,28 @@ impl Qwen4Engine {
         &self.vault.resident()[r.0..r.0 + r.1]
     }
 
+    /// Experts evicted from the RAM cache move to this tier and are computed there (VRAM).
+    pub fn attach_expert_device(&mut self, d: Box<dyn crate::store::ExpertDevice>) {
+        self.experts.dev = Some(d);
+    }
+
+    /// The output layer on another device: its pinned RAM goes to the expert cache.
+    pub fn attach_head(&mut self, d: Box<dyn crate::backend::HeadDevice>) {
+        let s = self.m.lm_head_stream;
+        if self.store.is_pinned(s) {
+            let before = self.store.pinned_bytes();
+            self.store.unpin(s);
+            self.experts.grow(before - self.store.pinned_bytes());
+        }
+        self.head = Some(d);
+    }
+
+    /// (RAM hits, device hits, misses, RAM slots, device slots)
+    pub fn expert_tiers(&self) -> (u64, u64, u64, usize, usize) {
+        let e = &self.experts;
+        (e.hits - e.dev_hits, e.dev_hits, e.misses, e.capacity(), e.dev.as_ref().map_or(0, |d| d.capacity()))
+    }
+
     fn snapshot(&self) -> Snap {
         Snap {
             pos: self.pos,
@@ -323,34 +348,72 @@ impl Qwen4Engine {
         }
     }
 
-    /// One row of an n-gram table (bf16 -> f32): a block read and a row decode.
-    fn table_row(&mut self, p: &Ple, id: usize, out: &mut [f32]) -> Result<()> {
-        ensure!(id < p.rows, "n-gram id {id} outside the {}-row table", p.rows);
-        let si = p.table_stream0 + id / p.shard_rows;
-        let within = id % p.shard_rows;
-        let (blk, r) = (within / p.block_rows, within % p.block_rows);
-        let e = *self.vault.stream(si);
-        if !self.tab_hdr.contains_key(&si) {
-            let mut h = [0u8; 8];
-            self.vault.read_at(e.off, &mut h)?;
-            ensure!(u32::from_le_bytes(h[0..4].try_into()?) == stream::MAGIC, "n-gram table stream {si}: bad magic");
-            let n = u32::from_le_bytes(h[4..8].try_into()?) as usize;
-            let mut ob = vec![0u8; 8 * n];
-            self.vault.read_at(e.off + 8, &mut ob)?;
-            let mut offs: Vec<u64> = ob.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-            offs.push(e.size);
-            self.tab_hdr.insert(si, offs);
+    /// Sub-blob offsets of an n-gram table stream (read once).
+    fn table_offsets(&mut self, si: usize) -> Result<()> {
+        if self.tab_hdr.contains_key(&si) {
+            return Ok(());
         }
-        let offs = &self.tab_hdr[&si];
-        ensure!(blk + 1 < offs.len(), "n-gram block {blk} missing in stream {si}");
-        let mut b = vec![0u8; (offs[blk + 1] - offs[blk]) as usize];
-        self.vault.read_at(e.off + offs[blk], &mut b)?;
-        self.timing.bytes_read += b.len() as u64;
-        let h = Huff4::parse(&b)?;
-        let mut bits = vec![0u16; h.cols];
-        h.decode_row_bits(r, &mut bits);
-        for (o, w) in out.iter_mut().zip(bits) {
-            *o = f32::from_bits((w as u32) << 16);
+        let e = *self.vault.stream(si);
+        let mut h = [0u8; 8];
+        self.vault.read_at(e.off, &mut h)?;
+        ensure!(u32::from_le_bytes(h[0..4].try_into()?) == stream::MAGIC, "n-gram table stream {si}: bad magic");
+        let n = u32::from_le_bytes(h[4..8].try_into()?) as usize;
+        let mut ob = vec![0u8; 8 * n];
+        self.vault.read_at(e.off + 8, &mut ob)?;
+        let mut offs: Vec<u64> = ob.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        offs.push(e.size);
+        self.tab_hdr.insert(si, offs);
+        Ok(())
+    }
+
+    /// Rows `ids` of an n-gram table (bf16 -> f32) into `out` (ids.len() x dim): each distinct block is read once,
+    /// all of them in parallel (a token needs 16 rows from 16 random places: one seek each on a disk).
+    fn table_rows(&mut self, p: &Ple, ids: &[usize], out: &mut [f32]) -> Result<()> {
+        let mut want: Vec<(usize, usize)> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            ensure!(id < p.rows, "n-gram id {id} outside the {}-row table", p.rows);
+            let si = p.table_stream0 + id / p.shard_rows;
+            self.table_offsets(si)?;
+            want.push((si, (id % p.shard_rows) / p.block_rows));
+        }
+        let mut uniq = want.clone();
+        uniq.sort();
+        uniq.dedup();
+        let mut jobs: Vec<(usize, u64, usize)> = Vec::with_capacity(uniq.len());
+        for &(si, blk) in &uniq {
+            let offs = &self.tab_hdr[&si];
+            ensure!(blk + 1 < offs.len(), "n-gram block {blk} missing in stream {si}");
+            jobs.push((si, self.vault.stream(si).off + offs[blk], (offs[blk + 1] - offs[blk]) as usize));
+        }
+        let vault = &self.vault;
+        let blocks: Vec<Vec<u8>> = std::thread::scope(|sc| -> Result<Vec<Vec<u8>>> {
+            let mut all = Vec::with_capacity(jobs.len());
+            for grp in jobs.chunks(16) {
+                let hs: Vec<_> = grp
+                    .iter()
+                    .map(|&(_, off, len)| {
+                        sc.spawn(move || -> Result<Vec<u8>> {
+                            let mut b = vec![0u8; len];
+                            vault.read_at(off, &mut b)?;
+                            Ok(b)
+                        })
+                    })
+                    .collect();
+                for h in hs {
+                    all.push(h.join().map_err(|_| anyhow::anyhow!("n-gram read thread panicked"))??);
+                }
+            }
+            Ok(all)
+        })?;
+        self.timing.bytes_read += blocks.iter().map(|b| b.len() as u64).sum::<u64>();
+        let parsed: Vec<Huff4> = blocks.iter().map(|b| Huff4::parse(b)).collect::<Result<_>>()?;
+        let mut bits = vec![0u16; p.dim];
+        for (i, (&id, w)) in ids.iter().zip(&want).enumerate() {
+            let h = &parsed[uniq.binary_search(w).unwrap()];
+            h.decode_row_bits((id % p.shard_rows) % p.block_rows, &mut bits);
+            for (o, b) in out[i * p.dim..(i + 1) * p.dim].iter_mut().zip(&bits) {
+                *o = f32::from_bits((*b as u32) << 16);
+            }
         }
         Ok(())
     }
@@ -596,6 +659,7 @@ impl Qwen4Engine {
         let hpn = p.heads_per_ngram;
         // n-gram ids and table rows, token by token (the context runs on across calls)
         let mut emb = vec![0f32; n * p.embed_dim];
+        let mut ids: Vec<usize> = Vec::with_capacity(n * (ng - 1) * hpn);
         for t in 0..n {
             let st = &mut self.ple_st[si];
             let mut hist = st.ids.clone();
@@ -607,7 +671,6 @@ impl Qwen4Engine {
                 sh.push(if ok { hist[len - 1 - s] as i64 } else { self.eos as i64 });
             }
             st.ids = hist[1..].to_vec();
-            let mut col = 0;
             for o in 2..=ng {
                 let mut mixed = sh[0].wrapping_mul(p.multipliers[0]);
                 for j in 1..o {
@@ -615,13 +678,12 @@ impl Qwen4Engine {
                 }
                 for hh in 0..hpn {
                     let hi = (o - 2) * hpn + hh;
-                    let id = mixed.rem_euclid(p.vocab_sizes[hi]) + p.offsets[hi];
-                    let r = &mut emb[t * p.embed_dim + col * p.dim..t * p.embed_dim + (col + 1) * p.dim];
-                    self.table_row(&p, id as usize, r)?;
-                    col += 1;
+                    ids.push((mixed.rem_euclid(p.vocab_sizes[hi]) + p.offsets[hi]) as usize);
                 }
             }
         }
+        // the rows, token-major and head by head: the token's embedding is their concatenation
+        self.table_rows(&p, &ids, &mut emb)?;
         let mut keyv = vec![0f32; n * c * h];
         mats[key].mv(&emb, &mut keyv, n);
         let mut val = vec![0f32; n * h];
@@ -694,14 +756,20 @@ impl Qwen4Engine {
         let blobs = self.experts.get_many(&self.vault, l, &uniq, &mut self.timing)?;
         let mut out = vec![0f32; n * h];
         for (e, b) in uniq.iter().zip(blobs) {
-            let b = b.context("expert held by a device tier (not used by the Qwen4 engine)")?;
             let rows: Vec<(usize, f32)> = routes.iter().enumerate().filter_map(|(t, r)| r.iter().find(|x| x.0 == *e).map(|x| (t, x.1))).collect();
             let mut xs = vec![0f32; rows.len() * h];
             for (i, (t, _)) in rows.iter().enumerate() {
                 xs[i * h..(i + 1) * h].copy_from_slice(&x[t * h..(t + 1) * h]);
             }
             let mut d = vec![0f32; rows.len() * h];
-            qwen_expert(self.m.codec, &b, &xs, rows.len(), h, mo.inter, &mut d)?;
+            match b {
+                Some(b) => qwen_expert(self.m.codec, &b, &xs, rows.len(), h, mo.inter, &mut d)?,
+                // held by the device tier (VRAM): computed there
+                None => {
+                    let key = self.experts.key(l, *e);
+                    self.experts.dev.as_mut().context("expert on a device tier that is not attached")?.run(key, &xs, rows.len(), &mut d)?;
+                }
+            }
             for (i, (t, w)) in rows.iter().enumerate() {
                 for j in 0..h {
                     out[t * h + j] += w * d[i * h + j];
@@ -790,17 +858,30 @@ impl Qwen4Engine {
             let mm: Vec<Mat> = ms.iter().map(|b| kernels::mat_of(self.m.codec, b)).collect::<Result<_>>()?;
             let hc = Hc { down: 0, up: 1, inject: usize::MAX, norm: self.mixer_norm };
             let (xn, _) = self.gated_residual(&mm, &hc, &hyper[(n - nlg) * c * h..], nlg, false);
-            let (blob, bytes, rms) = self.store.get(self.m.lm_head_stream, &[])?;
-            self.timing.read_ms += rms;
-            self.timing.bytes_read += bytes;
-            let subs = stream::sub_blobs(&blob)?;
-            let head = kernels::mat_of(self.m.codec, subs[0])?;
+            let v = self.m.vocab;
             if logits == 2 {
-                self.all_logits.resize(n * self.m.vocab, 0.0);
-                head.mv(&xn, &mut self.all_logits, n);
-                self.logits.copy_from_slice(&self.all_logits[(n - 1) * self.m.vocab..]);
+                self.all_logits.resize(n * v, 0.0);
+            }
+            if let Some(hd) = self.head.as_mut() {
+                if logits == 2 {
+                    hd.logits(&xn, n, &mut self.all_logits)?;
+                } else {
+                    hd.logits(&xn, 1, &mut self.logits)?;
+                }
             } else {
-                head.mv(&xn, &mut self.logits, 1);
+                let (blob, bytes, rms) = self.store.get(self.m.lm_head_stream, &[])?;
+                self.timing.read_ms += rms;
+                self.timing.bytes_read += bytes;
+                let subs = stream::sub_blobs(&blob)?;
+                let head = kernels::mat_of(self.m.codec, subs[0])?;
+                if logits == 2 {
+                    head.mv(&xn, &mut self.all_logits, n);
+                } else {
+                    head.mv(&xn, &mut self.logits, 1);
+                }
+            }
+            if logits == 2 {
+                self.logits.copy_from_slice(&self.all_logits[(n - 1) * v..]);
             }
             self.timing.lm_ms = t0.elapsed().as_secs_f64() * 1e3;
             self.timing.comp_ms += self.timing.lm_ms;
@@ -893,7 +974,11 @@ impl crate::backend::Backend for Qwen4Engine {
         Some((self.experts.hits, self.experts.misses, self.experts.capacity()))
     }
     fn kv_tag(&self) -> Option<String> {
-        Some("qwen4-cpu-f32".into())
+        // where the experts and the output layer ran changes the last bits of the state
+        Some(format!("qwen4-f32{}{}", if self.experts.dev.is_some() { "-devexperts" } else { "" }, if self.head.is_some() { "-devhead" } else { "" }))
+    }
+    fn expert_tiers(&self) -> Option<(u64, u64, u64, usize, usize)> {
+        Some(Qwen4Engine::expert_tiers(self))
     }
     fn prefix_split(&self) -> bool {
         true

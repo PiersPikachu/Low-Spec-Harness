@@ -43,7 +43,7 @@ const USAGE: &str = "usage:
   cube download <org/repo> <dir>        download a Hugging Face model's weights, configs and tokenizer (resumable)
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -747,8 +747,23 @@ fn serve(a: &[String]) -> Result<()> {
     let pt = cli_patches(a, v.meta())?;
     let qwen4 = v.meta().arch == cube_vault::meta::Arch::Qwen4Moe;
     let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if qwen4 {
-        anyhow::ensure!(pt.is_none() && !gpu_all && gpu_layers == 0, "Qwen4-MoE runs on the CPU engine (no patches or GPU modes yet)");
-        (Box::new(cube_engine::Qwen4Engine::open(v, o)?), None)
+        anyhow::ensure!(pt.is_none() && gpu_layers == 0, "Qwen4-MoE: no weight patches or split mode yet");
+        let mut e = cube_engine::Qwen4Engine::open(v, o)?;
+        let num = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).and_then(|x| x.parse::<u64>().ok());
+        // stand-ins without a GPU (same tiering code, CPU maths), or the VRAM tiers
+        if a.iter().any(|x| x == "--dev-head-cpu") {
+            let h = cube_engine::model::HostHead::new(&e.vault)?;
+            e.attach_head(Box::new(h));
+        }
+        if let Some(n) = num("--dev-experts-cpu") {
+            let d = cube_engine::model::HostExperts::new(&e.m, n as usize)?;
+            eprintln!("{}", cube_engine::store::ExpertDevice::describe(&d));
+            e.attach_expert_device(Box::new(d));
+        } else if gpu_all {
+            let budget = num("--vram-mb").map(|mb| mb * 1_000_000);
+            eprintln!("{}", cube_gpu::attach_qwen4_tiers(&mut e, !a.iter().any(|x| x == "--cpu-head"), 600_000_000, budget)?);
+        }
+        (Box::new(e), None)
     } else if gpu_all && !moe {
         let mut g = cube_gpu::GpuDense::open(&v, o.ctx, None)?;
         if let Some(p) = &pt {
@@ -863,6 +878,7 @@ fn chat(a: &[String]) -> Result<()> {
             "--max-new" => { cfg.set("max_new", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--ctx" => { cfg.set("ctx", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--seed" => { cfg.set("seed", serde_json::json!(v.parse::<u64>()?)); i += 1; }
+            "--mode" => { cfg.set("mode", serde_json::json!(v)); i += 1; }
             "--threads" => { cfg.set("threads", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--system" => { cfg.set("system", serde_json::json!(v)); i += 1; }
             "--draft" => { cfg.set("draft", serde_json::json!(v)); i += 1; }
@@ -904,7 +920,7 @@ fn chat(a: &[String]) -> Result<()> {
             Event::Tool(t) => eprint!("\x1b[33m{t}\x1b[0m"),
             Event::Act(j) => {
                 if j["ev"] == "prefill" {
-                    eprintln!("\n[round: prompt {} tokens, {} read in {:.1} s; {:.3} tok/s decode{}]", j["tokens"], j["new"], j["s"].as_f64().unwrap_or(0.0), j["tok_s"].as_f64().unwrap_or(0.0), j["cache"].as_str().map(|c| format!("; {c}")).unwrap_or_default());
+                    eprintln!("\n[round: prompt {} tokens, {} read in {:.1} s; {:.3} tok/s decode{}{}]", j["tokens"], j["new"], j["s"].as_f64().unwrap_or(0.0), j["tok_s"].as_f64().unwrap_or(0.0), j["cache"].as_str().map(|c| format!("; {c}")).unwrap_or_default(), j["experts"].as_str().map(|c| format!("; {c}")).unwrap_or_default() + &j["io"].as_str().map(|c| format!("; {c}")).unwrap_or_default());
                 }
                 if j["ev"] == "prompt" {
                     eprintln!("[prompt {} tokens]", j["tokens"]);
