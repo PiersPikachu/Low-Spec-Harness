@@ -30,7 +30,8 @@ else:
     cfg = AutoConfig.for_model(a.model_type)
 small = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
              head_dim=16, vocab_size=512, max_position_embeddings=4096, sliding_window=8, query_pre_attn_scalar=16,
-             max_window_layers=2)
+             max_window_layers=2, pad_token_id=0, num_experts=8, num_local_experts=8, num_experts_per_tok=2,
+             moe_intermediate_size=32, shared_expert_intermediate_size=48, decoder_sparse_step=1)
 d = cfg.to_dict()
 for k, v in small.items():
     if k in d:

@@ -15,7 +15,7 @@
 //! has one), the `vars` (evaluated in order, each may use the ones before) and `l`, the layer index. Expressions:
 //! numbers, 'strings', true/false/null, names (`rope_parameters.rope_theta`, `layer_types[l]`), `+ - * / % ^`,
 //! `== != < <= > >=`, `&& || !`, `c ? a : b`, `a ?? b` (a unless it is missing / null), and the functions
-//! `sqrt min max abs int bf16 len`. A tensor name in an op is relative to the layer prefix; one starting with `/` is a
+//! `sqrt min max abs int bf16 len has(list, x)`. A tensor name in an op is relative to the layer prefix; one starting with `/` is a
 //! full name; one ending with `?` is optional (the op runs without it, e.g. a bias).
 //!
 //! Ops (each reads and writes named buffers of the current tokens; `h` is the residual stream, `[n x hidden]`):
@@ -109,6 +109,21 @@ impl Env {
         }
     }
 
+    /// A field naming a choice (`kind`, `style`, `fn`, `score`, `scaling`): an expression giving a string, or the
+    /// bare word itself when it names nothing in the config (`"style": "half"` = `"style": "'half'"`).
+    pub fn word(&self, op: &Map<String, Value>, k: &str, default: &str) -> Result<String> {
+        let v = self.field(op, k, Some(Value::from(default)))?;
+        match v {
+            Value::String(s) => Ok(s),
+            Value::Null => match op.get(k).and_then(|x| x.as_str()) {
+                Some(raw) if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => Ok(raw.to_string()),
+                // an expression that names a missing config value: the default
+                _ => Ok(default.to_string()),
+            },
+            v => bail!("field {k}: {v} is not a name"),
+        }
+    }
+
     pub fn num(&self, op: &Map<String, Value>, k: &str, default: Option<f64>) -> Result<f64> {
         let v = self.field(op, k, default.map(Value::from))?;
         num_of(&v).with_context(|| format!("op field {k}: {v} is not a number"))
@@ -158,7 +173,7 @@ enum Tok {
 }
 
 fn lex(s: &str) -> Result<Vec<Tok>> {
-    const OPS: [&str; 23] = ["??", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "^", "<", ">", "!", "?", ":", "(", ")", "[", "]", ","];
+    const OPS: [&str; 24] = ["??", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "^", "<", ">", "!", "?", ":", "(", ")", "[", "]", ",", "."];
     let b = s.as_bytes();
     let mut i = 0;
     let mut out = vec![];
@@ -360,7 +375,22 @@ impl Parser<'_> {
     }
     fn postfix(&mut self) -> Result<Value> {
         let mut a = self.primary()?;
-        while self.eat("[") {
+        loop {
+            if self.eat(".") {
+                // x[i].key (a plain a.b.c is one name)
+                let k = match self.t.get(self.i) {
+                    Some(Tok::Id(k)) => k.clone(),
+                    t => bail!("expected a key after `.`, got {t:?}"),
+                };
+                self.i += 1;
+                for p in k.split('.') {
+                    a = a.get(p).cloned().unwrap_or(Value::Null);
+                }
+                continue;
+            }
+            if !self.eat("[") {
+                break;
+            }
             let k = self.ternary()?;
             self.expect("]")?;
             a = match (&a, &k) {
@@ -437,6 +467,12 @@ fn call(f: &str, a: &[Value]) -> Result<Value> {
             let r = b.wrapping_add(0x7FFF + ((b >> 16) & 1)) & 0xFFFF_0000;
             num(f32::from_bits(r) as f64)
         }
+        // has(list, x): x is in the list (a missing list has nothing)
+        "has" => match a.first() {
+            Some(Value::Array(v)) => Value::Bool(v.iter().any(|y| a.get(1).is_some_and(|x| eq(x, y)))),
+            Some(Value::Null) | None => Value::Bool(false),
+            Some(o) => bail!("has: {o} is not a list"),
+        },
         "len" => match a.first() {
             Some(Value::Array(v)) => num(v.len() as f64),
             Some(Value::String(s)) => num(s.len() as f64),
@@ -468,5 +504,20 @@ mod tests {
         assert_eq!(e.num_of("bf16(sqrt(3072))").unwrap(), 55.5);
         assert!(e.num_of("missing + 1").is_err());
         assert_eq!(e.num_of("1e-6 * 1e6").unwrap(), 1.0);
+        assert!(truthy(&e.eval("has(layer_types, 'full_attention')").unwrap()));
+        assert!(!truthy(&e.eval("has(nothing, 3)").unwrap()));
+        let cfg2: Value = serde_json::json!({"rope_parameters": {"full_attention": {"rope_theta": 1e6, "x": {"y": 2}}}, "lt": ["full_attention"]});
+        let e2 = a.env(&cfg2).unwrap_err(); // H is missing in this config
+        let _ = e2;
+        let e3 = Env { vals: cfg2.as_object().unwrap().clone() }.with_layer(0);
+        assert_eq!(e3.num_of("rope_parameters[lt[l]].rope_theta").unwrap(), 1e6);
+        assert_eq!(e3.num_of("rope_parameters[lt[l]].x.y").unwrap(), 2.0);
+        assert_eq!(e3.num_of(".5 + 1.5").unwrap(), 2.0);
+        let op: Map<String, Value> = serde_json::from_str(r#"{"style":"half","s2":"'interleaved'","act":"hidden_act ?? 'silu'","sc":"rope_scaling.type"}"#).unwrap();
+        assert_eq!(e.word(&op, "style", "x").unwrap(), "half");
+        assert_eq!(e.word(&op, "s2", "x").unwrap(), "interleaved");
+        assert_eq!(e.word(&op, "act", "x").unwrap(), "silu");
+        assert_eq!(e.word(&op, "sc", "default").unwrap(), "default");
+        assert_eq!(e.word(&op, "absent", "rms").unwrap(), "rms");
     }
 }

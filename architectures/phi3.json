@@ -1,0 +1,174 @@
+{
+  "name": "phi3",
+  "about": "Phi-3: Llama layout with fused qkv_proj and gate_up_proj (longrope scaling is not a block yet).",
+  "model_types": [
+    "phi3"
+  ],
+  "vars": {
+    "H": "hidden_size",
+    "L": "num_hidden_layers",
+    "NH": "num_attention_heads",
+    "NKV": "num_key_value_heads ?? NH",
+    "HD": "head_dim ?? H / NH",
+    "V": "vocab_size",
+    "I": "intermediate_size",
+    "EPS": "rms_norm_eps",
+    "THETA": "rope_parameters.rope_theta ?? rope_theta ?? 10000",
+    "ROPE": "rope_parameters.rope_type ?? rope_scaling.rope_type ?? rope_scaling.type ?? 'default'",
+    "RF": "rope_parameters.factor ?? rope_scaling.factor",
+    "RLO": "rope_parameters.low_freq_factor ?? rope_scaling.low_freq_factor",
+    "RHI": "rope_parameters.high_freq_factor ?? rope_scaling.high_freq_factor",
+    "RORIG": "rope_parameters.original_max_position_embeddings ?? rope_scaling.original_max_position_embeddings",
+    "ROT": "int(HD * (rope_parameters.partial_rotary_factor ?? partial_rotary_factor ?? 1))"
+  },
+  "tensors": {
+    "embed": "model.embed_tokens.weight",
+    "head": "lm_head.weight",
+    "layer": "model.layers.{l}.",
+    "tie": "tie_word_embeddings ?? false"
+  },
+  "layer": [
+    {
+      "op": "norm",
+      "x": "h",
+      "w": "input_layernorm.weight",
+      "eps": "EPS",
+      "out": "x"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "qkv",
+      "w": "self_attn.qkv_proj.weight"
+    },
+    {
+      "op": "split",
+      "x": "qkv",
+      "out": [
+        "q",
+        "k",
+        "v"
+      ],
+      "sizes": [
+        "NH*HD",
+        "NKV*HD",
+        "NKV*HD"
+      ]
+    },
+    {
+      "op": "rope",
+      "x": "q",
+      "head_dim": "HD",
+      "rot": "ROT",
+      "theta": "THETA",
+      "style": "half",
+      "scaling": "ROPE",
+      "factor": "RF",
+      "low_freq_factor": "RLO",
+      "high_freq_factor": "RHI",
+      "original_max_position_embeddings": "RORIG",
+      "beta_fast": "rope_parameters.beta_fast ?? rope_scaling.beta_fast",
+      "beta_slow": "rope_parameters.beta_slow ?? rope_scaling.beta_slow",
+      "attention_factor": "rope_parameters.attention_factor ?? rope_scaling.attention_factor",
+      "mscale": "rope_parameters.mscale ?? rope_scaling.mscale",
+      "mscale_all_dim": "rope_parameters.mscale_all_dim ?? rope_scaling.mscale_all_dim"
+    },
+    {
+      "op": "rope",
+      "x": "k",
+      "head_dim": "HD",
+      "rot": "ROT",
+      "theta": "THETA",
+      "style": "half",
+      "scaling": "ROPE",
+      "factor": "RF",
+      "low_freq_factor": "RLO",
+      "high_freq_factor": "RHI",
+      "original_max_position_embeddings": "RORIG",
+      "beta_fast": "rope_parameters.beta_fast ?? rope_scaling.beta_fast",
+      "beta_slow": "rope_parameters.beta_slow ?? rope_scaling.beta_slow",
+      "attention_factor": "rope_parameters.attention_factor ?? rope_scaling.attention_factor",
+      "mscale": "rope_parameters.mscale ?? rope_scaling.mscale",
+      "mscale_all_dim": "rope_parameters.mscale_all_dim ?? rope_scaling.mscale_all_dim"
+    },
+    {
+      "op": "attention",
+      "q": "q",
+      "k": "k",
+      "v": "v",
+      "out": "a",
+      "heads": "NH",
+      "kv_heads": "NKV",
+      "head_dim": "HD",
+      "window": "layer_types != null ? (layer_types[l] == 'sliding_attention' ? sliding_window : 0) : (use_sliding_window == false ? 0 : (sliding_window ?? 0))"
+    },
+    {
+      "op": "linear",
+      "x": "a",
+      "out": "o",
+      "w": "self_attn.o_proj.weight"
+    },
+    {
+      "op": "add",
+      "a": "h",
+      "b": "o",
+      "out": "h"
+    },
+    {
+      "op": "norm",
+      "x": "h",
+      "w": "post_attention_layernorm.weight",
+      "eps": "EPS",
+      "out": "x"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "gu",
+      "w": "mlp.gate_up_proj.weight"
+    },
+    {
+      "op": "split",
+      "x": "gu",
+      "out": [
+        "g",
+        "u"
+      ],
+      "sizes": [
+        "I",
+        "I"
+      ]
+    },
+    {
+      "op": "act",
+      "x": "g",
+      "fn": "hidden_act ?? 'silu'"
+    },
+    {
+      "op": "mul",
+      "a": "g",
+      "b": "u",
+      "out": "g"
+    },
+    {
+      "op": "linear",
+      "x": "g",
+      "out": "m",
+      "w": "mlp.down_proj.weight"
+    },
+    {
+      "op": "add",
+      "a": "h",
+      "b": "m",
+      "out": "h"
+    }
+  ],
+  "final": [
+    {
+      "op": "norm",
+      "x": "h",
+      "w": "/model.norm.weight",
+      "eps": "EPS"
+    }
+  ]
+}

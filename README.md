@@ -337,7 +337,10 @@ and the checkpoint disagree.
 
 A file is checked against transformers on a tiny random model of that type (`tools/adapter/check_arch.py`).
 `docs/ADAPTER.md` has the format and the results:
-* Llama, Mistral, Qwen2, Qwen3 and Gemma2 pass at relL2 ≤ 2.3e-6.
+* 19 model types pass at relL2 ≤ 3.1e-6: Llama, Mistral, Qwen2, Qwen3, Gemma2, Gemma3, Phi-3, OLMo2, Granite,
+  GPT-NeoX, StableLM, Phi, Cohere, SmolLM3, Qwen2-MoE, Qwen3-MoE, Mixtral, OLMoE and Granite-MoE.
+* This includes MoE blocks (expert streams and the RAM expert cache), fused and per-head projections, LayerNorm,
+  parallel residuals, YaRN / llama3 / linear rope and soft-caps.
 * Each negative control fails.
 * Real SmolLM2-135M, Qwen3-0.6B and Llama-3.2-1B weights match transformers at relL2 ≤ 1.5e-5.
 

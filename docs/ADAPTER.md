@@ -17,17 +17,19 @@ python tools/adapter/check_arch.py <cube> <model_type> <arch.json> <work_dir>   
 { "name": "qwen3", "model_types": ["qwen3"],
   "vars": { "H": "hidden_size", "NKV": "num_key_value_heads ?? NH", "THETA": "rope_parameters.rope_theta ?? rope_theta ?? 10000" },
   "tensors": { "embed": "model.embed_tokens.weight", "head": "lm_head.weight", "layer": "model.layers.{l}.", "tie": "tie_word_embeddings ?? false" },
-  "embed_scale": "1", "head_softcap": "0", "head_scale": "1",
+  "embed_scale": "1", "head_softcap": "0", "head_scale": "1",   // tensors.head_bias: an output-layer bias
   "ignore": ["model.visual."],
   "layer": [ ops ], "final": [ ops ] }
 ```
 
 - **`vars`:** evaluated in order over the model's config.json (its `text_config` if it has one). The packer needs
   `H L NH V`, and uses `NKV HD I EPS THETA` when they are given.
-- **Expressions:** numbers, `'strings'`, config keys (`rope_parameters.rope_theta`, `layer_types[l]`, `l` = the layer),
-  `+ - * / % ^`, comparisons, `&& || !`, `c ? a : b`, `a ?? b` (b when a is missing), and the functions
-  `sqrt min max abs int len`. `bf16(x)` gives x as bfloat16 holds it: Gemma multiplies its embedding by `sqrt(H)` in
-  bf16.
+- **Expressions:** numbers, `'strings'`, config keys (`rope_parameters.rope_theta`, `layer_types[l]`,
+  `rope_parameters[layer_types[l]].rope_theta`, `l` = the layer), `+ - * / % ^`, comparisons, `&& || !`,
+  `c ? a : b`, `a ?? b` (b when a is missing), and the functions `sqrt min max abs int len`, `has(list, x)`.
+  `bf16(x)` gives x as bfloat16 holds it: Gemma multiplies its embedding by `sqrt(H)` in bf16.
+- **Choice fields** (`kind`, `style`, `fn`, `act`, `score`, `scaling`) may be a bare word (`"style": "interleaved"`)
+  or an expression giving one (`"fn": "hidden_act ?? 'silu'"`).
 - **Ops:** each op reads and writes named buffers for the current tokens; `h` is the residual stream.
   - **Tensor names** in an op are relative to the layer prefix. A leading `/` makes it a full name; a trailing `?`
     makes it optional (biases).
@@ -37,11 +39,12 @@ python tools/adapter/check_arch.py <cube> <model_type> <arch.json> <work_dir>   
 |---|---|
 | `norm` | x, out, w, b?, eps, kind `rms`/`layer`, plus1 (weight is 1 + w); normalizes groups of len(w) values, so a head-sized weight gives per-head norms |
 | `linear` | x, out, w, b? |
-| `split` | x, out: [names], sizes: [exprs] |
-| `rope` | x, head_dim, rot (default head_dim), theta, style `half`/`interleaved`, scaling `default`/`linear`/`llama3` (+ factor, low_freq_factor, high_freq_factor, original_max_position_embeddings) |
+| `split` | x, out: [names], sizes: [exprs], groups (default 1: the token's values are `groups` blocks of [part 0, part 1, ...], as GPT-NeoX's per-head fused qkv) |
+| `rope` | x, head_dim, rot (default head_dim), theta, style `half`/`interleaved`, scaling `default`/`linear`/`llama3`/`yarn` (+ factor, low_freq_factor, high_freq_factor, original_max_position_embeddings, beta_fast, beta_slow, attention_factor, mscale, mscale_all_dim) |
 | `attention` | q, k, v, out, heads, kv_heads, head_dim, scale (default head_dim^-0.5), softcap, window (0 = none; a window of W keeps the last W positions) |
 | `act` | x, out, fn `silu`/`gelu`/`gelu_tanh`/`relu`/`sigmoid`/`identity` |
-| `mul`, `add` | a, b, out |
+| `mul`, `add` | a, b, out; b may hold fewer values per token than a (dividing it): repeated, e.g. a 1-value gate |
+| `moe` | x, out, router (+ router_b?), experts, top_k, score `softmax`/`sigmoid`, norm_topk, act, route_scale; experts as `gate`/`up`/`down` names with `{e}`, or fused `gate_up` [E, 2I, H] + `down` [E, H, I]. Experts go to their own streams and the RAM expert cache. |
 | `scale` | x, by, out |
 | `copy` | x, out |
 
@@ -65,36 +68,61 @@ lacks. It lists both: those are the blocks the file is missing. Tensors left out
 
 ## Checked (container, transformers 5.26)
 
-| Model type | File | Gate (worst logits relL2) | Greedy |
+Every row is `check_arch`'s gate: a tiny random model, pack, verify-source (0 mismatches), and parity in one pass,
+token by token, decode and after SETPOS, with greedy 16/16. The worst logits relL2 is shown.
+
+| Model type | File | relL2 | What it exercises |
 |---|---|---|---|
-| llama | llama.json | 1.0e-6 | 16/16 |
-| mistral (sliding window) | llama.json | 9.5e-7 | 16/16 |
-| qwen2 (q/k/v biases) | llama.json | 1.2e-6 | 16/16 |
-| qwen3 (q/k head norms) | qwen3.json | 1.2e-6 | 16/16 |
-| gemma2 (sandwich 1+w norms, embed scale, soft-caps, windows, GELU-tanh, tied) | gemma2.json | 2.3e-6 | 16/16 |
-| llama with llama3 / linear rope scaling | llama.json | 6.5e-7 / 8.4e-7 | — |
+| llama | llama.json | 1.0e-6 | base; also llama3, linear, YaRN rope scaling (6.5e-7, 8.4e-7, 5.8e-7) |
+| mistral | llama.json | 9.5e-7 | sliding window |
+| qwen2 | llama.json | 1.2e-6 | q/k/v biases |
+| qwen3 | qwen3.json | 1.2e-6 | q/k head norms |
+| gemma2 | gemma2.json | 2.3e-6 | sandwich (1+w) norms, bf16 embed scale, soft-caps, windows, GELU-tanh, tied |
+| gemma3_text | gemma3.json | 9.3e-7 | (1+w) q/k head norms, per-layer-type rotary bases |
+| phi3 | phi3.json | 1.4e-6 | fused qkv and gate_up (split) |
+| olmo2 | olmo2.json | 6.5e-7 | post-norms only, full-width q/k norms |
+| granite | granite.json | 7.7e-7 | embedding / attention / residual / logit multipliers (set to non-default values) |
+| gpt_neox | gpt_neox.json | 3.8e-7 / 3.7e-7 | LayerNorm + bias, per-head fused qkv, partial rotary, parallel / sequential residual |
+| stablelm | stablelm.json | 3.7e-7 / 4.8e-7 | LayerNorm + bias, partial rotary; sequential / parallel with qkv biases |
+| phi | phi.json | 3.5e-7 | shared norm, parallel residual, biases, GELU-new, output bias |
+| cohere | cohere.json | 1.2e-6 | LayerNorm without bias, interleaved rotary, logit scale |
+| smollm3 | smollm3.json | 8.5e-7 | rotary off on some layers |
+| qwen2_moe | qwen2_moe.json | 5.2e-7 / 4.7e-7 | experts + sigmoid-gated shared expert; all sparse / dense every 2nd layer |
+| qwen3_moe | qwen3_moe.json | 4.6e-7 / 1.7e-6 | experts; mlp_only_layers + renormalized top-k |
+| mixtral | mixtral.json | 1.1e-6 | w1/w3/w2 experts, renormalized top-2, sliding window |
+| olmoe | olmoe.json | 8.7e-7 | experts, top-k not renormalized |
+| granitemoe | granitemoe.json | 3.1e-6 / 7.7e-7 | fused [E, 2I, H] experts, multipliers |
 
-**Negative controls** (the same gates with one part of the file wrong) all **FAIL**:
+**Negative controls** (one part of a file wrong) all **FAIL**:
 
-| Part removed | relL2 |
+| Part wrong | relL2 |
 |---|---|
 | Mistral's window | 1.46 |
-| Gemma's 1+w | 0.97 |
-| Gemma's attention soft-cap | 1.0e-2 |
-| Gemma's final soft-cap | 6.0e-3 |
-| Gemma's embedding scale | 1.34 |
+| Gemma2's 1+w | 0.97 |
+| Gemma2's attention soft-cap | 1.0e-2 |
+| Gemma2's final soft-cap | 6.0e-3 |
+| Gemma2's embedding scale | 1.34 |
 | Llama's rotary on k | 0.44 |
-| The rope scaling | 0.33 |
+| Rope scaling (llama3 / linear) | 0.33 |
+| YaRN off | 0.49 |
+| Mixtral not renormalized | 0.74 |
+| OLMoE renormalized | 0.42 |
+| Qwen2-MoE shared-expert gate | 0.22 |
+| Cohere half-style rotary | 0.23 |
+| Gemma3 one rotary base | 0.21 |
+| SmolLM3 rotary on every layer | 3.7e-2 |
+| Granite residual multiplier | 0.87 |
+| GPT-NeoX parallel ↔ sequential | 0.34 |
 
-**Real weights** (transformers float32, 12-token greedy continuation):
+- **GPT-NeoX's qkv split as one block:** the engine stops.
+- **Phi without its output bias:** the packer refuses, listing `lm_head.bias` as unused.
 
-| Model | Graph engine | Native engine | Greedy |
-|---|---|---|---|
-| SmolLM2-135M | 1.5e-5 | 2.5e-5 | 12/12 |
-| Qwen3-0.6B | 4.0e-6 | 4.9e-6 | 12/12 |
-| Llama-3.2-1B (llama3 rope) | 4.9e-6 | — | 12/12 |
-
-SmolLM2 graph vault against its native vault: 6.6e-6, greedy 24/24.
+**Default values can hide a block.** The first Granite gate passed even without its residual multiplier, because the
+default config has every multiplier at 1. Gates for blocks that a default config switches off now set non-default
+values:
+- **Granite:** its multipliers.
+- **Qwen-MoE:** dense layers.
+- **GPT-NeoX / StableLM:** the other residual mode, and StableLM's qkv biases.
 
 Two mistakes were caught on the way:
 - **Golden:** the first golden logits came from a model whose rotary frequencies `.to(bfloat16)` had rounded. The
@@ -102,7 +130,9 @@ Two mistakes were caught on the way:
 - **Older configs:** llama.json first read only `rope_parameters`, so Llama-3.2's `rope_scaling` was missed
   (relL2 6e-3, greedy still 12/12). The files now read both.
 
-## Not yet (adapter phase A2)
+## Not yet
 
-MoE and shared experts, LayerNorm models with parallel residuals (GPT-NeoX, Phi-2, Cohere), fused projections, YaRN
-and dynamic rope, attention sinks, GPU paths, and saved prompt caches.
+- **Blocks:** longrope and dynamic rope, attention sinks, MLA (DeepSeek), linear-attention / state-space layers
+  (those need code, as Qwen4 did), StableLM / Cohere q-k LayerNorms.
+- **Engine:** GPU paths, saved prompt caches.
+- **App:** `cube adapt` and the Models tab (phase A3).
