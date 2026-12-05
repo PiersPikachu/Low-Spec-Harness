@@ -259,8 +259,24 @@ writes a random test patch; `scripts\checks\patch_check.bat <vault>` checks that
 
 ## MoE: VRAM expert tier and next-layer prefetch
 
+* **Expert caches keep the most-used experts, not the most recent ones.**
+  - **Why:** each expert's uses are counted, and the counts halve every ~32 tokens. RAM and the VRAM tier evict the
+    least used expert (then the least recent). A newcomer used less often than everything cached is not admitted.
+    Plain LRU keeps nothing once a token needs more experts than there are slots: the Qwen4 35B with 83 RAM slots
+    served 0% from RAM.
+  - **Tiny Qwen4 fixture, same budgets, LRU → frequency, parity PASS in every case:**
+
+    | Slots | RAM hits | Disk reads |
+    |---|---|---|
+    | 4 | 0 → 143 | |
+    | 16 | 0 → 621 | |
+    | 40 | 1449 → 1697 | 1362 → 1114 |
+    | 16 RAM + 8 device | | 2099 → 1842 |
+
+  - Results do not change, only which experts are re-read.
 * The RAM expert cache is filled by bytes: experts of different stored sizes share its budget. It used to count slots
-  sized for the largest expert. `cube info <vault>` shows the min / mean / max stored expert size.
+  sized for the largest expert. `cube info <vault>` shows the min / mean / max stored expert size. For Qwen4-35B the
+  sizes are 4.21 / 4.23 / 4.29 MB, so the change gains only about 1.4% there.
   Tiny Qwen4 fixture parity passes with byte budgets of 0.05 / 0.2 / 0.5 MB: at 0.5 MB, 1449 RAM hits and 1362 reads.
   With a device stand-in, 552 experts came from the device tier.
 

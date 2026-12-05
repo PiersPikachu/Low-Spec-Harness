@@ -1023,12 +1023,15 @@ impl crate::store::ExpertDevice for HostExperts {
         }
         self.protected = keys.to_vec();
     }
-    fn insert(&mut self, key: usize, blob: &[u8]) -> Result<bool> {
+    fn insert_scored(&mut self, key: usize, blob: &[u8], score: &dyn Fn(usize) -> f32) -> Result<bool> {
         if self.map.contains_key(&key) || self.cap == 0 {
             return Ok(false);
         }
         if self.map.len() >= self.cap {
-            let Some(vk) = self.map.iter().filter(|(k, _)| !self.protected.contains(k)).min_by_key(|(_, v)| v.1).map(|(k, _)| *k) else { return Ok(false) };
+            let Some(vk) = crate::store::pick_victim(&self.map, &self.protected, |v| v.1, score) else { return Ok(false) };
+            if score(vk) > score(key) {
+                return Ok(false);
+            }
             self.map.remove(&vk);
         }
         self.map.insert(key, (blob.to_vec(), self.clock));

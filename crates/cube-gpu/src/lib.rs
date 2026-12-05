@@ -773,7 +773,7 @@ impl cube_engine::store::ExpertDevice for GpuExperts {
         }
         self.protected = keys.to_vec();
     }
-    fn insert(&mut self, key: usize, blob: &[u8]) -> Result<bool> {
+    fn insert_scored(&mut self, key: usize, blob: &[u8], score: &dyn Fn(usize) -> f32) -> Result<bool> {
         if self.map.contains_key(&key) || blob.len() as u64 > self.stride || self.slots.is_empty() {
             return Ok(false);
         }
@@ -784,8 +784,11 @@ impl cube_engine::store::ExpertDevice for GpuExperts {
         let slot = match self.slots.iter().position(|s| s.is_none()) {
             Some(i) => i,
             None => {
-                let victim = self.map.iter().filter(|(k, _)| !self.protected.contains(k)).min_by_key(|(_, v)| v.1).map(|(k, v)| (*k, v.0));
-                let Some((vk, vs)) = victim else { return Ok(false) };
+                let Some(vk) = cube_engine::store::pick_victim(&self.map, &self.protected, |v| v.1, score) else { return Ok(false) };
+                if score(vk) > score(key) {
+                    return Ok(false);
+                }
+                let vs = self.map[&vk].0;
                 self.map.remove(&vk);
                 vs
             }
@@ -914,7 +917,7 @@ impl cube_engine::store::ExpertDevice for GpuQwenExperts {
         }
         self.protected = keys.to_vec();
     }
-    fn insert(&mut self, key: usize, blob: &[u8]) -> Result<bool> {
+    fn insert_scored(&mut self, key: usize, blob: &[u8], score: &dyn Fn(usize) -> f32) -> Result<bool> {
         if self.map.contains_key(&key) || blob.len() as u64 > self.tabs_at || self.slots.is_empty() {
             return Ok(false);
         }
@@ -923,8 +926,11 @@ impl cube_engine::store::ExpertDevice for GpuQwenExperts {
         let slot = match self.slots.iter().position(|s| s.is_none()) {
             Some(i) => i,
             None => {
-                let victim = self.map.iter().filter(|(k, _)| !self.protected.contains(k)).min_by_key(|(_, v)| v.1).map(|(k, v)| (*k, v.0));
-                let Some((vk, vs)) = victim else { return Ok(false) };
+                let Some(vk) = cube_engine::store::pick_victim(&self.map, &self.protected, |v| v.1, score) else { return Ok(false) };
+                if score(vk) > score(key) {
+                    return Ok(false);
+                }
+                let vs = self.map[&vk].0;
                 self.map.remove(&vk);
                 self.slots[vs] = None;
                 vs

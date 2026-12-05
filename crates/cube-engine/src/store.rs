@@ -353,12 +353,24 @@ impl StreamStore {
 }
 
 /// A second expert tier on another device (gpt-oss experts in VRAM, computed there). Keys are `layer * experts + expert`.
+/// The victim of a full tier: lowest score, then least recently used, never a protected one.
+pub fn pick_victim<V>(map: &HashMap<usize, V>, protected: &[usize], clock: impl Fn(&V) -> u64, score: &dyn Fn(usize) -> f32) -> Option<usize> {
+    map.iter()
+        .filter(|(k, _)| !protected.contains(k))
+        .min_by(|a, b| score(*a.0).partial_cmp(&score(*b.0)).unwrap_or(std::cmp::Ordering::Equal).then(clock(a.1).cmp(&clock(b.1))))
+        .map(|(k, _)| *k)
+}
 pub trait ExpertDevice: Send {
     fn contains(&self, key: usize) -> bool;
     /// the experts of the call in progress: mark them most recently used, and never evict them until the next call
     fn protect(&mut self, keys: &[usize]);
     /// keep this expert (the device evicts its least recently used one when full); false when it cannot take it
-    fn insert(&mut self, key: usize, blob: &[u8]) -> Result<bool>;
+    fn insert(&mut self, key: usize, blob: &[u8]) -> Result<bool> {
+        self.insert_scored(key, blob, &|_| 0.0)
+    }
+    /// keep this expert, evicting the one with the lowest `score` (then the least recently used) when full - but only
+    /// when that one scores no higher than this expert; false when it is not taken
+    fn insert_scored(&mut self, key: usize, blob: &[u8], score: &dyn Fn(usize) -> f32) -> Result<bool>;
     /// the expert's output for `m` token rows `xs` (m x hidden) into `out` (m x hidden), biases included
     fn run(&mut self, key: usize, xs: &[f32], m: usize, out: &mut [f32]) -> Result<()>;
     fn capacity(&self) -> usize;
@@ -382,6 +394,12 @@ pub struct ExpertCache {
     used: u64,
     /// the mean stored expert size, for `capacity()` (experts that fit in the budget)
     mean: u64,
+    /// how often each expert was used, halved every `half_every` lookups (about 32 tokens): which experts RAM and the
+    /// device tier keep. LRU alone keeps nothing once a token needs more experts than there are slots (each token's
+    /// experts push out the last token's before any is reused); frequency keeps the often-used ones.
+    freq: Vec<f32>,
+    calls: u64,
+    half_every: u64,
     map: HashMap<usize, (Blob, u64)>,
     tick: u64,
     pub hits: u64,
@@ -404,10 +422,14 @@ impl ExpertCache {
         let mean = (total / entries.len().max(1) as u64).max(1);
         // at least one token's experts (top_k of the largest), at most all of them
         let budget = (budget.max(0.0) as u64).max(mo.top_k as u64 * xsz).min(total.max(mo.top_k as u64 * xsz));
+        let moe_layers = (0..layers).filter(|&l| mo.slot(l).is_some()).count().max(1) as u64;
         ExpertCache {
             budget,
             used: 0,
             mean,
+            freq: vec![0.0; nx],
+            calls: 0,
+            half_every: moe_layers * 32,
             dev: None,
             dev_hits: 0,
             io,
@@ -465,21 +487,43 @@ impl ExpertCache {
         (self.budget, self.used)
     }
 
-    /// Evict least recently used experts (not used by the call in progress, `stamp`) into the device tier until
-    /// `need` more bytes fit; false when only this call's experts are left.
-    fn make_room(&mut self, need: u64, stamp: u64) -> Result<bool> {
+    /// Evict the least used experts (then the least recently used; never one of the call in progress, `stamp`) into
+    /// the device tier until `need` more bytes fit - but not one used more often than the newcomer `key`: then false,
+    /// and the newcomer is not kept in RAM.
+    fn make_room(&mut self, key: usize, need: u64, stamp: u64) -> Result<bool> {
         while self.used + need > self.budget {
-            let victim = self.map.iter().filter(|(_, v)| v.1 < stamp).min_by_key(|(_, v)| v.1).map(|(k, _)| *k);
+            let freq = &self.freq;
+            let victim = self
+                .map
+                .iter()
+                .filter(|(_, v)| v.1 < stamp)
+                .min_by(|a, b| freq[*a.0].partial_cmp(&freq[*b.0]).unwrap_or(std::cmp::Ordering::Equal).then(a.1 .1.cmp(&b.1 .1)))
+                .map(|(k, _)| *k);
             let Some(vk) = victim else { return Ok(false) };
+            if self.freq[vk] > self.freq[key] {
+                return Ok(false);
+            }
             if let Some((vb, _)) = self.map.remove(&vk) {
                 self.used -= vb.len() as u64;
                 // RAM evicts into the device tier: together they hold more experts than either alone
+                let freq = &self.freq;
                 if let Some(d) = self.dev.as_mut() {
-                    d.insert(vk, &vb)?;
+                    d.insert_scored(vk, &vb, &|k| freq[k])?;
                 }
             }
         }
         Ok(true)
+    }
+
+    /// expert uses (frequency); every `half_every` calls all counts halve, so the cache follows what is used now
+    fn count(&mut self, keys: &[usize]) {
+        for &k in keys {
+            self.freq[k] += 1.0;
+        }
+        self.calls += 1;
+        if self.calls % self.half_every == 0 {
+            self.freq.iter_mut().for_each(|f| *f *= 0.5);
+        }
     }
     pub fn first_stream(&self) -> usize {
         self.s0
@@ -496,6 +540,7 @@ impl ExpertCache {
         self.tick += 1;
         let stamp = self.tick;
         let keys: Vec<usize> = ids.iter().map(|&e| self.key(l, e)).collect();
+        self.count(&keys);
         let on_dev = |k: &usize, s: &Self| !s.map.contains_key(k) && s.dev.as_ref().map_or(false, |d| d.contains(*k));
         if let Some(d) = self.dev.as_mut() {
             d.protect(&keys);
@@ -559,10 +604,11 @@ impl ExpertCache {
         }
         let out: Vec<Option<Blob>> = keys.iter().map(|k| self.map.get(k).map(|x| x.0.clone()).or_else(|| fresh.get(k).cloned())).collect();
         for (k, b) in fresh {
-            if !self.make_room(b.len() as u64, stamp)? {
-                // RAM holds only this call's experts: the device tier takes the overflow instead of dropping it
+            if !self.make_room(k, b.len() as u64, stamp)? {
+                // not kept in RAM (only this call's experts there, or all used more often): the device tier may take it
+                let freq = &self.freq;
                 if let Some(d) = self.dev.as_mut() {
-                    d.insert(k, &b)?;
+                    d.insert_scored(k, &b, &|x| freq[x])?;
                 }
                 continue;
             }
@@ -570,8 +616,8 @@ impl ExpertCache {
             self.map.insert(k, (b, stamp));
         }
         for (k, b) in extra {
-            if !self.make_room(b.len() as u64, stamp)? {
-                break;
+            if !self.make_room(k, b.len() as u64, stamp)? {
+                continue;
             }
             self.used += b.len() as u64;
             self.map.insert(k, (b, stamp - 1));
