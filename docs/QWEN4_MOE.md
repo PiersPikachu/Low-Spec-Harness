@@ -154,7 +154,7 @@ The release has a tiktoken tokenizer and a Python chat encoder, and puts a conve
 - **Checked:** the harness's rendered prompt and token ids equal `transformers.apply_chat_template` with the compat tokenizer on 5 conversations: thinking on and off, a system prompt, history with reasoning, and tools with an XML call and a tool result.
 - **Known difference:** the official encoder (`encoding_qwen4.py`) tokenizes a literal `<think>` typed inside a message as text (3 tokens); a compat tokenizer turns it into the special token.
 
-Parity: `tools/qwen4/parity.py` against the fixture's transformers golden (`scripts\checks\qwen4_check.bat` on Windows).
+Parity: `tools/adapter/parity.py` against the fixture's transformers golden (`scripts\checks\qwen4_check.bat` on Windows).
 
 | Check | Worst logits relL2 |
 |---|---|

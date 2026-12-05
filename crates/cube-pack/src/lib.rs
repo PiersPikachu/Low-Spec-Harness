@@ -4,6 +4,7 @@
 //! bytes), so `vault.bin` is byte-identical to the Python packer's. gpt-oss follows `pack_gptoss.py`. Every matrix is decoded
 //! again and compared with the source before it is written.
 
+pub mod graph;
 pub mod qwen4;
 pub mod safetensors;
 
@@ -388,6 +389,14 @@ fn encode(w: &[u16], rows: usize, cols: usize, codec: Codec) -> Result<Vec<u8>> 
 }
 
 /// Pack a dense or Qwen3-MoE checkpoint.
+/// Pack a checkpoint with an architecture file (`cube_vault::arch`): the model type needs no code of its own.
+pub fn pack_with_arch(model: &Path, out: &Path, opt: &Options, arch_file: &Path, log: &dyn Fn(&str)) -> Result<Report> {
+    let text = std::fs::read_to_string(arch_file).with_context(|| format!("reading {}", arch_file.display()))?;
+    let arch = cube_vault::arch::Arch::parse(&text)?;
+    let ck = Checkpoint::open(model)?;
+    graph::pack_graph(&ck, model, out, opt, &arch, &text, log)
+}
+
 pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Result<Report> {
     let ck = Checkpoint::open(model)?;
     let tc = text_config(&ck.config).clone();
@@ -549,6 +558,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
         moe: moe_meta,
         gptoss: None,
         qwen4: None,
+        graph: None,
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy,
@@ -774,6 +784,7 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
             bf16_experts,
         }),
         qwen4: None,
+        graph: None,
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
         lossy: false,

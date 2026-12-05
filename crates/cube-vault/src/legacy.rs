@@ -174,6 +174,7 @@ pub fn read_idx(dir: &Path) -> Result<Legacy> {
         moe,
         gptoss,
         qwen4: None,
+        graph: None,
         embed_stream: layers,
         lm_head_stream: if tie { layers } else { layers + 1 },
         lossy: false,

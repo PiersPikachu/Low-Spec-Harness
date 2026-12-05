@@ -14,6 +14,8 @@ pub enum Arch {
     /// Qwen4-MoE (text): hyper-connections, Gated DeltaNet + QSA indexed attention, n-gram embedding (PLE), experts with
     /// a shared expert. Tensors are found by name through `tensors`; see `Qwen4` and docs/QWEN4_MOE.md.
     Qwen4Moe,
+    /// Described by an architecture file (`ModelMeta::graph`), run by the graph engine: a model type added without code.
+    Graph,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +111,16 @@ pub struct Gptoss {
     /// ([2*inter, hidden] and [hidden, inter]), the layout of the MXFP4 blocks, so the engine computes both the same way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bf16_experts: bool,
+}
+
+/// A model packed from an architecture file (cube_vault::arch): the file itself travels with the vault.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphMeta {
+    /// the architecture file's name and its full text
+    pub name: String,
+    pub arch: String,
+    /// f32 count of `RESI`
+    pub resident_len: usize,
 }
 
 /// Qwen4-MoE description (config numbers the engine needs beyond `ModelMeta`). Every tensor is located by its source
@@ -207,6 +219,8 @@ pub struct ModelMeta {
     pub gptoss: Option<Gptoss>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen4: Option<Qwen4>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<GraphMeta>,
     /// stream index of the embedding and of the lm_head (equal when tied)
     pub embed_stream: usize,
     pub lm_head_stream: usize,
@@ -292,6 +306,9 @@ impl ModelMeta {
     pub fn resident_len(&self) -> usize {
         if let Some(q) = &self.qwen4 {
             return q.resident_len;
+        }
+        if let Some(g) = &self.graph {
+            return g.resident_len;
         }
         self.layers * self.layer_resident.len + self.hidden
     }

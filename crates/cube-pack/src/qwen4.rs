@@ -425,6 +425,7 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         moe: Some(moe),
         gptoss: None,
         qwen4: Some(q),
+        graph: None,
         embed_stream,
         lm_head_stream: head_stream,
         lossy,

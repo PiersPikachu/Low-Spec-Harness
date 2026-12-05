@@ -1,0 +1,167 @@
+{
+  "name": "qwen3",
+  "about": "Qwen3 dense: Llama layout plus per-head RMSNorm of q and k before rotary.",
+  "model_types": [
+    "qwen3"
+  ],
+  "vars": {
+    "H": "hidden_size",
+    "L": "num_hidden_layers",
+    "NH": "num_attention_heads",
+    "NKV": "num_key_value_heads ?? NH",
+    "HD": "head_dim ?? H / NH",
+    "V": "vocab_size",
+    "I": "intermediate_size",
+    "EPS": "rms_norm_eps",
+    "THETA": "rope_parameters.rope_theta ?? rope_theta ?? 10000",
+    "ROPE": "rope_parameters.rope_type ?? rope_scaling.rope_type ?? rope_scaling.type ?? 'default'",
+    "RF": "rope_parameters.factor ?? rope_scaling.factor",
+    "RLO": "rope_parameters.low_freq_factor ?? rope_scaling.low_freq_factor",
+    "RHI": "rope_parameters.high_freq_factor ?? rope_scaling.high_freq_factor",
+    "RORIG": "rope_parameters.original_max_position_embeddings ?? rope_scaling.original_max_position_embeddings"
+  },
+  "tensors": {
+    "embed": "model.embed_tokens.weight",
+    "head": "lm_head.weight",
+    "layer": "model.layers.{l}.",
+    "tie": "tie_word_embeddings ?? false"
+  },
+  "layer": [
+    {
+      "op": "norm",
+      "x": "h",
+      "out": "x",
+      "w": "input_layernorm.weight",
+      "eps": "EPS"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "q",
+      "w": "self_attn.q_proj.weight",
+      "b": "self_attn.q_proj.bias?"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "k",
+      "w": "self_attn.k_proj.weight",
+      "b": "self_attn.k_proj.bias?"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "v",
+      "w": "self_attn.v_proj.weight",
+      "b": "self_attn.v_proj.bias?"
+    },
+    {
+      "op": "norm",
+      "x": "q",
+      "w": "self_attn.q_norm.weight",
+      "eps": "EPS"
+    },
+    {
+      "op": "norm",
+      "x": "k",
+      "w": "self_attn.k_norm.weight",
+      "eps": "EPS"
+    },
+    {
+      "op": "rope",
+      "x": "q",
+      "head_dim": "HD",
+      "theta": "THETA",
+      "scaling": "ROPE",
+      "factor": "RF",
+      "low_freq_factor": "RLO",
+      "high_freq_factor": "RHI",
+      "original_max_position_embeddings": "RORIG"
+    },
+    {
+      "op": "rope",
+      "x": "k",
+      "head_dim": "HD",
+      "theta": "THETA",
+      "scaling": "ROPE",
+      "factor": "RF",
+      "low_freq_factor": "RLO",
+      "high_freq_factor": "RHI",
+      "original_max_position_embeddings": "RORIG"
+    },
+    {
+      "op": "attention",
+      "q": "q",
+      "k": "k",
+      "v": "v",
+      "out": "a",
+      "heads": "NH",
+      "kv_heads": "NKV",
+      "head_dim": "HD",
+      "window": "layer_types != null ? (layer_types[l] == 'sliding_attention' ? sliding_window : 0) : (use_sliding_window == false ? 0 : (sliding_window ?? 0))"
+    },
+    {
+      "op": "linear",
+      "x": "a",
+      "out": "o",
+      "w": "self_attn.o_proj.weight",
+      "b": "self_attn.o_proj.bias?"
+    },
+    {
+      "op": "add",
+      "a": "h",
+      "b": "o",
+      "out": "h"
+    },
+    {
+      "op": "norm",
+      "x": "h",
+      "out": "x",
+      "w": "post_attention_layernorm.weight",
+      "eps": "EPS"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "g",
+      "w": "mlp.gate_proj.weight"
+    },
+    {
+      "op": "linear",
+      "x": "x",
+      "out": "u",
+      "w": "mlp.up_proj.weight"
+    },
+    {
+      "op": "act",
+      "x": "g",
+      "fn": "hidden_act ?? 'silu'"
+    },
+    {
+      "op": "mul",
+      "a": "g",
+      "b": "u",
+      "out": "g"
+    },
+    {
+      "op": "linear",
+      "x": "g",
+      "out": "o",
+      "w": "mlp.down_proj.weight"
+    },
+    {
+      "op": "add",
+      "a": "h",
+      "b": "o",
+      "out": "h"
+    }
+  ],
+  "final": [
+    {
+      "op": "norm",
+      "x": "h",
+      "w": "/model.norm.weight",
+      "eps": "EPS"
+    }
+  ]
+}

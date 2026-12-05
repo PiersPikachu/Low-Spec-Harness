@@ -808,6 +808,7 @@ pub fn hub_installed(a: &mut App) {
                 cube_vault::meta::Arch::QwenMoe => "MoE",
                 cube_vault::meta::Arch::Dense => "dense",
                 cube_vault::meta::Arch::Qwen4Moe => "Qwen4 MoE",
+                cube_vault::meta::Arch::Graph => "architecture file",
             };
             let tuned = std::fs::read(cube_vault::side_file(&path, "tuned.json"))
                 .ok()

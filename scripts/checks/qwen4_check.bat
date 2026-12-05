@@ -26,13 +26,13 @@ echo == verify-source == >> "%LOG%"
 target\release\cube.exe verify-source "%V%" "%FX%" >> "%LOG%" 2>&1
 echo [%time%] parity (default RAM)
 echo == parity: default RAM == >> "%LOG%"
-"%PY%" tools\qwen4\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" >> "%LOG%" 2>&1
+"%PY%" tools\adapter\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" >> "%LOG%" 2>&1
 echo [%time%] parity (streamed, 3 expert slots)
 echo == parity: streamed weights, 3-slot expert cache == >> "%LOG%"
-"%PY%" tools\qwen4\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" --resident-mb 0 --expert-mb 0.001 >> "%LOG%" 2>&1
+"%PY%" tools\adapter\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" --resident-mb 0 --expert-mb 0.001 >> "%LOG%" 2>&1
 echo [%time%] parity (VRAM tiers: output layer + experts on the GPU, 3 RAM slots)
 echo == parity: GPU output layer + VRAM expert tier == >> "%LOG%"
-"%PY%" tools\qwen4\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" --gpu --expert-mb 0.001 >> "%LOG%" 2>&1
+"%PY%" tools\adapter\parity.py target\release\cube.exe "%V%" "%FX%\golden.json" --gpu --expert-mb 0.001 >> "%LOG%" 2>&1
 echo [%time%] done
 type "%LOG%"
 :end

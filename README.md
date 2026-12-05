@@ -36,6 +36,7 @@ scripts\checks\            checks you run on your machine, each writing data\log
   qwen4_install.bat [DL] [V] Qwen/Qwen4-35B-A3B: download (resumable), pack, verify-source, a first reply
   qwen4_answer.bat [V]       one short greedy reply from a packed Qwen4 vault (sanity check)
   qwen4_bench.bat [V] [N]    Qwen4 speed: CPU only vs VRAM tiers, with expert hit rates and disk reads per token
+  adapter_check.bat [CK] [V] [A] an architecture file on a real model: pack --arch, verify-source, vs the native vault
 tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
 crates\  docs\             the source and the vault format spec
 data\                      everything the harness writes (created on first run; not in git): settings, vaults,
@@ -325,6 +326,20 @@ and the checks.
 * **n-gram rows:** a token's 16 table blocks are read in parallel; a prompt's blocks are read once each.
 * Every chat round reports where the experts came from (RAM / VRAM / disk) and how much of a token's time is reading.
 * Not yet: speculative decoding, weight patches, size levels.
+
+## Architecture files (adding a model type without code)
+
+`architectures/*.json` describe a model's forward pass as known blocks: norms, linears, rotary, attention with
+windows and soft-caps, activations, residual arithmetic. Each value is an expression over the model's config.json.
+`cube pack <checkpoint> <vault> --arch <file>` packs any checkpoint by tensor name and stores the file in the vault.
+The graph engine runs it, from `cube serve` and the Chat tab. The packer stops and lists the tensors when the file
+and the checkpoint disagree.
+
+A file is checked against transformers on a tiny random model of that type (`tools/adapter/check_arch.py`).
+`docs/ADAPTER.md` has the format and the results:
+* Llama, Mistral, Qwen2, Qwen3 and Gemma2 pass at relL2 ≤ 2.3e-6.
+* Each negative control fails.
+* Real SmolLM2-135M, Qwen3-0.6B and Llama-3.2-1B weights match transformers at relL2 ≤ 1.5e-5.
 
 ## Not ported yet
 

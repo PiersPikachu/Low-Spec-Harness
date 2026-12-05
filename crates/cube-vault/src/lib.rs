@@ -6,6 +6,7 @@
 //! (`flags.EMBEDDED_DATA`) is one `vault.cv8` holding the streams too, in a folder of its own or as a bare `.cv8` file;
 //! [`Vault::write_single`] / [`Vault::write_folder`] turn one form into the other with the streams byte-identical.
 
+pub mod arch;
 pub mod hash;
 pub mod huff4;
 pub mod legacy;

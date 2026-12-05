@@ -1,4 +1,4 @@
-"""parity.py -- the Qwen4 engine (`cube serve`) against transformers' golden outputs of the tiny model.
+"""parity.py -- an engine (`cube serve`) against transformers' golden outputs of a tiny model (Qwen4 fixture, adapter gate).
 
   python parity.py CUBE_EXE VAULT GOLDEN_JSON [extra serve args]
 

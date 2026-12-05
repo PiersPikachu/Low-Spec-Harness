@@ -117,7 +117,11 @@ fn run() -> Result<()> {
                 level: a.iter().position(|x| x == "--level").map(|i| a.get(i + 1).cloned().context("--level needs q8, q6, q5 or q4")).transpose()?,
             };
             let t0 = Instant::now();
-            let r = cube_pack::pack(std::path::Path::new(m), std::path::Path::new(o), &opt, &|s: &str| eprint!("\r{s}      "))?;
+            let arch = a.iter().position(|x| x == "--arch").map(|i| a.get(i + 1).cloned().context("--arch needs an architecture file")).transpose()?;
+            let r = match arch {
+                Some(f) => cube_pack::pack_with_arch(std::path::Path::new(m), std::path::Path::new(o), &opt, std::path::Path::new(&f), &|s: &str| eprint!("\r{s}      "))?,
+                None => cube_pack::pack(std::path::Path::new(m), std::path::Path::new(o), &opt, &|s: &str| eprint!("\r{s}      "))?,
+            };
             eprintln!();
             println!(
                 "packed {:?}: {} streams, raw {:.1} MB -> {:.1} MB ({:.4}), lossy={}, {:.1}s",
@@ -746,7 +750,11 @@ fn serve(a: &[String]) -> Result<()> {
     let moe = v.meta().moe.is_some();
     let pt = cli_patches(a, v.meta())?;
     let qwen4 = v.meta().arch == cube_vault::meta::Arch::Qwen4Moe;
-    let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if qwen4 {
+    let graph = v.meta().arch == cube_vault::meta::Arch::Graph;
+    let (e, ring_margin): (Box<dyn cube_engine::Backend>, Option<usize>) = if graph {
+        anyhow::ensure!(pt.is_none() && !gpu_all && gpu_layers == 0, "architecture-file models run on the CPU graph engine (no patches or GPU modes yet)");
+        (Box::new(cube_engine::GraphEngine::open(v, o)?), None)
+    } else if qwen4 {
         anyhow::ensure!(pt.is_none() && gpu_layers == 0, "Qwen4-MoE: no weight patches or split mode yet");
         let mut e = cube_engine::Qwen4Engine::open(v, o)?;
         let num = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).and_then(|x| x.parse::<u64>().ok());

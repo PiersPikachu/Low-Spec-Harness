@@ -882,6 +882,12 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         None => how_cpu.to_string(),
     };
     let how_cpu = how_cpu.as_str();
+    if vault.meta().arch == cube_vault::meta::Arch::Graph {
+        anyhow::ensure!(pt.is_none(), "weight patches are not supported for architecture-file models yet");
+        let name = vault.meta().graph.as_ref().map_or(String::new(), |g| g.name.clone());
+        let e = cube_engine::GraphEngine::open(vault, o)?;
+        return Ok((Box::new(e), format!("{how_cpu}; graph engine (architecture file {name})")));
+    }
     if vault.meta().arch == cube_vault::meta::Arch::Qwen4Moe {
         anyhow::ensure!(pt.is_none(), "weight patches are not supported for Qwen4-MoE yet");
         anyhow::ensure!(mode != "gpu" && mode != "split", "Qwen4-MoE runs on the CPU engine for now (mode auto or cpu)");
