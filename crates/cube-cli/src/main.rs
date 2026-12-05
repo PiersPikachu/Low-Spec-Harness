@@ -48,7 +48,7 @@ const USAGE: &str = "usage:
   cube adapt-gate [model_type]          parity gates for the architecture files (default configs; needs .venv)
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N] [--route-probe]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N] [--route-probe] [--expert-read-threads N] [--no-overlap]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -313,6 +313,9 @@ fn info(dir: &str) -> Result<()> {
         let (mn, mx) = (sz.iter().min().copied().unwrap_or(0), sz.iter().max().copied().unwrap_or(0));
         let mean = sz.iter().sum::<u64>() as f64 / n.max(1) as f64;
         println!("experts: {n} streams, stored size min {:.2} / mean {:.2} / max {:.2} MB", mn as f64 / 1e6, mean / 1e6, mx as f64 / 1e6);
+        // misses of one layer that sit next to each other in the file are read as one read
+        let next: usize = (0..n.saturating_sub(1)).filter(|&i| { let (a, b) = (v.stream(mo.expert_stream0 + i), v.stream(mo.expert_stream0 + i + 1)); a.off + a.padded == b.off }).count();
+        println!("experts directly followed in the file by the next expert: {next} of {}", n.saturating_sub(1));
     }
     println!("{}", serde_json::to_string_pretty(m)?);
     let total: u64 = v.manifest.streams.iter().map(|s| s.e.padded).sum();
@@ -477,6 +480,8 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--cpu-head" | "--dev-head-cpu" | "--gpu-offload" | "--host-offload" => {}
             "--allow-failed-gate" => o.allow_failed_gate = true,
             "--route-probe" => o.route_probe = true,
+            "--expert-read-threads" => { o.expert_read_threads = val(i)?.parse()?; i += 1; }
+            "--no-overlap" => o.no_expert_overlap = true,
             "--prefetch" => {
                 o.prefetch = 2;
                 if let Some(n) = a.get(i + 1).filter(|x| x.starts_with(|c: char| c.is_ascii_digit())) {
@@ -987,6 +992,8 @@ fn chat(a: &[String]) -> Result<()> {
             "--tool-rounds" => { cfg.set("max_tool_rounds", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--gpu-hold" => { cfg.set("gpu_hold", serde_json::json!(v)); i += 1; }
             "--route-probe" => cfg.set("route_probe", serde_json::json!(true)),
+            "--expert-read-threads" => { cfg.set("expert_read_threads", serde_json::json!(v.parse::<i64>()?)); i += 1; }
+            "--no-overlap" => cfg.set("no_expert_overlap", serde_json::json!(true)),
             x => bail!("unknown option {x}"),
         }
         i += 1;
@@ -1256,7 +1263,7 @@ fn gate(a: &[String]) -> Result<()> {
     let mut levels: Vec<String> = Vec::new();
     let mut rest: Vec<String> = a[..3].to_vec();
     let mut i = 3;
-    let takes_value = ["--ctx", "--threads", "--batch", "--resident-mb", "--expert-mb", "--log", "--io-threads", "--io-chunk", "--io-ahead"];
+    let takes_value = ["--ctx", "--threads", "--batch", "--resident-mb", "--expert-mb", "--log", "--io-threads", "--io-chunk", "--io-ahead", "--expert-read-threads"];
     while i < a.len() {
         match a[i].as_str() {
             "--tokens" => { tokens = a.get(i + 1).context("--tokens N")?.parse()?; i += 1; }

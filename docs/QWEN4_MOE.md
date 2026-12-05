@@ -190,7 +190,35 @@ against the experts layer l's router then picks:
 The control must be 100%: it checks the scoring and that the guess ranks experts as `moe` picks them. The exact
 experts depend on layer l's attention output, so a guess made before it can be wrong; read-ahead is built only if a
 guess is right every time. Tiny fixture, 40 tokens × 7 layers: early 42.5%, late 50.4%, repeat 3.2%, control 100%
-(all 3 of 3 right). Real model: `scripts\checks\qwen4_routes.bat`.
+(all 3 of 3 right).
+
+Real 35B-A3B (`qwen4_routes.bat`, 48 tokens × 39 layers per prompt, prose / code):
+
+| Guess | All 8 right | Right of 8 (mean) | All 8 in its best 16 | best 32 |
+|---|---|---|---|---|
+| early | 7.7% / 7.4% | 5.82 / 5.87 | 54.6% / 50.3% | 79.8% / 78.2% |
+| late | 16.3% / 16.2% | 6.36 / 6.32 | 71.3% / 67.1% | 88.5% / 86.0% |
+| repeat | 0.6% / 0.4% | 3.39 / 3.57 | | |
+| control | 100% / 100% | 8.00 | 100% | 100% |
+
+No guess is right every time, so nothing reads ahead.
+
+## Expert reads and compute overlap (exact)
+
+Changes the schedule, never which experts run or how their outputs are summed:
+- **Overlap:** `ExpertCache::start_many` returns the experts held in RAM / VRAM and reads the misses on a background
+  thread; `moe` computes the held experts and the shared expert meanwhile, then `finish_many` joins the reads, the
+  missing experts are computed, and every output is added in the original expert order. `--no-overlap` waits first.
+- **Reads:** misses in file order (as before: expert ids are sorted and stored in id order); neighbours in the file
+  are one read, split afterwards (`cube info` counts neighbours); `--expert-read-threads N` reads in flight (default
+  8; 1 = one after another).
+- **Same choice every run:** evictions break ties by key and fresh experts enter the cache in key order (before,
+  hash-map order made hit counts vary between identical runs).
+
+Checked bit-identical against the build before it (logits printed to 9 significant digits = exact float32: prompt in
+one pass, token by token, 24 greedy tokens, SETPOS and on): Qwen4 fixture with RAM / streamed / VRAM stand-in /
+batch 5, Qwen3-MoE (+ device stand-in), gpt-oss with read-ahead, each with 1 / 3 / 8 reads and overlap on / off;
+hit counts identical over 6 runs. Speed: `scripts\checks\qwen4_overlap.bat`.
 
 ## Not used / ignored
 

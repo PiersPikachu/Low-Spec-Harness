@@ -155,7 +155,7 @@ impl Session {
         let m = vault.meta().clone();
         crate::template::check_vocab(&tok, m.vocab, &vp)?;
         let eos: Vec<u32> = m.eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
-        let mut o = Options { ctx: cfg.i64("ctx").max(64) as usize, kv16: cfg.bool("kv16"), route_probe: cfg.bool("route_probe"), ..Default::default() };
+        let mut o = Options { ctx: cfg.i64("ctx").max(64) as usize, kv16: cfg.bool("kv16"), route_probe: cfg.bool("route_probe"), expert_read_threads: cfg.i64("expert_read_threads").max(0) as usize, no_expert_overlap: cfg.bool("no_expert_overlap"), ..Default::default() };
         let ram = crate::hw::ram_mb();
         let budget_mb = cfg.f64("resident_mb");
         // pin what fits: the configured amount, else free RAM minus a 1.5 GB reserve and the KV cache

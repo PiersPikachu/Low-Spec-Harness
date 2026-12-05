@@ -233,7 +233,7 @@ impl GraphEngine {
         // RAM: pinned layer streams first (StreamStore), the rest to the expert cache
         let experts = m.moe.as_ref().map(|mo| {
             let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
-            crate::store::ExpertCache::new(&vault, mo, m.layers, budget, io2.buffered_only())
+            crate::store::ExpertCache::new(&vault, mo, m.layers, budget, io2.buffered_only()).with_read_threads(opt.expert_read_threads)
         });
         Ok(GraphEngine {
             experts,

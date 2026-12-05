@@ -329,7 +329,7 @@ impl Qwen4Engine {
         let mut store = StreamStore::new(&vault, &m, opt.resident_mb * 1e6, 0.0, io.clone())?;
         store.choose_streaming(&m, opt.io_mode);
         let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
-        let experts = ExpertCache::new(&vault, &mo, m.layers, budget, io.buffered_only());
+        let experts = ExpertCache::new(&vault, &mo, m.layers, budget, io.buffered_only()).with_read_threads(opt.expert_read_threads);
         let embed = Embed::open(&vault, &m)?;
         let mixer = vault.read_stream_checked(q.mixer_stream)?;
         let probe = opt.route_probe.then(|| RouteProbe { top_k: mo.top_k, prev: vec![None; m.layers], ..Default::default() });
@@ -816,7 +816,7 @@ impl Qwen4Engine {
     fn moe(&mut self, l: usize, mats: &[Mat], x: &[f32], n: usize) -> Result<Vec<f32>> {
         let (h, mo) = (self.m.hidden, self.m.moe.clone().unwrap());
         let ix = &self.lx[l];
-        let (router, sg, su, sd, ss) = (ix.router, ix.sh_gate, ix.sh_up, ix.sh_down, ix.sh_scale);
+        let (router, sg, su, sdm, ss) = (ix.router, ix.sh_gate, ix.sh_up, ix.sh_down, ix.sh_scale);
         let mut lg = vec![0f32; n * mo.experts];
         mats[router].mv(x, &mut lg, n);
         let mut routes: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
@@ -838,28 +838,36 @@ impl Qwen4Engine {
         let mut uniq: Vec<usize> = routes.iter().flatten().map(|x| x.0).collect();
         uniq.sort();
         uniq.dedup();
-        let blobs = self.experts.get_many(&self.vault, l, &uniq, &mut self.timing)?;
-        let mut out = vec![0f32; n * h];
-        for (e, b) in uniq.iter().zip(blobs) {
-            let rows: Vec<(usize, f32)> = routes.iter().enumerate().filter_map(|(t, r)| r.iter().find(|x| x.0 == *e).map(|x| (t, x.1))).collect();
+        // misses are read in the background (file order) while the experts already in RAM / VRAM and the shared expert
+        // are computed; every expert's output is then added in the same order as before (identical sums)
+        let (now, rd) = self.experts.start_many(l, &uniq);
+        let (mut rd, mut early) = (Some(rd), None);
+        if self.opt.no_expert_overlap {
+            early = Some(self.experts.finish_many(l, rd.take().unwrap(), &mut self.timing)?);
+        }
+        let rows_of = |e: usize| -> Vec<(usize, f32)> { routes.iter().enumerate().filter_map(|(t, r)| r.iter().find(|x| x.0 == e).map(|x| (t, x.1))).collect() };
+        let gather = |rows: &[(usize, f32)]| -> Vec<f32> {
             let mut xs = vec![0f32; rows.len() * h];
             for (i, (t, _)) in rows.iter().enumerate() {
                 xs[i * h..(i + 1) * h].copy_from_slice(&x[t * h..(t + 1) * h]);
             }
+            xs
+        };
+        let mut ds: Vec<Option<Vec<f32>>> = vec![None; uniq.len()];
+        for (i, &e) in uniq.iter().enumerate() {
+            let Some(held) = &now[i] else { continue };
+            let rows = rows_of(e);
+            let xs = gather(&rows);
             let mut d = vec![0f32; rows.len() * h];
-            match b {
-                Some(b) => qwen_expert(self.m.codec, &b, &xs, rows.len(), h, mo.inter, &mut d)?,
+            match held {
+                Some(b) => qwen_expert(self.m.codec, b, &xs, rows.len(), h, mo.inter, &mut d)?,
                 // held by the device tier (VRAM): computed there
                 None => {
-                    let key = self.experts.key(l, *e);
+                    let key = self.experts.key(l, e);
                     self.experts.dev.as_mut().context("expert on a device tier that is not attached")?.run(key, &xs, rows.len(), &mut d)?;
                 }
             }
-            for (i, (t, w)) in rows.iter().enumerate() {
-                for j in 0..h {
-                    out[t * h + j] += w * d[i * h + j];
-                }
-            }
+            ds[i] = Some(d);
         }
         let si = mats[sg].rows();
         let (mut g, mut u) = (vec![0f32; n * si], vec![0f32; n * si]);
@@ -868,14 +876,38 @@ impl Qwen4Engine {
         for i in 0..n * si {
             g[i] = silu(g[i]) * u[i];
         }
-        let mut d = vec![0f32; n * h];
-        mats[sd].mv(&g, &mut d, n);
+        let mut sd = vec![0f32; n * h];
+        mats[sdm].mv(&g, &mut sd, n);
         let mut sc = vec![0f32; n];
         mats[ss].mv(x, &mut sc, n);
+        let mut fresh = match (early, rd) {
+            (Some(f), _) => f,
+            (None, Some(rd)) => self.experts.finish_many(l, rd, &mut self.timing)?,
+            (None, None) => unreachable!(),
+        };
+        let mut out = vec![0f32; n * h];
+        for (i, &e) in uniq.iter().enumerate() {
+            let rows = rows_of(e);
+            let d = match ds[i].take() {
+                Some(d) => d,
+                None => {
+                    let b = fresh.remove(&self.experts.key(l, e)).context("expert read missing")?;
+                    let xs = gather(&rows);
+                    let mut d = vec![0f32; rows.len() * h];
+                    qwen_expert(self.m.codec, &b, &xs, rows.len(), h, mo.inter, &mut d)?;
+                    d
+                }
+            };
+            for (i, (t, w)) in rows.iter().enumerate() {
+                for j in 0..h {
+                    out[t * h + j] += w * d[i * h + j];
+                }
+            }
+        }
         for t in 0..n {
             let s = sigmoid(sc[t]);
             for j in 0..h {
-                out[t * h + j] += s * d[t * h + j];
+                out[t * h + j] += s * sd[t * h + j];
             }
         }
         Ok(out)

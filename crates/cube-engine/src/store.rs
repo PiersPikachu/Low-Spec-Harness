@@ -357,7 +357,7 @@ impl StreamStore {
 pub fn pick_victim<V>(map: &HashMap<usize, V>, protected: &[usize], clock: impl Fn(&V) -> u64, score: &dyn Fn(usize) -> f32) -> Option<usize> {
     map.iter()
         .filter(|(k, _)| !protected.contains(k))
-        .min_by(|a, b| score(*a.0).partial_cmp(&score(*b.0)).unwrap_or(std::cmp::Ordering::Equal).then(clock(a.1).cmp(&clock(b.1))))
+        .min_by(|a, b| score(*a.0).partial_cmp(&score(*b.0)).unwrap_or(std::cmp::Ordering::Equal).then(clock(a.1).cmp(&clock(b.1))).then(a.0.cmp(b.0)))
         .map(|(k, _)| *k)
 }
 pub trait ExpertDevice: Send {
@@ -411,6 +411,66 @@ pub struct ExpertCache {
     pub pf_issued: u64,
     pub pf_used: u64,
     queued: Option<(usize, Vec<usize>)>,
+    /// reads in flight at once for one call's misses, issued in file order (1 = strictly one after another)
+    pub read_threads: usize,
+    /// misses read as part of a larger read (experts next to each other in the file, read as one)
+    pub merged: u64,
+}
+
+/// The misses of one `start_many` call, being read on a background thread.
+pub struct MissRead {
+    keys: Vec<usize>,
+    stamp: u64,
+    handle: Option<std::thread::JoinHandle<Result<(Vec<(usize, AlignedBuf)>, f64, u64)>>>,
+}
+
+/// Read the experts `miss` (sorted by file offset): neighbours in the file become one read, split afterwards (the same
+/// bytes as one read each); up to `threads` reads in flight, issued in file order. Returns the blobs, the reading time
+/// (ms) and how many experts came from a merged read.
+fn read_ordered(io: &Io, ents: &[StreamEntry], miss: &[usize], threads: usize) -> Result<(Vec<(usize, AlignedBuf)>, f64, u64)> {
+    let t0 = Instant::now();
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for &k in miss {
+        match runs.last_mut() {
+            Some(r) if { let p = &ents[*r.last().unwrap()]; p.off + p.padded == ents[k].off } => r.push(k),
+            _ => runs.push(vec![k]),
+        }
+    }
+    let merged: u64 = runs.iter().filter(|r| r.len() > 1).map(|r| r.len() as u64).sum();
+    let read_run = |r: &Vec<usize>| -> Result<Vec<(usize, AlignedBuf)>> {
+        if r.len() == 1 {
+            return Ok(vec![(r[0], io.read(&ents[r[0]], 1)?)]);
+        }
+        let (a, z) = (&ents[r[0]], &ents[*r.last().unwrap()]);
+        let span = StreamEntry { off: a.off, size: z.off + z.padded - a.off, padded: z.off + z.padded - a.off, raw: 0, hash: 0 };
+        let all = io.read(&span, 1)?;
+        Ok(r.iter()
+            .map(|&k| {
+                let o = (ents[k].off - a.off) as usize;
+                let mut b = AlignedBuf::new();
+                b.resize(ents[k].padded as usize);
+                b.copy_from_slice(&all[o..o + ents[k].padded as usize]);
+                (k, b)
+            })
+            .collect())
+    };
+    let mut out = Vec::with_capacity(miss.len());
+    if threads <= 1 {
+        for r in &runs {
+            out.extend(read_run(r)?);
+        }
+    } else {
+        std::thread::scope(|sc| -> Result<()> {
+            for grp in runs.chunks(threads) {
+                let hs: Vec<_> = grp.iter().map(|r| sc.spawn(move || read_run(r))).collect();
+                for h in hs {
+                    out.extend(h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok((out, t0.elapsed().as_secs_f64() * 1e3, merged))
 }
 
 impl ExpertCache {
@@ -446,6 +506,8 @@ impl ExpertCache {
             pf_issued: 0,
             pf_used: 0,
             queued: None,
+            read_threads: 8,
+            merged: 0,
         }
     }
 
@@ -472,6 +534,12 @@ impl ExpertCache {
             }
         }
     }
+    /// reads in flight at once for one call's misses (0 = the default, 8)
+    pub fn with_read_threads(mut self, n: usize) -> Self {
+        self.read_threads = if n == 0 { 8 } else { n };
+        self
+    }
+
     /// `bytes` more RAM for the cache
     pub fn grow(&mut self, bytes: u64) {
         self.budget += bytes;
@@ -487,7 +555,8 @@ impl ExpertCache {
         (self.budget, self.used)
     }
 
-    /// Evict the least used experts (then the least recently used; never one of the call in progress, `stamp`) into
+    /// Evict the least used experts (then the least recently used, then the lowest key: the same choice every run; never
+    /// one of the call in progress, `stamp`) into
     /// the device tier until `need` more bytes fit - but not one used more often than the newcomer `key`: then false,
     /// and the newcomer is not kept in RAM.
     fn make_room(&mut self, key: usize, need: u64, stamp: u64) -> Result<bool> {
@@ -497,7 +566,7 @@ impl ExpertCache {
                 .map
                 .iter()
                 .filter(|(_, v)| v.1 < stamp)
-                .min_by(|a, b| freq[*a.0].partial_cmp(&freq[*b.0]).unwrap_or(std::cmp::Ordering::Equal).then(a.1 .1.cmp(&b.1 .1)))
+                .min_by(|a, b| freq[*a.0].partial_cmp(&freq[*b.0]).unwrap_or(std::cmp::Ordering::Equal).then(a.1 .1.cmp(&b.1 .1)).then(a.0.cmp(b.0)))
                 .map(|(k, _)| *k);
             let Some(vk) = victim else { return Ok(false) };
             if self.freq[vk] > self.freq[key] {
@@ -537,6 +606,15 @@ impl ExpertCache {
     /// The experts `ids` of layer `l`: `Some(blob)` in RAM (misses are read in parallel), `None` = held by the device tier.
     /// Experts used by this call are never evicted by it.
     pub fn get_many(&mut self, _v: &Vault, l: usize, ids: &[usize], t: &mut Timing) -> Result<Vec<Option<Blob>>> {
+        let (now, r) = self.start_many(l, ids);
+        let mut fresh = self.finish_many(l, r, t)?;
+        Ok(now.into_iter().zip(ids).map(|(x, &e)| x.unwrap_or_else(|| fresh.remove(&self.key(l, e)))).collect())
+    }
+
+    /// Start a call: for each of `ids`, `Some(Some(blob))` in RAM, `Some(None)` held by the device tier, `None` a miss,
+    /// read in the background (file order) until `finish_many`; compute the others meanwhile. Experts used by this call
+    /// are never evicted by it.
+    pub fn start_many(&mut self, l: usize, ids: &[usize]) -> (Vec<Option<Option<Blob>>>, MissRead) {
         self.tick += 1;
         let stamp = self.tick;
         let keys: Vec<usize> = ids.iter().map(|&e| self.key(l, e)).collect();
@@ -550,30 +628,45 @@ impl ExpertCache {
         let miss_all: Vec<usize> = keys.iter().copied().filter(|k| !self.map.contains_key(k) && !on_dev(k, self)).collect();
         self.hits += (keys.len() - miss_all.len()) as u64;
         self.misses += miss_all.len() as u64;
-        // in flight from the previous layer's prediction: joined below instead of read again
-        let miss: Vec<usize> = miss_all.iter().copied().filter(|k| !self.pending.contains_key(k)).collect();
+        // in flight from the previous layer's prediction: joined in finish_many instead of read again
+        let mut miss: Vec<usize> = miss_all.iter().copied().filter(|k| !self.pending.contains_key(k)).collect();
+        miss.sort_by_key(|&k| self.entries[k].off);
+        miss.dedup();
         for k in &keys {
             if let Some(x) = self.map.get_mut(k) {
                 x.1 = stamp;
             }
         }
-        let t0 = Instant::now();
-        let io = &self.io;
-        let ents = &self.entries;
-        // misses in parallel on plain threads (blocking reads must not occupy the compute pool)
-        let got: Vec<(usize, AlignedBuf)> = std::thread::scope(|sc| -> Result<Vec<(usize, AlignedBuf)>> {
-            let mut out = Vec::with_capacity(miss.len());
-            for grp in miss.chunks(8) {
-                let hs: Vec<_> = grp.iter().map(|&k| sc.spawn(move || io.read(&ents[k], 1).map(|b| (k, b)))).collect();
-                for h in hs {
-                    out.push(h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??);
-                }
+        let now: Vec<Option<Option<Blob>>> = keys
+            .iter()
+            .map(|k| match self.map.get(k) {
+                Some(x) => Some(Some(x.0.clone())),
+                None if on_dev(k, self) => Some(None),
+                None => None,
+            })
+            .collect();
+        let handle = (!miss.is_empty()).then(|| {
+            let (io, th) = (self.io.clone(), self.read_threads);
+            let ents: Vec<StreamEntry> = self.entries.clone();
+            std::thread::spawn(move || read_ordered(&io, &ents, &miss, th))
+        });
+        (now, MissRead { keys, stamp, handle })
+    }
+
+    /// Finish a call: wait for its misses (their reading time counts as `read_ms`), keep them in RAM
+    /// (or the device tier), and return them by key.
+    pub fn finish_many(&mut self, l: usize, r: MissRead, t: &mut Timing) -> Result<HashMap<usize, Blob>> {
+        let MissRead { keys, stamp, handle } = r;
+        let got = match handle {
+            Some(h) => {
+                let (got, ms, merged) = h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??;
+                self.read_ms += ms;
+                t.read_ms += ms;
+                self.merged += merged;
+                got
             }
-            Ok(out)
-        })?;
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        self.read_ms += ms;
-        t.read_ms += ms;
+            None => vec![],
+        };
         if let Some((pl, ids)) = self.queued.take() {
             self.start_prefetch(pl, &ids);
         }
@@ -602,8 +695,15 @@ impl ExpertCache {
             self.read_ms += w;
             t.read_ms += w;
         }
-        let out: Vec<Option<Blob>> = keys.iter().map(|k| self.map.get(k).map(|x| x.0.clone()).or_else(|| fresh.get(k).cloned())).collect();
-        for (k, b) in fresh {
+        // into RAM in the order of the call's keys (as before reads were ordered by file offset)
+        let order: Vec<usize> = keys.iter().copied().filter(|k| fresh.contains_key(k)).fold(Vec::new(), |mut v, k| {
+            if !v.contains(&k) {
+                v.push(k);
+            }
+            v
+        });
+        for k in order {
+            let b = fresh[&k].clone();
             if !self.make_room(k, b.len() as u64, stamp)? {
                 // not kept in RAM (only this call's experts there, or all used more often): the device tier may take it
                 let freq = &self.freq;
@@ -622,7 +722,7 @@ impl ExpertCache {
             self.used += b.len() as u64;
             self.map.insert(k, (b, stamp - 1));
         }
-        Ok(out)
+        Ok(fresh)
     }
 }
 
@@ -656,6 +756,31 @@ mod io_tests {
                 assert!(b[..] == data[o..o + n], "threads={threads} chunk={chunk_mb} direct={direct} off={o}");
             }
             assert_eq!(&io.read(&unaligned, 2).unwrap()[..], &data[100..5100]);
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ordered_expert_reads_merge_neighbours_and_return_each_experts_bytes() {
+        let (p, data) = file_with(1 << 20);
+        // experts 0,1,2 back to back in the file, 3 apart, 4 right after 3; 5 not asked for
+        let ents: Vec<StreamEntry> = [(0u64, 1000u64), (1000, 3000), (4000, 500), (9000, 2048), (11048, 777), (20000, 100)]
+            .iter()
+            .map(|&(off, n)| StreamEntry { off, size: n, padded: n, ..Default::default() })
+            .collect();
+        for threads in [1, 2, 8] {
+            let io = Io::open(&p, 1, 1, false).unwrap();
+            // file order, as start_many sorts them
+            let (got, _, merged) = read_ordered(&io, &ents, &[0, 1, 2, 3, 4], threads).unwrap();
+            assert_eq!(merged, 5, "runs [0,1,2] and [3,4] are read as two reads");
+            assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4], "threads={threads}");
+            for (k, b) in &got {
+                let (o, n) = (ents[*k].off as usize, ents[*k].padded as usize);
+                assert!(b[..] == data[o..o + n], "expert {k} threads={threads}");
+            }
+            let (got, _, merged) = read_ordered(&io, &ents, &[1, 3, 5], threads).unwrap();
+            assert_eq!(merged, 0, "no neighbours");
+            assert!(got.iter().all(|(k, b)| b[..] == data[ents[*k].off as usize..(ents[*k].off + ents[*k].padded) as usize]));
         }
         let _ = std::fs::remove_file(&p);
     }

@@ -39,6 +39,10 @@ pub struct Options {
     pub allow_failed_gate: bool,
     /// measure how well each layer's experts could be guessed before its router runs (Qwen4; nothing is read ahead)
     pub route_probe: bool,
+    /// expert misses of one layer read at once, issued in file order (0 = 8; 1 = one after another)
+    pub expert_read_threads: usize,
+    /// Qwen4: wait for an expert layer's disk reads before computing anything (as before the overlap; for A/B benches)
+    pub no_expert_overlap: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -51,7 +55,7 @@ pub enum IoMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false, route_probe: false }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false, route_probe: false, expert_read_threads: 0, no_expert_overlap: false }
     }
 }
 
@@ -171,7 +175,7 @@ impl Engine {
         store.choose_streaming(&m, opt.io_mode);
         let experts = if let Some(mo) = &m.moe {
             let budget = if opt.expert_cache_mb > 0.0 { opt.expert_cache_mb * 1e6 } else { (opt.resident_mb * 1e6 - store.pinned_bytes() as f64).max(0.0) };
-            Some(ExpertCache::new(&vault, mo, m.layers, budget, io.buffered_only()))
+            Some(ExpertCache::new(&vault, mo, m.layers, budget, io.buffered_only()).with_read_threads(opt.expert_read_threads))
         } else {
             None
         };
