@@ -594,7 +594,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
             ));
         } else if m.moe.is_some() && m.arch != cube_vault::meta::Arch::Qwen4Moe && m.arch != cube_vault::meta::Arch::Graph && m.level.is_none() && (cube_gpu::gpu().is_some() || std::env::var_os("CUBE_PLAN_TEST").is_some()) && cfg.str("mode") != "cpu" {
             // (CUBE_PLAN_TEST: run the MoE plan's candidates and gate without a GPU - every candidate then runs on the CPU)
-            // A mixture-of-experts model: attention (+ output) pinned, experts in a RAM LRU cache, experts evicted from it
+            // A mixture-of-experts model: attention (+ output) pinned, the most-used experts cached in RAM, experts evicted from it
             // kept in VRAM (the free VRAM - 600 MB), the rest read from disk. What the plan can move: the output layer
             // (on the GPU it takes VRAM the expert tier could hold; on the CPU it costs CPU time per token), and how many
             // layers ahead experts are prefetched (Config moe_prefetch; auto = 2 for gpt-oss, 0 for Qwen3-MoE). Baseline:

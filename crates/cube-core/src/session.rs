@@ -155,7 +155,7 @@ impl Session {
         let m = vault.meta().clone();
         crate::template::check_vocab(&tok, m.vocab, &vp)?;
         let eos: Vec<u32> = m.eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
-        let mut o = Options { ctx: cfg.i64("ctx").max(64) as usize, kv16: cfg.bool("kv16"), ..Default::default() };
+        let mut o = Options { ctx: cfg.i64("ctx").max(64) as usize, kv16: cfg.bool("kv16"), route_probe: cfg.bool("route_probe"), ..Default::default() };
         let ram = crate::hw::ram_mb();
         let budget_mb = cfg.f64("resident_mb");
         // pin what fits: the configured amount, else free RAM minus a 1.5 GB reserve and the KV cache
@@ -182,7 +182,7 @@ impl Session {
         }
         let how = if m.moe.is_some() {
             format!(
-                "mixture of experts: attention + output pinned, experts in a RAM LRU cache ({:.0} MB, {}), the rest read from the SSD",
+                "mixture of experts: attention + output pinned, the most-used experts cached in RAM (up to {:.0} MB of RAM, {}), the rest read from disk",
                 o.resident_mb,
                 if budget_mb > 0.0 { "fixed RAM budget".to_string() } else { format!("from {:.0} MB free at load", ram.1) }
             )
@@ -209,6 +209,10 @@ impl Session {
         let streams = m.moe.is_none() && o.resident_mb < total_mb;
         let draft = pool.install(|| open_draft(p, cfg, &vp, &vault, &o, streams))?;
         let (eng, mut how) = pool.install(|| open_backend(vault, o, cfg, how))?;
+        // how that RAM was split (after the VRAM tiers: an output layer moved to the GPU gives its RAM to the cache)
+        if let Some((cb, slots)) = eng.expert_cache() {
+            how = format!("{how}; RAM split: {:.0} MB pinned, {:.0} MB expert cache (about {slots} experts)", eng.pinned_bytes() as f64 / 1e6, cb as f64 / 1e6);
+        }
         let k = cfg.i64("k").clamp(1, 16) as usize;
         let (draft, draft_dir) = match draft {
             Some((d, dhow, dir)) => {
@@ -484,7 +488,7 @@ impl Session {
                 let read_s = if st.read_mbps > 0.0 { st.streamed_mb_tok / st.read_mbps } else { 0.0 };
                 format!("{:.0} MB read per token at {:.0} MB/s = {:.0}% of the token time", st.streamed_mb_tok, st.read_mbps, 100.0 * read_s / (st.ms_tok / 1e3).max(1e-9))
             });
-            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s, "cache": self.spec.pcache_note.clone(), "experts": experts, "io": io})));
+            on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s, "cache": self.spec.pcache_note.clone(), "experts": experts, "io": io, "routes": self.eng.route_probe()})));
             let mut out_all = pre.clone();
             out_all.extend_from_slice(&out);
             cont.clear();

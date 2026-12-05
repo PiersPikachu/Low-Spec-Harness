@@ -36,6 +36,7 @@ scripts\checks\            checks you run on your machine, each writing data\log
   qwen4_install.bat [DL] [V] Qwen/Qwen4-35B-A3B: download (resumable), pack, verify-source, a first reply
   qwen4_answer.bat [V]       one short greedy reply from a packed Qwen4 vault (sanity check)
   qwen4_bench.bat [V] [N]    Qwen4 speed: CPU only vs VRAM tiers, with expert hit rates and disk reads per token
+  qwen4_routes.bat [V] [N]   measurement only: how often each layer's experts can be guessed before its router runs
   adapter_check.bat [CK] [V] [A] an architecture file on a real model: pack --arch, verify-source, vs the native vault
   adapter_gates.bat [TYPE]   parity gates of the architecture files against transformers (needs .venv)
 scripts\adapter\           venv_setup.bat: .venv with torch (CPU) + transformers 5.26.0 for the parity gates (~1 GB)
@@ -53,7 +54,7 @@ harness folder first. Set `CUBE_NOPAUSE=1` to skip the final pause (the app does
 |---|---|
 | `cube-vault` | the vault format: v8 manifest (`vault.cv8`, spec in `docs/VAULT_V8.md`) + `vault.bin`; reads v3–v7 vaults (`vault.idx`) directly and converts them in place without touching the weights; huffman4 / rans4 / MXF4 / MXF2 codecs |
 | `cube-pack` | lossless packer for Hugging Face checkpoints (dense Qwen2/3, Llama, Mistral; Qwen3-MoE; Qwen4-MoE; gpt-oss with MXF2 experts) |
-| `cube-engine` | CPU engine: streaming with pinned-RAM budget and one-ahead prefetch, MoE expert LRU cache, fp32/fp16 KV, sliding-window rings; AVX2/FMA kernels; the `nvme_engine_u` serve protocol |
+| `cube-engine` | CPU engine: streaming with pinned-RAM budget and one-ahead prefetch, MoE expert cache (keeps the most-used experts), fp32/fp16 KV, sliding-window rings; AVX2/FMA kernels; the `nvme_engine_u` serve protocol |
 | `cube-gpu` | CUDA engine (cudarc): weights stay compressed in VRAM; GPU-resident mode and split mode (first N layers on the GPU) |
 | `cube-core` | tokenizer + chat templates, reply parsing (harmony / `<think>` / `<tool_call>`), tools, skills, conversations, the reply loop, Hugging Face hub, model folders |
 | `cube-cli` | `cube.exe` |

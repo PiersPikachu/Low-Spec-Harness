@@ -377,7 +377,7 @@ pub trait ExpertDevice: Send {
     fn describe(&self) -> String;
 }
 
-/// LRU cache of expert streams.
+/// RAM cache of expert streams: keeps the most-used experts (frequency with decay, then the most recent).
 pub struct ExpertCache {
     /// experts evicted from RAM move here; a hit here is computed on the device
     pub dev: Option<Box<dyn ExpertDevice>>,

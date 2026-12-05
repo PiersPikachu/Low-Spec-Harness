@@ -59,6 +59,14 @@ pub trait Backend: Send {
     fn expert_tiers(&self) -> Option<(u64, u64, u64, usize, usize)> {
         None
     }
+    /// RAM given to the expert cache (bytes) and the experts of the mean size that fit in it
+    fn expert_cache(&self) -> Option<(u64, usize)> {
+        None
+    }
+    /// measurement report of expert-route guesses (Qwen4 with `Options::route_probe`)
+    fn route_probe(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The output layer computed on another device: `out` (n x vocab) = lm_head(xn), `xn` already final-normed (n x hidden).

@@ -174,6 +174,24 @@ The first reply from the real 35B-A3B vault was word salad, although the tiny mo
 
 The fixture now sets both as the release does. The old behaviour of either one fails parity on it (relL2 0.7–1.7, greedy 0–1/24). Vaults packed before the fix record neither value, so the engine reads both from the vault's embedded config.json; that path also passes parity.
 
+## Expert-route guesses (measurement only)
+
+Reading the next layer's experts ahead helps only if they are known in time. `--route-probe` (chat and serve; serve
+command `ROUTES`) measures guesses on decode tokens and reads nothing ahead. For layer l ≥ 1, each guess is scored
+against the experts layer l's router then picks:
+
+| Guess | Input | Time it would give to read ahead |
+|---|---|---|
+| early | layer l's router on the state after layer l-1's attention | layer l-1's expert reads and compute |
+| late | layer l's router on the state after layer l-1 (skips layer l's attention) | layer l's attention only |
+| repeat | the experts layer l used for the previous token | a whole token |
+| control | layer l's router on its own input | none: this is the routing itself |
+
+The control must be 100%: it checks the scoring and that the guess ranks experts as `moe` picks them. The exact
+experts depend on layer l's attention output, so a guess made before it can be wrong; read-ahead is built only if a
+guess is right every time. Tiny fixture, 40 tokens × 7 layers: early 42.5%, late 50.4%, repeat 3.2%, control 100%
+(all 3 of 3 right). Real model: `scripts\checks\qwen4_routes.bat`.
+
 ## Not used / ignored
 
 `mtp.*`, `model.visual.*`, the `mrope_section` vision axes, router aux loss.

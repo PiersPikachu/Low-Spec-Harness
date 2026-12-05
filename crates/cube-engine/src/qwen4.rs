@@ -104,6 +104,72 @@ pub struct Qwen4Engine {
     pub timing: Timing,
     /// output layer on another device (VRAM): logits from the mixed hidden state
     pub head: Option<Box<dyn crate::backend::HeadDevice>>,
+    /// measurement only (`Options::route_probe`): how well each layer's experts could be guessed before its router runs
+    probe: Option<RouteProbe>,
+}
+
+/// Measurement only: nothing is read ahead from these guesses. For each decode token and MoE layer l >= 1, three
+/// guesses of layer l's experts, scored against the experts its router then picks:
+/// - early: layer l's router on the state after layer l-1's attention, before layer l-1's experts (the most time to
+///   read ahead: all of layer l-1's expert reads and compute)
+/// - late: layer l's router on the state after layer l-1, skipping layer l's attention (time: that attention only)
+/// - repeat: the experts layer l used for the previous token
+/// - control: layer l's router on its own input (no time to read ahead): must be 100%, checks the scoring
+#[derive(Default)]
+struct RouteProbe {
+    early: Option<Vec<f32>>,
+    late: Option<Vec<f32>>,
+    /// the experts each layer used for the newest token
+    prev: Vec<Option<Vec<usize>>>,
+    /// guesses (expert ids, best first) for the layer running now: early, late, repeat
+    guess: [Option<Vec<usize>>; 4],
+    /// the experts the router picked in the layer running now (newest token)
+    truth: Option<Vec<usize>>,
+    /// per guess: samples, all top_k right, sum of right ones, all top_k within the guess's best 16 / 32
+    n: [u64; 4],
+    exact: [u64; 4],
+    right: [u64; 4],
+    in16: [u64; 4],
+    in32: [u64; 4],
+    top_k: usize,
+}
+
+impl RouteProbe {
+    fn score(&mut self) {
+        let Some(t) = self.truth.clone() else { return };
+        for g in 0..4 {
+            let Some(gs) = &self.guess[g] else { continue };
+            let within = |w: usize| t.iter().filter(|e| gs[..w.min(gs.len())].contains(e)).count();
+            let r = within(self.top_k);
+            self.n[g] += 1;
+            self.right[g] += r as u64;
+            self.exact[g] += (r == t.len()) as u64;
+            self.in16[g] += (within(16) == t.len()) as u64;
+            self.in32[g] += (within(32) == t.len()) as u64;
+        }
+    }
+
+    fn report(&self) -> String {
+        let names = ["early (before the previous layer's experts)", "late (after the previous layer)", "repeat (the previous token's)", "control (this layer's own input, no time to read ahead)"];
+        let k = self.top_k.max(1);
+        let parts: Vec<String> = (0..4)
+            .map(|g| {
+                let n = self.n[g].max(1) as f64;
+                let mut x = format!(
+                    "{}: all {k} right in {:.1}% of {} layer-tokens, {:.2} of {k} right on average",
+                    names[g],
+                    100.0 * self.exact[g] as f64 / n,
+                    self.n[g],
+                    self.right[g] as f64 / n
+                );
+                if g != 2 {
+                    x += &format!(", all {k} within its best 16: {:.1}%, best 32: {:.1}%", 100.0 * self.in16[g] as f64 / n, 100.0 * self.in32[g] as f64 / n);
+                }
+                x
+            })
+            .collect();
+        format!("route guesses (measured, nothing read ahead): {}", parts.join("; "))
+    }
 }
 
 const SNAPS: usize = 4;
@@ -266,6 +332,7 @@ impl Qwen4Engine {
         let experts = ExpertCache::new(&vault, &mo, m.layers, budget, io.buffered_only());
         let embed = Embed::open(&vault, &m)?;
         let mixer = vault.read_stream_checked(q.mixer_stream)?;
+        let probe = opt.route_probe.then(|| RouteProbe { top_k: mo.top_k, prev: vec![None; m.layers], ..Default::default() });
         let mut e = Qwen4Engine {
             mixer,
             abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -290,6 +357,7 @@ impl Qwen4Engine {
             snaps: vec![],
             timing: Timing::default(),
             head: None,
+            probe,
             m,
         };
         e.fresh_state();
@@ -312,6 +380,9 @@ impl Qwen4Engine {
         self.ple_st = q.ple.iter().map(|p| PleSt { ids: vec![self.eos; p.ngram - 1], hist: vec![] }).collect();
         self.pos = 0;
         self.toks.clear();
+        if let Some(p) = self.probe.as_mut() {
+            p.prev.iter_mut().for_each(|x| *x = None);
+        }
     }
 
     fn res(&self, r: (usize, usize)) -> &[f32] {
@@ -732,6 +803,16 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    /// Layer `l`'s experts for one token's router input `x`, best first (the order `moe` picks its top_k in).
+    fn rank_experts(&self, mats: &[Mat], l: usize, x: &[f32]) -> Vec<usize> {
+        let ne = self.m.moe.as_ref().map_or(0, |mo| mo.experts);
+        let mut lg = vec![0f32; ne];
+        mats[self.lx[l].router].mv(x, &mut lg, 1);
+        let mut idx: Vec<usize> = (0..ne).collect();
+        idx.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        idx
+    }
+
     fn moe(&mut self, l: usize, mats: &[Mat], x: &[f32], n: usize) -> Result<Vec<f32>> {
         let (h, mo) = (self.m.hidden, self.m.moe.clone().unwrap());
         let ix = &self.lx[l];
@@ -749,6 +830,10 @@ impl Qwen4Engine {
             idx.truncate(mo.top_k);
             let sum: f32 = idx.iter().map(|&e| p[e] / z).sum();
             routes.push(idx.iter().map(|&e| (e, if mo.norm_topk { p[e] / z / sum } else { p[e] / z })).collect());
+        }
+        if let Some(p) = self.probe.as_mut() {
+            // the newest token's experts, exactly as picked here
+            p.truth = routes.last().map(|r| r.iter().map(|x| x.0).collect());
         }
         let mut uniq: Vec<usize> = routes.iter().flatten().map(|x| x.0).collect();
         uniq.sort();
@@ -803,6 +888,10 @@ impl Qwen4Engine {
         ensure!(self.pos + n <= self.opt.ctx, "context full ({} + {n} > {})", self.pos, self.opt.ctx);
         self.timing = Timing::default();
         let pos0 = self.pos;
+        if let Some(p) = self.probe.as_mut() {
+            p.early = None;
+            p.late = None;
+        }
         let mut hyper = vec![0f32; n * c * h];
         let mut e = vec![0f32; h];
         for (t, &x) in tok.iter().enumerate() {
@@ -837,7 +926,22 @@ impl Qwen4Engine {
                     }
                 }
             }
+            // measurement only: guesses of this layer's experts from what the previous layer had (decode tokens)
+            if n == 1 && self.probe.is_some() {
+                let p = self.probe.as_ref().unwrap();
+                let from = |st: &Option<Vec<f32>>| st.as_ref().map(|hs| self.rank_experts(&mats, l, &self.gated_residual(&mats, &self.lx[l].mlp_hc, hs, 1, false).0));
+                let guess = [from(&p.early), from(&p.late), p.prev[l].clone()];
+                let p = self.probe.as_mut().unwrap();
+                // layer 0 has no previous layer: no guess counted for it
+                p.guess = if l == 0 { [None, None, None, None] } else { [guess[0].clone(), guess[1].clone(), guess[2].clone(), None] };
+                p.truth = None;
+                p.early = Some(hyper.clone());
+            }
             let (x, inj) = self.gated_residual(&mats, &self.lx[l].mlp_hc, &hyper, n, true);
+            if n == 1 && l > 0 && self.probe.is_some() {
+                let own = self.rank_experts(&mats, l, &x);
+                self.probe.as_mut().unwrap().guess[3] = Some(own);
+            }
             let y = self.moe(l, &mats, &x, n)?;
             for t in 0..n {
                 for g in 0..c {
@@ -846,6 +950,13 @@ impl Qwen4Engine {
                         hyper[(t * c + g) * h + i] += s * y[t * h + i];
                     }
                 }
+            }
+            if let Some(p) = self.probe.as_mut() {
+                if n == 1 {
+                    p.score();
+                    p.late = Some(hyper.clone());
+                }
+                p.prev[l] = p.truth.take();
             }
             self.timing.comp_ms += t1.elapsed().as_secs_f64() * 1e3;
         }
@@ -979,6 +1090,12 @@ impl crate::backend::Backend for Qwen4Engine {
     }
     fn expert_tiers(&self) -> Option<(u64, u64, u64, usize, usize)> {
         Some(Qwen4Engine::expert_tiers(self))
+    }
+    fn expert_cache(&self) -> Option<(u64, usize)> {
+        Some((self.experts.bytes().0, self.experts.capacity()))
+    }
+    fn route_probe(&self) -> Option<String> {
+        self.probe.as_ref().map(|p| p.report())
     }
     fn prefix_split(&self) -> bool {
         true

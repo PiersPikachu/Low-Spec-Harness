@@ -37,6 +37,8 @@ pub struct Options {
     pub io_mode: IoMode,
     /// run a size-level vault whose precision gate failed (otherwise refused)
     pub allow_failed_gate: bool,
+    /// measure how well each layer's experts could be guessed before its router runs (Qwen4; nothing is read ahead)
+    pub route_probe: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -49,7 +51,7 @@ pub enum IoMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false }
+        Options { ctx: 2048, batch: 32, resident_mb: 0.0, expert_cache_mb: 0.0, kv16: false, kv_margin: 1024, threads: 0, prefetch: 0, io_threads: 4, io_chunk_mb: 8, io_ahead: 2, io_mode: IoMode::Auto, allow_failed_gate: false, route_probe: false }
     }
 }
 
@@ -1563,5 +1565,8 @@ impl crate::backend::Backend for Engine {
     }
     fn expert_tiers(&self) -> Option<(u64, u64, u64, usize, usize)> {
         Engine::expert_tiers(self)
+    }
+    fn expert_cache(&self) -> Option<(u64, usize)> {
+        self.experts.as_ref().map(|e| (e.bytes().0, e.capacity()))
     }
 }
