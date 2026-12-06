@@ -255,6 +255,11 @@ with 0.263 / 0.264 (+54%); prompt read 153 / 145 s -> 84 / 84 s; disk wait 75% -
 at 8 GB 43.1% -> 46.0%; rebuilt, the bench gave without 0.176 / 0.174, with 0.268 / 0.266 (+53%): +1% over the file
 from fewer counts, inside the drift of these runs, and the file's share stayed 24-25%. Same reply in every run.
 
+20 GB file (4730 experts, held-out estimate 84.4%; 221 s to build): without 0.163 / 0.164 tok/s, with 0.395 / 0.416
+(x2.4-2.5); prompt read 154 / 145 s -> 30 / 30 s; the file served 46 of the 56% that went to disk (82%); disk wait
+76% -> 46-47%. The runs with the file started with 0.6-0.8 GB less free RAM (5.5 / 5.7 GB): 2282 / 2393 of 2448 MB
+pinned, a 6-10 expert RAM cache with 0% hits. Same reply in all four.
+
 **RAM split when the output layer moves to VRAM:** its RAM pin used to go to the expert cache, so with little free RAM
 attention layers stayed unpinned and were read every token. Now `attach_head` hands it to `StreamStore::hold_on_device`
 (layers that did not fit are pinned first) and the expert cache gets the rest (`ExpertCache::resize`); same for the
