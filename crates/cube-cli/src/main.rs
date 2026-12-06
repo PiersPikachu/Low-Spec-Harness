@@ -551,7 +551,7 @@ fn attach_offload(a: &[String], e: &mut cube_engine::Engine) -> Result<Option<St
 fn attach_dev_experts(a: &[String], e: &mut cube_engine::Engine) -> Result<Option<String>> {
     if a.iter().any(|x| x == "--dev-head-cpu") {
         let h = cube_engine::model::HostHead::new(&e.vault)?;
-        e.attach_head(Box::new(h));
+        e.attach_head(Box::new(h))?;
     }
     if e.m.moe.is_none() {
         return Ok(None);
@@ -832,7 +832,7 @@ fn serve(a: &[String]) -> Result<()> {
         // stand-ins without a GPU (same tiering code, CPU maths), or the VRAM tiers
         if a.iter().any(|x| x == "--dev-head-cpu") {
             let h = cube_engine::model::HostHead::new(&e.vault)?;
-            e.attach_head(Box::new(h));
+            e.attach_head(Box::new(h))?;
         }
         if let Some(n) = num("--dev-experts-cpu") {
             let d = cube_engine::model::HostExperts::new(&e.m, n as usize)?;

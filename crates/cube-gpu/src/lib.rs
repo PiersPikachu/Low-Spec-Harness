@@ -1043,7 +1043,7 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
             match GpuHead::open(&e.vault) {
                 Ok(h) => {
                     parts.push(format!("output layer ({:.0} MB)", h.mem.bytes as f64 / 1e6));
-                    e.attach_head(Box::new(h));
+                    e.attach_head(Box::new(h))?;
                 }
                 Err(err) => parts.push(format!("output layer on the CPU ({err:#})")),
             }
@@ -1078,7 +1078,7 @@ pub fn attach_qwen4_tiers(e: &mut cube_engine::Qwen4Engine, head: bool, reserve:
             match GpuHead::open(&e.vault) {
                 Ok(h) => {
                     parts.push(format!("output layer ({:.0} MB)", h.mem.bytes as f64 / 1e6));
-                    e.attach_head(Box::new(h));
+                    e.attach_head(Box::new(h))?;
                 }
                 Err(err) => parts.push(format!("output layer on the CPU ({err:#})")),
             }

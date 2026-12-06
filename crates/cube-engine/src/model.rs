@@ -1372,17 +1372,19 @@ impl Engine {
     }
 
     /// Compute the output layer elsewhere (the GPU) from now on. Its pinned RAM goes to the expert cache (MoE models).
-    pub fn attach_head(&mut self, d: Box<dyn crate::backend::HeadDevice>) {
+    pub fn attach_head(&mut self, d: Box<dyn crate::backend::HeadDevice>) -> Result<()> {
         let s = self.m.lm_head_stream;
-        if s != self.m.embed_stream && self.store.is_pinned(s) {
+        // a tied head is the embedding, still read here; otherwise its RAM pin goes to layers that did not fit first
+        // (used every token), the rest to the experts
+        if s != self.m.embed_stream {
             let before = self.store.pinned_bytes();
-            self.store.unpin(s);
-            let freed = before - self.store.pinned_bytes();
+            self.store.hold_on_device(&[s])?;
             if let Some(ec) = self.experts.as_mut() {
-                ec.grow(freed);
+                ec.resize(before as i64 - self.store.pinned_bytes() as i64);
             }
         }
         self.head = Some(d);
+        Ok(())
     }
 
     pub fn attach_prefix(&mut self, p: Box<dyn crate::backend::LayerPrefix>) {

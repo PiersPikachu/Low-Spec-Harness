@@ -511,8 +511,8 @@ impl Session {
                 }
             });
             let io = (st.decode_tokens > 0 && st.streamed_mb_tok > 0.0).then(|| {
-                let read_s = if st.read_mbps > 0.0 { st.streamed_mb_tok / st.read_mbps } else { 0.0 };
-                format!("{:.0} MB read per token at {:.0} MB/s = {:.0}% of the token time", st.streamed_mb_tok, st.read_mbps, 100.0 * read_s / (st.ms_tok / 1e3).max(1e-9))
+                // reads overlap compute and each other, so their summed time can pass the token time: report the wait
+                format!("{:.0} MB read per token at {:.0} MB/s; waiting for the disk {:.0}% of the token time", st.streamed_mb_tok, st.read_mbps, st.stall_pct)
             });
             on(Event::Act(json!({"ev": "prefill", "tokens": ids.len(), "new": st.prefill_tokens, "s": st.prefill_ms / 1e3, "tok_s": st.tok_s, "cache": self.spec.pcache_note.clone(), "experts": experts, "io": io, "routes": self.eng.route_probe()})));
             let mut out_all = pre.clone();

@@ -245,7 +245,18 @@ Real 35B-A3B, counts from 4 chats × 32 tokens, held-out 5th chat: ranking by di
 3.4 GB (by uses 13.9%); `--cover` at 6 / 8 / 10 / 20 GB: 34.4 / 43.1 / 51.1 / 78.8%. Bench with the 3.4 GB file (803
 experts) on a prompt no setup chat used, same session: without 0.180 / 0.174 tok/s, with 0.212 / 0.212 (+22% against
 the run at matched free RAM); prompt read 146 / 143 s without, 117 / 117 s with; the file served 11 of the 53% of
-expert uses that went to disk (21%, as the held-out estimate); same reply in all four. 8 GB file: 1892 experts, 91 s.
+expert uses that went to disk (21%, as the held-out estimate); same reply in all four. 8 GB file: 1892 experts, 91 s;
+bench at 5.7-6.5 GB free: without 0.156 / 0.170 tok/s, with 0.234 / 0.247 (+45-50%); the file served 23 of the 54% that
+went to disk (43%, as the held-out estimate). That bench also showed the bug below (three runs pinned 1.8-2.2 of 2.4 GB).
+
+**RAM split when the output layer moves to VRAM:** its RAM pin used to go to the expert cache, so with little free RAM
+attention layers stayed unpinned and were read every token. Now `attach_head` hands it to `StreamStore::hold_on_device`
+(layers that did not fit are pinned first) and the expert cache gets the rest (`ExpertCache::resize`); same for the
+Qwen3-MoE / gpt-oss engine. Serve `RAM` -> `B <pinned> <expert cache bytes> <slots>`.
+
+**Disk wait:** the load line's "% of the token time" summed read times, which overlap compute and each other since the
+overlap change (one bench showed 113%). It now reports the time compute waited for the disk (layer streams and expert
+reads: `wait_ms`, `stall_pct`).
 
 ## Not used / ignored
 

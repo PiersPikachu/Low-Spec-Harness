@@ -589,6 +589,12 @@ impl ExpertCache {
         self.budget += bytes;
     }
 
+    /// RAM handed over to (`delta` > 0) or taken back from (< 0) the cache, e.g. when an output layer moves to VRAM and
+    /// its pin is refilled with layers first. Only before experts are cached: nothing is evicted here.
+    pub fn resize(&mut self, delta: i64) {
+        self.budget = (self.budget as i64 + delta).max(0) as u64;
+    }
+
     /// experts of the mean stored size that fit in the RAM budget
     pub fn capacity(&self) -> usize {
         ((self.budget / self.mean) as usize).min(self.entries.len())
@@ -742,13 +748,17 @@ impl ExpertCache {
         (now, MissRead { keys, stamp, handle })
     }
 
-    /// Finish a call: wait for its misses (their reading time counts as `read_ms`), keep them in RAM
+    /// Finish a call: wait for its misses (their reading time counts as `read_ms`, the wait for them as `wait_ms`), keep them in RAM
     /// (or the device tier), and return them by key.
     pub fn finish_many(&mut self, l: usize, r: MissRead, t: &mut Timing) -> Result<HashMap<usize, Blob>> {
         let MissRead { keys, stamp, handle } = r;
         let got = match handle {
             Some(h) => {
-                let (got, ms, merged, bad) = h.join().map_err(|_| anyhow::anyhow!("read thread panicked"))??;
+                // the time compute waits for these reads (less than their reading time when it overlapped)
+                let tw = Instant::now();
+                let joined = h.join();
+                t.wait_ms += tw.elapsed().as_secs_f64() * 1e3;
+                let (got, ms, merged, bad) = joined.map_err(|_| anyhow::anyhow!("read thread panicked"))??;
                 self.read_ms += ms;
                 t.read_ms += ms;
                 self.merged += merged;
@@ -784,6 +794,7 @@ impl ExpertCache {
             let w = tw.elapsed().as_secs_f64() * 1e3;
             self.read_ms += w;
             t.read_ms += w;
+            t.wait_ms += w;
         }
         // into RAM in the order of the call's keys (as before reads were ordered by file offset)
         let order: Vec<usize> = keys.iter().copied().filter(|k| fresh.contains_key(k)).fold(Vec::new(), |mut v, k| {

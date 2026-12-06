@@ -395,14 +395,13 @@ impl Qwen4Engine {
     }
 
     /// The output layer on another device: its pinned RAM goes to the expert cache.
-    pub fn attach_head(&mut self, d: Box<dyn crate::backend::HeadDevice>) {
-        let s = self.m.lm_head_stream;
-        if self.store.is_pinned(s) {
-            let before = self.store.pinned_bytes();
-            self.store.unpin(s);
-            self.experts.grow(before - self.store.pinned_bytes());
-        }
+    pub fn attach_head(&mut self, d: Box<dyn crate::backend::HeadDevice>) -> Result<()> {
+        // the output layer's RAM pin goes to layers that did not fit first (used every token), the rest to the experts
+        let before = self.store.pinned_bytes();
+        self.store.hold_on_device(&[self.m.lm_head_stream])?;
+        self.experts.resize(before as i64 - self.store.pinned_bytes() as i64);
         self.head = Some(d);
+        Ok(())
     }
 
     /// (RAM hits, device hits, misses, RAM slots, device slots)
