@@ -249,6 +249,12 @@ expert uses that went to disk (21%, as the held-out estimate); same reply in all
 bench at 5.7-6.5 GB free: without 0.156 / 0.170 tok/s, with 0.234 / 0.247 (+45-50%); the file served 23 of the 54% that
 went to disk (43%, as the held-out estimate). That bench also showed the bug below (three runs pinned 1.8-2.2 of 2.4 GB).
 
+After the RAM-split fix below (all 2448 MB of attention pinned in every run), same bench: without 0.170 / 0.171 tok/s,
+with 0.263 / 0.264 (+54%); prompt read 153 / 145 s -> 84 / 84 s; disk wait 75% -> 63% of the token time; the file served
+25 of the 55% that went to disk (45%). Four more counted chats (26139 -> 75986 recorded disk reads): held-out coverage
+at 8 GB 43.1% -> 46.0%; rebuilt, the bench gave without 0.176 / 0.174, with 0.268 / 0.266 (+53%): +1% over the file
+from fewer counts, inside the drift of these runs, and the file's share stayed 24-25%. Same reply in every run.
+
 **RAM split when the output layer moves to VRAM:** its RAM pin used to go to the expert cache, so with little free RAM
 attention layers stayed unpinned and were read every token. Now `attach_head` hands it to `StreamStore::hold_on_device`
 (layers that did not fit are pinned first) and the expert cache gets the rest (`ExpertCache::resize`); same for the
