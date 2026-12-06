@@ -130,6 +130,35 @@ Two mistakes were caught on the way:
 - **Older configs:** llama.json first read only `rope_parameters`, so Llama-3.2's `rope_scaling` was missed
   (relL2 6e-3, greedy still 12/12). The files now read both.
 
+## Sliding-window attention
+
+An `attention` op's `window` (0 = none) limits each token to the last `window` positions. Which layers slide follows
+transformers: `layer_types` when config.json has it, otherwise each family's own rule, written in its file:
+
+| File | Without `layer_types` |
+|---|---|
+| llama.json | Mistral (no `use_sliding_window` key): every layer; Qwen2 with `use_sliding_window`: layers >= `max_window_layers`; Llama: none |
+| qwen3.json | `use_sliding_window`: layers >= `max_window_layers` |
+| qwen2_moe.json | `use_sliding_window`: even layers < `max_window_layers` |
+| qwen3_moe.json | `use_sliding_window`: every layer |
+| smollm3.json | `use_sliding_window`: layers without rotary (`no_rope_layers`, else every `no_rope_layer_interval`-th) |
+| gemma2 / gemma3, mixtral, phi3 | `layer_types` / every layer |
+
+The previous single rule (every layer unless `use_sliding_window` is false) was wrong for the first four with
+`use_sliding_window` on and no `layer_types`: relL2 0.33-1.7 against transformers. A Qwen / Llama config with
+`use_sliding_window: true` now goes to the architecture files (the built-in engines have no sliding window).
+
+**KV memory:** a sliding layer keeps window + `Options::kv_margin` positions (1024; `NVME_KV_MARGIN`) in a ring instead of
+the whole context, so an all-sliding model's KV stops growing past that; rolling back is allowed up to the margin. A
+prompt batch is attended in chunks of at most margin + 1 tokens on a ring, so no position a token still needs is
+overwritten. `Vault::open` works out each layer's window from the file and config (`GraphMeta::attn`), so the memory
+plan (`hw::kv_bytes`) counts the same as the engine holds (checked on the gate vaults at 2048 and 32768 positions).
+
+Checked: bit-identical to the full-context build on gemma2 / gemma3 / mistral / mixtral / phi3 gate vaults with margins
+0, 1, 3 and 1024 (without the chunking, margins 0 and 3 differ: the control); `tools/adapter/swa_check.py`
+(`scripts\checks\swa_check.bat`): the `use_sliding_window` variants with and without `layer_types`, and the ring
+(window + 24 of 256 positions) against transformers.
+
 ## In the app and the command line (A3)
 
 - **Where files live:** `architectures\` (shipped) and `data\architectures\` (yours, searched first).

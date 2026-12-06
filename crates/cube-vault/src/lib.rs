@@ -156,7 +156,19 @@ impl Vault {
         for s in &mut manifest.streams {
             s.e.off += data_base;
         }
-        Ok(Vault { dir, manifest, legacy_version, data, data_path, data_base })
+        let mut v = Vault { dir, manifest, legacy_version, data, data_path, data_base };
+        // architecture-file models: each attention layer's K/V width and sliding window, for KV sizing
+        if let Some(g) = v.manifest.meta.graph.clone() {
+            let layers = v.manifest.meta.layers;
+            let lay = (|| -> Result<Vec<(usize, usize)>> {
+                let cfg: serde_json::Value = serde_json::from_slice(&v.file("config.json").context("no config.json")?)?;
+                arch::Arch::parse(&g.arch)?.attention_layout(&cfg, layers)
+            })();
+            if let (Ok(a), Some(gm)) = (lay, v.manifest.meta.graph.as_mut()) {
+                gm.attn = a;
+            }
+        }
+        Ok(v)
     }
 
     pub fn single_file(&self) -> bool {

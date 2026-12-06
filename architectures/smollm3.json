@@ -70,7 +70,7 @@
       "attention_factor": "rope_parameters.attention_factor ?? rope_scaling.attention_factor",
       "mscale": "rope_parameters.mscale ?? rope_scaling.mscale",
       "mscale_all_dim": "rope_parameters.mscale_all_dim ?? rope_scaling.mscale_all_dim",
-      "when": "no_rope_layers == null || no_rope_layers[l] == 1"
+      "when": "no_rope_layers != null ? no_rope_layers[l] == 1 : (l + 1) % (no_rope_layer_interval ?? 4) != 0"
     },
     {
       "op": "rope",
@@ -89,7 +89,7 @@
       "attention_factor": "rope_parameters.attention_factor ?? rope_scaling.attention_factor",
       "mscale": "rope_parameters.mscale ?? rope_scaling.mscale",
       "mscale_all_dim": "rope_parameters.mscale_all_dim ?? rope_scaling.mscale_all_dim",
-      "when": "no_rope_layers == null || no_rope_layers[l] == 1"
+      "when": "no_rope_layers != null ? no_rope_layers[l] == 1 : (l + 1) % (no_rope_layer_interval ?? 4) != 0"
     },
     {
       "op": "attention",
@@ -100,7 +100,7 @@
       "heads": "NH",
       "kv_heads": "NKV",
       "head_dim": "HD",
-      "window": "layer_types != null ? (layer_types[l] == 'sliding_attention' ? sliding_window : 0) : (use_sliding_window == false ? 0 : (sliding_window ?? 0))"
+      "window": "layer_types != null ? (layer_types[l] == 'sliding_attention' ? (sliding_window ?? 0) : 0) : (use_sliding_window == true && sliding_window != null && (no_rope_layers != null ? no_rope_layers[l] == 0 : (l + 1) % (no_rope_layer_interval ?? 4) == 0) ? sliding_window : 0)"
     },
     {
       "op": "linear",

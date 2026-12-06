@@ -334,7 +334,7 @@ pub fn pack_graph(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, arch
         moe,
         gptoss: None,
         qwen4: None,
-        graph: Some(GraphMeta { name: arch.name.clone(), arch: text.to_string(), resident_len: resident.len() }),
+        graph: Some(GraphMeta { name: arch.name.clone(), arch: text.to_string(), resident_len: resident.len(), attn: vec![] }),
         embed_stream: nl,
         lm_head_stream: if head_own { nl + 1 } else { nl },
         lossy,

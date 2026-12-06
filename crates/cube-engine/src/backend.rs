@@ -63,6 +63,10 @@ pub trait Backend: Send {
     fn expert_cache(&self) -> Option<(u64, usize)> {
         None
     }
+    /// bytes held for the KV cache, when the engine reports it (architecture-file engine)
+    fn kv_held(&self) -> Option<u64> {
+        None
+    }
     /// per expert since load: uses and disk reads (MoE)
     fn expert_use(&self) -> Option<crate::hot::Counts> {
         None

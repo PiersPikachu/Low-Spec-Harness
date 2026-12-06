@@ -46,6 +46,10 @@ pub fn kv_bytes(m: &ModelMeta, ctx: usize, kv16: bool) -> f64 {
         let fixed = lin * (cdim * (q.lin_conv as f64 - 1.0) + (q.lin_value_heads * q.lin_key_dim * q.lin_value_dim) as f64) * 4.0;
         return qsa * per_tok * ctx as f64 + fixed * 5.0; // the live state + 4 rollback snapshots
     }
+    if let Some(g) = m.graph.as_ref().filter(|g| !g.attn.is_empty()) {
+        // architecture-file engine (f32 K/V): a sliding layer keeps window + 1024 positions (`Options::kv_margin`)
+        return g.attn.iter().map(|&(kvd, w)| 2.0 * (if w > 0 && w + 1024 < ctx { w + 1024 } else { ctx }) as f64 * kvd as f64 * 4.0).sum();
+    }
     (0..m.layers)
         .map(|l| {
             let sliding = m.gptoss.as_ref().map_or(false, |g| g.sliding_window > 0 && g.layer_sliding.get(l).copied() == Some(1));

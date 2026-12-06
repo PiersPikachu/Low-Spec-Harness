@@ -79,6 +79,27 @@ impl Arch {
     }
 }
 
+impl Arch {
+    /// Per attention op of the layers, in order: (kv_heads x head_dim, window or 0), as the engine compiles them.
+    pub fn attention_layout(&self, config: &Value, layers: usize) -> Result<Vec<(usize, usize)>> {
+        let env = self.env(config)?;
+        let mut out = vec![];
+        for l in 0..layers {
+            let e = env.with_layer(l);
+            for op in self.ops("layer") {
+                if op.get("op").and_then(|x| x.as_str()) != Some("attention") {
+                    continue;
+                }
+                if op.contains_key("when") && !truthy(&e.field(&op, "when", None)?) {
+                    continue;
+                }
+                out.push((e.usize(&op, "kv_heads", None)? * e.usize(&op, "head_dim", None)?, e.usize(&op, "window", Some(0))?));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Names an expression can use.
 #[derive(Clone, Debug)]
 pub struct Env {

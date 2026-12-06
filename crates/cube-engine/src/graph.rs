@@ -66,7 +66,7 @@ pub struct GraphEngine {
     /// buffer names (index = buffer id); 0 is `h`
     names: Vec<String>,
     /// per attention op: K and V (ctx x kv_heads*head_dim)
-    kv: Vec<(Vec<f32>, Vec<f32>, usize)>,
+    kv: Vec<KvSlot>,
     pub pos: usize,
     pub logits: Vec<f32>,
     pub all_logits: Vec<f32>,
@@ -183,6 +183,14 @@ fn rope_mscale(env: &Env, op: &Map<String, Value>) -> Result<f32> {
     })
 }
 
+/// One attention op's K/V: `cap` positions, position p at p % cap. A sliding layer keeps window + `Options::kv_margin`
+/// (a ring: far less memory over long contexts, rolling back up to the margin); every other layer the whole context.
+pub struct KvSlot {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    cap: usize,
+}
+
 impl GraphEngine {
     pub fn open(vault: Vault, opt: Options) -> Result<GraphEngine> {
         let m = vault.meta().clone();
@@ -210,9 +218,9 @@ impl GraphEngine {
         for l in 0..m.layers {
             let le = env.with_layer(l);
             let pre = lp.replace("{l}", &l.to_string());
-            layers.push(compile(&arch.ops("layer"), &le, &pre, Some(l), &sub, &res, &mut names, &mut kv, opt.ctx)?);
+            layers.push(compile(&arch.ops("layer"), &le, &pre, Some(l), &sub, &res, &mut names, &mut kv, opt.ctx, opt.kv_margin)?);
         }
-        let fin = compile(&arch.ops("final"), &env, "", None, &sub, &res, &mut names, &mut kv, opt.ctx)?;
+        let fin = compile(&arch.ops("final"), &env, "", None, &sub, &res, &mut names, &mut kv, opt.ctx, opt.kv_margin)?;
         let ev = |k: &str, d: f64| -> Result<f32> {
             Ok(match arch.json.get(k) {
                 Some(Value::String(s)) => env.num_of(s)? as f32,
@@ -354,41 +362,53 @@ impl GraphEngine {
                 }
                 Op::Attn { q, k, v, out, nh, nkv, hd, scale, softcap, window, slot } => {
                     let kvd = nkv * hd;
-                    let (kc, vc, _) = &mut self.kv[*slot];
+                    let slot = &mut self.kv[*slot];
+                    let cap = slot.cap;
                     ensure!(bufs[*k].len() == n * kvd && bufs[*v].len() == n * kvd && bufs[*q].len() == n * nh * hd, "attention: q/k/v sizes do not match heads x head_dim");
-                    kc[pos0 * kvd..(pos0 + n) * kvd].copy_from_slice(&bufs[*k]);
-                    vc[pos0 * kvd..(pos0 + n) * kvd].copy_from_slice(&bufs[*v]);
-                    let (kc, vc): (&[f32], &[f32]) = (kc, vc);
+                    // a ring takes at most cap - window + 1 new positions at a time, so none overwrites a position an
+                    // earlier token of the batch still attends to; the rest of the context is stored whole (one chunk)
+                    let step = if cap < self.opt.ctx { (cap + 1).saturating_sub(*window).max(1) } else { n.max(1) };
                     let qb = &bufs[*q];
                     let mut o = vec![0f32; n * nh * hd];
                     let grp = nh / nkv;
-                    o.par_chunks_mut(*hd).enumerate().for_each(|(ti, oh)| {
-                        let (t, h) = (ti / nh, ti % nh);
-                        let p = pos0 + t;
-                        let lo = if *window > 0 { (p + 1).saturating_sub(*window) } else { 0 };
-                        let qv = &qb[(t * nh + h) * hd..(t * nh + h + 1) * hd];
-                        let kh = h / grp;
-                        let s: Vec<f32> = (lo..=p)
-                            .map(|j| {
-                                let x = kernels::dot8_scalar(qv, &kc[j * kvd + kh * hd..j * kvd + (kh + 1) * hd]) * scale;
-                                if *softcap > 0.0 {
-                                    softcap * (x / softcap).tanh()
-                                } else {
-                                    x
-                                }
-                            })
-                            .collect();
-                        let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        let w: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
-                        let z: f32 = w.iter().sum();
-                        for (wi, j) in w.iter().zip(lo..=p) {
-                            let vr = &vc[j * kvd + kh * hd..j * kvd + (kh + 1) * hd];
-                            let a = wi / z;
-                            for d in 0..*hd {
-                                oh[d] += a * vr[d];
-                            }
+                    for c0 in (0..n).step_by(step) {
+                        let c1 = (c0 + step).min(n);
+                        for t in c0..c1 {
+                            let r = ((pos0 + t) % cap) * kvd;
+                            slot.k[r..r + kvd].copy_from_slice(&bufs[*k][t * kvd..(t + 1) * kvd]);
+                            slot.v[r..r + kvd].copy_from_slice(&bufs[*v][t * kvd..(t + 1) * kvd]);
                         }
-                    });
+                        let (kc, vc): (&[f32], &[f32]) = (&slot.k, &slot.v);
+                        o[c0 * nh * hd..c1 * nh * hd].par_chunks_mut(*hd).enumerate().for_each(|(ti, oh)| {
+                            let (t, h) = (c0 + ti / nh, ti % nh);
+                            let p = pos0 + t;
+                            let lo = if *window > 0 { (p + 1).saturating_sub(*window) } else { 0 };
+                            let qv = &qb[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                            let kh = h / grp;
+                            let s: Vec<f32> = (lo..=p)
+                                .map(|j| {
+                                    let r = (j % cap) * kvd;
+                                    let x = kernels::dot8_scalar(qv, &kc[r + kh * hd..r + (kh + 1) * hd]) * scale;
+                                    if *softcap > 0.0 {
+                                        softcap * (x / softcap).tanh()
+                                    } else {
+                                        x
+                                    }
+                                })
+                                .collect();
+                            let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                            let w: Vec<f32> = s.iter().map(|x| (x - mx).exp()).collect();
+                            let z: f32 = w.iter().sum();
+                            for (wi, j) in w.iter().zip(lo..=p) {
+                                let r = (j % cap) * kvd;
+                                let vr = &vc[r + kh * hd..r + (kh + 1) * hd];
+                                let a = wi / z;
+                                for d in 0..*hd {
+                                    oh[d] += a * vr[d];
+                                }
+                            }
+                        });
+                    }
                     bufs[*out] = o;
                 }
                 Op::Act { x, out, f } => {
@@ -566,8 +586,9 @@ fn compile(
     sub: &HashMap<String, (usize, usize)>,
     res: &HashMap<String, Res>,
     names: &mut Vec<String>,
-    kv: &mut Vec<(Vec<f32>, Vec<f32>, usize)>,
+    kv: &mut Vec<KvSlot>,
     ctx: usize,
+    margin: usize,
 ) -> Result<Vec<Op>> {
     let mut out = vec![];
     for (i, op) in ops.iter().enumerate() {
@@ -671,7 +692,9 @@ fn compile(
                     let (nh, nkv, hd) = (env.usize(op, "heads", None)?, env.usize(op, "kv_heads", None)?, env.usize(op, "head_dim", None)?);
                     ensure!(nkv > 0 && nh % nkv == 0, "attention: {nh} heads over {nkv} kv heads");
                     let slot = kv.len();
-                    kv.push((vec![0.0; ctx * nkv * hd], vec![0.0; ctx * nkv * hd], nkv * hd));
+                    let window = env.usize(op, "window", Some(0))?;
+                    let cap = if window > 0 && window + margin < ctx { window + margin } else { ctx };
+                    kv.push(KvSlot { k: vec![0.0; cap * nkv * hd], v: vec![0.0; cap * nkv * hd], cap });
                     Op::Attn {
                         q: buf("q", None)?,
                         k: buf("k", None)?,
@@ -682,7 +705,7 @@ fn compile(
                         hd,
                         scale: env.num(op, "scale", Some(1.0 / (hd as f64).sqrt()))? as f32,
                         softcap: env.num(op, "softcap", Some(0.0))? as f32,
-                        window: env.usize(op, "window", Some(0))?,
+                        window,
                         slot,
                     }
                 }
@@ -742,8 +765,14 @@ impl crate::backend::Backend for GraphEngine {
     fn pos(&self) -> usize {
         self.pos
     }
+    fn kv_held(&self) -> Option<u64> {
+        Some(self.kv.iter().map(|s| (s.k.len() + s.v.len()) as u64 * 4).sum())
+    }
     fn set_pos(&mut self, p: usize) -> Result<()> {
         ensure!(p <= self.pos, "setpos {p} beyond position {}", self.pos);
+        // a sliding layer's ring still holds the window before p only within its margin
+        let ring = self.kv.iter().any(|s| s.cap < self.opt.ctx);
+        ensure!(!ring || self.pos - p <= self.opt.kv_margin, "rolling back {} positions: sliding-window layers keep {} beyond the window", self.pos - p, self.opt.kv_margin);
         self.pos = p;
         Ok(())
     }

@@ -121,6 +121,10 @@ pub struct GraphMeta {
     pub arch: String,
     /// f32 count of `RESI`
     pub resident_len: usize,
+    /// per attention op of the layers, in order: (K/V values per token, sliding window or 0). Not stored: worked out
+    /// from the architecture file and config.json when the vault opens (`Vault::open`), for KV sizing.
+    #[serde(skip, default)]
+    pub attn: Vec<(usize, usize)>,
 }
 
 /// Qwen4-MoE description (config numbers the engine needs beyond `ModelMeta`). Every tensor is located by its source

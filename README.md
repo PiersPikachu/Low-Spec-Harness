@@ -41,6 +41,7 @@ scripts\checks\            checks you run on your machine, each writing data\log
   qwen4_hot_setup.bat [V] [N] [GB]  record expert disk reads on 5 chats, build the NVMe expert file (default 5 GB)
   qwen4_hot_bench.bat [V] [N]  Qwen4 speed with / without the NVMe expert file (twice each)
   qwen4_hot_more.bat [V] [N] [GB]  four more counted chats, then rebuild the NVMe expert file (default 8 GB)
+  swa_check.bat              sliding-window attention vs transformers: use_sliding_window variants, the KV ring
   adapter_check.bat [CK] [V] [A] an architecture file on a real model: pack --arch, verify-source, vs the native vault
   adapter_gates.bat [TYPE]   parity gates of the architecture files against transformers (needs .venv)
 scripts\adapter\           venv_setup.bat: .venv with torch (CPU) + transformers 5.26.0 for the parity gates (~1 GB)

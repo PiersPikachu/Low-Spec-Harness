@@ -101,7 +101,7 @@
       "heads": "NH",
       "kv_heads": "NKV",
       "head_dim": "HD",
-      "window": "layer_types != null ? (layer_types[l] == 'sliding_attention' ? sliding_window : 0) : (use_sliding_window == false ? 0 : (sliding_window ?? 0))"
+      "window": "layer_types != null ? (layer_types[l] == 'sliding_attention' ? (sliding_window ?? 0) : 0) : (use_sliding_window == true && l % 2 == 0 && l < (max_window_layers ?? 0) ? (sliding_window ?? 0) : 0)"
     },
     {
       "op": "linear",

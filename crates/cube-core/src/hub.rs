@@ -376,6 +376,9 @@ pub fn kind_of(cfg: &J) -> (String, Option<String>) {
     let mt = c["model_type"].as_str().unwrap_or("?").to_string();
     let k = if mt == "gpt_oss" {
         Some("gptoss")
+    } else if c["use_sliding_window"] == true {
+        // sliding-window attention: the built-in Qwen/Llama engines have none, the architecture files do
+        None
     } else if mt == "qwen3_moe" || mt.starts_with("qwen4_moe") {
         Some("moe")
     } else if DENSE.contains(&mt.as_str()) && !(mt == "mistral" && !c["sliding_window"].is_null()) {
