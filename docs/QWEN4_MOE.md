@@ -241,6 +241,12 @@ Checked bit-identical against the build before it (Qwen4 fixture streamed / VRAM
 the file corrupted, every one was caught (876 of 876), read from the vault, and the output was still identical.
 Real model: `scripts\checks\qwen4_hot_setup.bat`, then `qwen4_hot_bench.bat`.
 
+Real 35B-A3B, counts from 4 chats × 32 tokens, held-out 5th chat: ranking by disk reads served 21.1% of its reads at
+3.4 GB (by uses 13.9%); `--cover` at 6 / 8 / 10 / 20 GB: 34.4 / 43.1 / 51.1 / 78.8%. Bench with the 3.4 GB file (803
+experts) on a prompt no setup chat used, same session: without 0.180 / 0.174 tok/s, with 0.212 / 0.212 (+22% against
+the run at matched free RAM); prompt read 146 / 143 s without, 117 / 117 s with; the file served 11 of the 53% of
+expert uses that went to disk (21%, as the held-out estimate); same reply in all four. 8 GB file: 1892 experts, 91 s.
+
 ## Not used / ignored
 
 `mtp.*`, `model.visual.*`, the `mrope_section` vision axes, router aux loss.

@@ -1115,7 +1115,7 @@ fn hot_experts(a: &[String]) -> Result<()> {
     })?;
     eprintln!();
     let h = hot::HotFile::open(&out, &v, &m)?;
-    println!("{} ({:.2} GB written, every copy checked against the vault's hash twice, {:.0} s)", h.describe(), bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+    println!("{} ({:.2} GB written, every copy checked against the vault's hash before writing and read back after; reads are checked again in use, {:.0} s)", h.describe(), bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
     Ok(())
 }
 

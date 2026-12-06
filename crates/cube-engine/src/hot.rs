@@ -132,7 +132,8 @@ pub fn build(v: &Vault, m: &ModelMeta, chosen: &[usize], dir: &Path, mut progres
     }
     f.flush()?;
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    // read every copy back from the new file and check it again
+    // read every copy back from the new file and check it again (the OS may serve this from its file cache: what is on
+    // the drive is checked on every read in use, `ExpertCache::start_many`)
     let io = Io::open(&bin, 1, 8, false)?;
     for r in &recs {
         let (si, dst, n) = (r[0].as_u64().unwrap() as usize, r[4].as_u64().unwrap(), r[2].as_u64().unwrap());
