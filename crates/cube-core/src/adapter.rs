@@ -70,15 +70,21 @@ pub struct Report {
     pub missing: Vec<String>,
     pub error: Option<String>,
     pub gate: Option<J>,
+    /// a speculative-decoding draft (`hub::draft_note`): not a model on its own
+    pub draft: Option<String>,
 }
 
 impl Report {
     pub fn can_pack(&self) -> bool {
-        self.native.is_some() || (self.arch.is_some() && self.unused.is_empty() && self.missing.is_empty() && self.error.is_none())
+        self.draft.is_none() && (self.native.is_some() || (self.arch.is_some() && self.unused.is_empty() && self.missing.is_empty() && self.error.is_none()))
     }
 
     pub fn lines(&self) -> Vec<String> {
         let mut v = vec![format!("model type: {}", self.model_type)];
+        if let Some(d) = &self.draft {
+            v.push(d.clone());
+            return v;
+        }
         if let Some(k) = &self.native {
             v.push(format!("built-in engine ({k}): no architecture file needed"));
             return v;
@@ -104,8 +110,8 @@ impl Report {
             v.push("the file covers every tensor: it can be packed".into());
         }
         v.push(match &self.gate {
-            Some(g) => format!("parity gate: {} ({})", g["result"].as_str().unwrap_or("?"), g["date"].as_str().unwrap_or("")),
-            None => "parity gate: not run for this file and model type".into(),
+            Some(g) => format!("parity gate of this file (on its own tiny test model, not this checkpoint): {} ({})", g["result"].as_str().unwrap_or("?"), g["date"].as_str().unwrap_or("")),
+            None => "parity gate of this file: not run for this model type".into(),
         });
         v
     }
@@ -114,7 +120,11 @@ impl Report {
 pub fn report(p: &Paths, ck: &Path) -> Result<Report> {
     let cfg: J = serde_json::from_slice(&std::fs::read(ck.join("config.json")).with_context(|| format!("{}: no config.json", ck.display()))?)?;
     let mt = model_type(&cfg);
-    let mut r = Report { model_type: mt.clone(), native: crate::hub::kind_of(&cfg).1, ..Default::default() };
+    let mut r = Report { model_type: mt.clone(), native: crate::hub::kind_of(&cfg).1, draft: crate::hub::draft_note(&cfg), ..Default::default() };
+    if r.draft.is_some() {
+        r.native = None;
+        return Ok(r);
+    }
     if r.native.is_some() {
         return Ok(r);
     }

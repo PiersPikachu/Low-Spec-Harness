@@ -46,6 +46,7 @@ const USAGE: &str = "usage:
   cube adapt-list                       architecture files and their gate results
   cube compress <checkpoint> <dir>      pack a checkpoint into <dir>/vault_<name>_huff and check it (as the Models tab)
   cube adapt-gate [model_type]          parity gates for the architecture files (default configs; needs .venv)
+  cube vault-file <vault> <name> [out]  write a file kept in the vault (tokenizer.json, config.json...) to out
   cube hot-experts <vault> [--gb N] [--by reads|uses|auto --held FILE] [--counts FILE] [--cover FILE]
                                         copy the experts most often read from disk (counts from chat --expert-use) to an
                                         NVMe expert file in data/hot_experts/<vault> (default 5 GB, keeps 2 GB free);
@@ -81,6 +82,16 @@ fn run() -> Result<()> {
     match a.get(1).map(String::as_str) {
         Some("info") => info(a.get(2).context(USAGE)?),
         Some("hot-experts") => hot_experts(&a),
+        Some("vault-file") => {
+            // a file kept in the vault (tokenizer.json, config.json, chat template...) written out
+            let v = Vault::open(a.get(2).context(USAGE)?)?;
+            let name = a.get(3).context(USAGE)?;
+            let b = v.file(name).with_context(|| format!("{name} is not in this vault"))?;
+            let out = a.get(4).cloned().unwrap_or_else(|| name.clone());
+            std::fs::write(&out, &b)?;
+            println!("{out}: {} bytes", b.len());
+            Ok(())
+        }
         Some("check") => check(a.get(2).context(USAGE)?, a.iter().any(|x| x == "--decode")),
         Some("convert") if a.iter().any(|x| x == "--single" || x == "--folder") => {
             let pos: Vec<&String> = a[2..].iter().filter(|x| !x.starts_with("--")).collect();

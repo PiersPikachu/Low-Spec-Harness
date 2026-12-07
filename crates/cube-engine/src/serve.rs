@@ -12,6 +12,7 @@
 //! <- VERIFYP n temp topp topk \n tokens -> P k id p .. (per token) \n END verifyp n pos ms
 //! <- TIERS                     -> X ram_hits dev_hits misses ram_slots dev_slots
 //! <- ROUTES                    -> R <report of expert-route guesses> (with --route-probe; "R none" otherwise)
+//! <- FWD n \n ids               -> F <ms> <top token of the last row> (a timed forward, no logits printed)
 //! <- RAM                       -> B <pinned bytes> <expert cache budget bytes> <expert slots> <KV bytes held (graph)>
 //! <- HOT                       -> H <experts in the NVMe expert file> <misses read from it> <copies not matching the vault>
 //! <- MOESTATS                  -> M hits misses read_ms slots 0 0 0 0 0 0 0 0 0
@@ -215,6 +216,22 @@ impl Server {
                         }
                         writeln!(out, "{s}\nEND verify {n} {} {:.0}", self.e.pos(), t0.elapsed().as_secs_f64() * 1e3)?;
                     }
+                }
+                "FWD" => {
+                    // a forward pass timed in here, without printing the logits: F <ms> <top token of the last row>
+                    let n: usize = w.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let Some(tl) = next(&mut pending) else { break };
+                    let pt = parse_toks(&tl, n);
+                    let t0 = std::time::Instant::now();
+                    if let Err(er) = self.prefill(&pt) {
+                        writeln!(out, "ERR {er}")?;
+                        out.flush()?;
+                        continue;
+                    }
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    let lg = self.e.logits();
+                    let top = (0..lg.len()).max_by(|&a, &b| lg[a].partial_cmp(&lg[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+                    writeln!(out, "F {ms:.1} {top}\nEND dbg 0 {}", self.e.pos())?;
                 }
                 "LOGITS" => {
                     let n: usize = w.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);

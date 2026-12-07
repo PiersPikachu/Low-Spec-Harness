@@ -174,6 +174,11 @@ pub fn assess(repo: &str, hw: &Hw) -> Assessment {
             return r;
         }
     };
+    if let Some(n) = draft_note(&c) {
+        step(&mut r, "Architecture", n, "bad");
+        r.verdict = "not compatible".into();
+        return r;
+    }
     let c = if c["text_config"].is_object() { c["text_config"].clone() } else { c };
     let mt = c["model_type"].as_str().unwrap_or("?").to_string();
     let q = if c["quantization_config"].is_object() { c["quantization_config"].clone() } else { info["config"]["quantization_config"].clone() };
@@ -390,6 +395,15 @@ pub fn kind_of(cfg: &J) -> (String, Option<String>) {
 }
 
 /// `kind_of`, then an architecture file for the model type ("graph": the graph engine runs it).
+/// A speculative-decoding draft (DFlash, EAGLE, MTP heads...): its config names a model type, but it is not a model on
+/// its own: it proposes tokens from a target model's hidden states. `Some(reason)` for one.
+pub fn draft_note(cfg: &J) -> Option<String> {
+    let arch = cfg["architectures"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()).unwrap_or("");
+    let a = arch.to_lowercase();
+    let is = a.contains("draft") || a.contains("dflash") || a.contains("eagle") || a.contains("medusa") || cfg["dflash_config"].is_object();
+    is.then(|| format!("{arch} is a speculative-decoding draft, not a model on its own: it proposes tokens for a target model from that model's hidden states, which this harness does not support yet"))
+}
+
 pub fn kind_of_p(p: &Paths, cfg: &J) -> (String, Option<String>) {
     let (mt, k) = kind_of(cfg);
     if k.is_some() {
@@ -443,6 +457,9 @@ pub fn local_checkpoints(p: &Paths, c: &Config) -> Vec<Local> {
 /// pack -> check -> tune a checkpoint folder into `dst_dir`; returns the vault path
 pub fn compress_local(p: &Paths, c: &Config, src: &Path, dst_dir: &Path, repo: Option<&str>, tune_after: bool, log: &mut dyn FnMut(String), stop: &(dyn Fn() -> bool + Sync)) -> Result<PathBuf> {
     let cfg: J = serde_json::from_slice(&std::fs::read(src.join("config.json")).context("config.json")?)?;
+    if let Some(n) = draft_note(&cfg) {
+        bail!("{n}");
+    }
     let (mt, kind) = kind_of_p(p, &cfg);
     let kind = kind.ok_or_else(|| anyhow!("{mt}: not supported by this engine, and no architecture file lists it (docs/ADAPTER.md)"))?;
     let arch_file = if kind == "graph" { crate::adapter::for_model_type(p, &mt) } else { None };
