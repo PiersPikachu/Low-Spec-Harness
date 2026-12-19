@@ -29,18 +29,97 @@ enum Kind {
     Int,
     /// n-gram table shard k
     Table(usize),
+    /// n-gram table of head k (mlx-lm: one table per head)
+    Head(usize),
     /// fused experts: gate_up_proj or down_proj
     Fused(bool),
     /// one expert's gate/up/down
     Expert(usize, usize),
+    /// MLX stacked experts: switch_mlp gate (0) / up (1) / down (2), [E, rows, cols]
+    Switch(usize),
 }
+
+/// expert code flag: MLX switch_mlp slice `SW + 3 e + w`
+const SW: usize = 1 << 40;
 
 fn i64_vec(v: Option<&Value>) -> Vec<usize> {
     v.and_then(|x| x.as_array()).map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect())
 }
 
+fn splitmix64(v: u64) -> u64 {
+    let v = v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^ (v >> 31)
+}
+
+fn is_prime(v: u64) -> bool {
+    if v < 2 {
+        return false;
+    }
+    if v % 2 == 0 {
+        return v == 2;
+    }
+    let mut d = 3;
+    while d * d <= v {
+        if v % d == 0 {
+            return false;
+        }
+        d += 2;
+    }
+    true
+}
+
+/// the `count`-th prime above `start`
+fn nth_prime_after(start: u64, count: u64) -> u64 {
+    let mut p = start;
+    for _ in 0..count {
+        p += 1;
+        while !is_prime(p) {
+            p += 1;
+        }
+    }
+    p
+}
+
+/// The n-gram hash constants of PLE layer `pidx` (its place in the sorted `ple_layer_ids`), as transformers'
+/// Qwen4MoeTextNGramEmbedding and mlx-lm's NGramEmbedding build them: (layer_multipliers, head vocab sizes, offsets).
+fn ngram_constants(vocab: u64, ngram: usize, heads: usize, pidx: u64, seed: u64, base: u64) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    let half = ((i64::MAX as u64) / vocab.max(1) / 2).max(1);
+    let base_seed = seed.wrapping_add(10007u64.wrapping_mul(pidx));
+    let mult = (0..ngram).map(|i| (2 * (splitmix64(base_seed.wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1))) % half) + 1) as i64).collect();
+    let (mut sizes, mut offs, mut tot) = (vec![], vec![], 0i64);
+    for h in 0..heads as u64 {
+        let s = nth_prime_after(base - 1, pidx * heads as u64 + h + 1) as i64;
+        sizes.push(s);
+        offs.push(tot);
+        tot += s;
+    }
+    (mult, sizes, offs)
+}
+
+/// a matrix to put in a stream: rows `rows` (start, count) of source tensor `src`, stored under `name`
+struct Item {
+    src: String,
+    name: String,
+    rows: Option<(usize, usize)>,
+}
+
+fn whole(names: &[String]) -> Vec<Item> {
+    names.iter().map(|n| Item { src: n.clone(), name: n.clone(), rows: None }).collect()
+}
+
 pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Result<Report> {
     ensure!(opt.level.is_none(), "size levels are not available for Qwen4 yet (it packs lossless)");
+    // MLX affine releases (mlx-lm quantize): matrices are X.weight (U32 codes) + X.scales + X.biases, kept as released
+    let mx = crate::mlx::Mlx::new(ck);
+    let is_mlx = mx.any();
+    // mlx-lm saves its Qwen4 port's own (sanitized) layout: RMSNorm weights folded to `1 + w`, each block inject merged
+    // into its input_mix_weight_down, one n-gram table per head, the int64 hash constants dropped. mlx-lm folds on load
+    // exactly when a checkpoint is HF (`model.language_model.`) or mlx-vlm (`language_model.` + `ngram_embedding.shards.`),
+    // so an MLX release with neither was saved folded (mlx_lm/models/qwen4_exp/checkpoint.py, sanitize).
+    let mlxlm = is_mlx && !ck.tensors.keys().any(|k| k.starts_with("model.language_model.") || (k.starts_with("language_model.") && k.contains(".ngram_embedding.shards.")));
+    let skip_src = |n: &str| n.starts_with("mtp.") || n.contains(".mtp.") || n.starts_with("language_model.mtp") || n.contains("visual.") || n.starts_with("vision_tower.") || n.contains(".vision_tower.");
     let tc = text_config(&ck.config).clone();
     let g = |k: &str| as_usize(&tc, k);
     let need = |k: &str| g(k).with_context(|| format!("config: {k} missing"));
@@ -90,17 +169,20 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         .context("no embed_tokens.weight")?
         .clone();
     let prefix = embed_name.strip_suffix("embed_tokens.weight").unwrap().to_string();
-    let head_name = ["lm_head.weight".to_string(), format!("{prefix}lm_head.weight")].into_iter().find(|n| ck.tensors.contains_key(n)).context("no lm_head.weight")?;
+    // "language_model.model." (MLX) keeps the head one level up: "language_model.lm_head.weight"
+    let up = prefix.strip_suffix("model.").unwrap_or(&prefix).to_string();
+    let head_name = ["lm_head.weight".to_string(), format!("{prefix}lm_head.weight"), format!("{up}lm_head.weight")].into_iter().find(|n| ck.tensors.contains_key(n)).context("no lm_head.weight")?;
 
     let lre = Regex::new(&format!(r"^{}layers\.(\d+)\.(.+)$", regex::escape(&prefix)))?;
-    let shard_re = Regex::new(r"^ple\.ple_embedding\.ngram_embedding\.(?:shard_(\d+)\.)?weight$")?;
+    let shard_re = Regex::new(r"^ple\.ple_embedding\.ngram_embedding\.(?:shard_(\d+)\.|shards\.(\d+)\.)?weight$")?;
+    let head_re = Regex::new(r"^ple\.ple_embedding\.ngram_embedding\.(\d+)\.weight$")?;
     let ex_re = Regex::new(r"^mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")?;
     let mut per: Vec<Vec<(String, Kind)>> = (0..nl).map(|_| vec![]).collect();
     let mut tail_res: Vec<String> = vec![];
     let mut mixer: Vec<String> = vec![];
     let mut skipped = 0usize;
     for (n, t) in &ck.tensors {
-        if *n == embed_name || *n == head_name {
+        if *n == embed_name || *n == head_name || mx.is_side(n) {
             continue;
         }
         if let Some(c) = lre.captures(n) {
@@ -108,7 +190,11 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
             ensure!(l < nl, "{n}: layer {l} >= num_hidden_layers {nl}");
             let r = &c[2];
             let k = if let Some(s) = shard_re.captures(r) {
-                Kind::Table(s.get(1).map_or(Ok(0), |x| x.as_str().parse())?)
+                Kind::Table(s.get(1).or_else(|| s.get(2)).map_or(Ok(0), |x| x.as_str().parse())?)
+            } else if let Some(h) = head_re.captures(r) {
+                Kind::Head(h[1].parse()?)
+            } else if let Some(w) = ["mlp.switch_mlp.gate_proj.weight", "mlp.switch_mlp.up_proj.weight", "mlp.switch_mlp.down_proj.weight"].iter().position(|x| *x == r) {
+                Kind::Switch(w)
             } else if r == "mlp.experts.gate_up_proj" {
                 Kind::Fused(true)
             } else if r == "mlp.experts.down_proj" {
@@ -130,7 +216,7 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
                 _ if t.shape.len() == 1 => tail_res.push(n.clone()),
                 _ => bail!("unsupported tensor {n} {:?}", t.shape),
             }
-        } else if n.starts_with("mtp.") || n.contains("visual.") {
+        } else if skip_src(n) {
             skipped += 1;
         } else {
             bail!("unsupported tensor {n}");
@@ -144,6 +230,22 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     let ne = need("num_experts")?;
     let inter = need("moe_intermediate_size")?;
     let ex_of = |l: usize| -> Result<Vec<[(String, usize); 3]>> {
+        let sw: Vec<&(String, Kind)> = per[l].iter().filter(|x| matches!(x.1, Kind::Switch(_))).collect();
+        if !sw.is_empty() {
+            let mut nm = [String::new(), String::new(), String::new()];
+            for (n, k) in &sw {
+                if let Kind::Switch(w) = k {
+                    nm[*w] = n.clone();
+                }
+            }
+            ensure!(nm.iter().all(|x| !x.is_empty()), "layer {l}: switch_mlp gate/up/down incomplete");
+            let want = [[ne, inter, hid], [ne, inter, hid], [ne, hid, inter]];
+            for w in 0..3 {
+                let sh = mx.shape(ck.get(&nm[w])?)?;
+                ensure!(sh == want[w], "{}: logical shape {:?}, expected {:?}", nm[w], sh, want[w]);
+            }
+            return Ok((0..ne).map(|e| [(nm[0].clone(), SW + 3 * e), (nm[1].clone(), SW + 3 * e + 1), (nm[2].clone(), SW + 3 * e + 2)]).collect());
+        }
         let fused: Vec<&(String, Kind)> = per[l].iter().filter(|x| matches!(x.1, Kind::Fused(_))).collect();
         if !fused.is_empty() {
             let gu = per[l].iter().find(|x| matches!(x.1, Kind::Fused(true))).context("experts.gate_up_proj missing")?;
@@ -168,20 +270,33 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     };
     let experts: Vec<Vec<[(String, usize); 3]>> = (0..nl).map(ex_of).collect::<Result<_>>()?;
 
-    // n-gram tables
+    // n-gram tables: equal row shards of one table (bf16 release, mlx-vlm) or one table per head (mlx-lm)
     let ple_ids = i64_vec(tc.get("ple_layer_ids"));
-    let mut tables: Vec<(usize, Vec<String>)> = vec![];
+    // a PLE layer's index (HF ple_layer_index): its place in the sorted ids
+    let mut ple_order = ple_ids.clone();
+    ple_order.sort();
+    ple_order.dedup();
+    let mut tables: Vec<(usize, Vec<String>, bool)> = vec![];
     for l in 0..nl {
         let mut sh: Vec<(usize, String)> = per[l].iter().filter_map(|(n, k)| if let Kind::Table(s) = k { Some((*s, n.clone())) } else { None }).collect();
+        let heads: Vec<(usize, String)> = per[l].iter().filter_map(|(n, k)| if let Kind::Head(s) = k { Some((*s, n.clone())) } else { None }).collect();
+        ensure!(sh.is_empty() || heads.is_empty(), "layer {l}: an n-gram table both as row shards and as per-head tables");
+        let per_head = !heads.is_empty();
+        if per_head {
+            sh = heads;
+        }
         if sh.is_empty() {
             ensure!(!ple_ids.contains(&(l + 1)), "layer {l} is a PLE layer (ple_layer_ids are 1-based) but has no n-gram table");
             continue;
         }
         ensure!(ple_ids.contains(&(l + 1)), "layer {l} has an n-gram table but {} is not in ple_layer_ids {ple_ids:?}", l + 1);
         sh.sort();
-        ensure!(sh.iter().map(|x| x.0).eq(0..sh.len()), "layer {l}: n-gram shards are not 0..{}", sh.len());
-        tables.push((l, sh.into_iter().map(|x| x.1).collect()));
+        ensure!(sh.iter().map(|x| x.0).eq(0..sh.len()), "layer {l}: n-gram {} are not 0..{}", if per_head { "head tables" } else { "shards" }, sh.len());
+        tables.push((l, sh.into_iter().map(|x| x.1).collect(), per_head));
     }
+    let seed = tc.get("seed").and_then(|x| x.as_u64()).unwrap_or(1234);
+    let ngram_base = g("ngram_vocab_size_base").unwrap_or(20_000_000) as u64;
+    let vocab_n = need("vocab_size")? as u64;
 
     // stream plan
     let embed_stream = nl;
@@ -189,22 +304,53 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     let mixer_stream = nl + 2;
     let mut next = nl + 3;
     let mut ple_meta: Vec<Ple> = vec![];
-    for (l, sh) in &tables {
+    for (l, sh, per_head) in &tables {
         let infos: Vec<&TensorInfo> = sh.iter().map(|n| ck.get(n)).collect::<Result<_>>()?;
-        let dim = infos[0].shape[1];
-        let shard_rows = infos[0].shape[0];
-        for (k, t) in infos.iter().enumerate() {
-            ensure!(t.shape.len() == 2 && t.shape[1] == dim, "{}: shape {:?}", t.name, t.shape);
-            ensure!(t.shape[0] == shard_rows || k + 1 == infos.len(), "{}: shard of {} rows, the first has {shard_rows}", t.name, t.shape[0]);
+        let shapes: Vec<Vec<usize>> = infos.iter().map(|t| mx.shape(t)).collect::<Result<_>>()?;
+        let dim = shapes[0][1];
+        for (t, s) in infos.iter().zip(&shapes) {
+            ensure!(s.len() == 2 && s[1] == dim, "{}: shape {:?}", t.name, s);
         }
-        let rows: usize = infos.iter().map(|t| t.shape[0]).sum();
-        let block_rows = 256usize.max(shard_rows.div_ceil(60000)).min(shard_rows);
-        let p = format!("{prefix}layers.{l}.ple.ple_embedding.");
-        let iv = |n: &str| ck.get(&format!("{p}{n}")).and_then(|t| ck.i64s(t));
-        let (mult, sizes, offs) = (iv("layer_multipliers")?, iv("ngram_heads_vocab_sizes")?, iv("ngram_heads_offsets")?);
         let ngram = g("ngram_size").unwrap_or(3);
         let hpn = g("heads_per_ngram").unwrap_or(8);
-        ensure!(mult.len() == ngram && sizes.len() == (ngram - 1) * hpn && offs.len() == sizes.len(), "layer {l}: n-gram buffers do not match ngram_size {ngram} / heads_per_ngram {hpn}");
+        let nheads = (ngram - 1) * hpn;
+        // the hash constants, rebuilt from the config like HF / mlx-lm do; a checkpoint's own int64 buffers must match
+        let pidx = ple_order.iter().position(|&x| x == l + 1).context("PLE layer not in ple_layer_ids")? as u64;
+        let (c_mult, c_sizes, c_offs) = ngram_constants(vocab_n, ngram, nheads, pidx, seed, ngram_base);
+        let p = format!("{prefix}layers.{l}.ple.ple_embedding.");
+        let mut rebuilt = vec![];
+        let mut take = |n: &str, want: &Vec<i64>| -> Result<Vec<i64>> {
+            let name = format!("{p}{n}");
+            if !ck.tensors.contains_key(&name) {
+                rebuilt.push(n.to_string());
+                return Ok(want.clone());
+            }
+            let v = ck.i64s(ck.get(&name)?)?;
+            ensure!(v == *want, "{name}: the n-gram hash constants rebuilt from the config do not match the checkpoint ({want:?} vs {v:?}); check `seed` ({seed}) and the hash parameters");
+            Ok(v)
+        };
+        let (mult, sizes, src_offs) = (take("layer_multipliers", &c_mult)?, take("ngram_heads_vocab_sizes", &c_sizes)?, take("ngram_heads_offsets", &c_offs)?);
+        if !rebuilt.is_empty() {
+            log(&format!("layer {l}: n-gram hash constants {} not in the checkpoint: rebuilt from the config (seed {seed}, ple index {pidx})", rebuilt.join(", ")));
+        }
+        ensure!(mult.len() == ngram && sizes.len() == nheads && src_offs.len() == nheads, "layer {l}: n-gram buffers do not match ngram_size {ngram} / heads_per_ngram {hpn}");
+        let (rows, shard_rows, offs) = if *per_head {
+            // mlx-lm: head k's table is the HF table's rows [offsets[k], offsets[k] + sizes[k]). Head k goes to stream
+            // k and its offset becomes k*S (S = the largest head), so an id's stream is id / S, exactly as for shards.
+            ensure!(shapes.len() == nheads, "layer {l}: {} per-head n-gram tables, expected {nheads}", shapes.len());
+            for (k, (t, s)) in infos.iter().zip(&shapes).enumerate() {
+                ensure!(s[0] as i64 == sizes[k], "{}: {} rows, head {k} has vocab size {}", t.name, s[0], sizes[k]);
+            }
+            let big = shapes.iter().map(|s| s[0]).max().unwrap();
+            (big * nheads, big, (0..nheads).map(|k| (k * big) as i64).collect::<Vec<i64>>())
+        } else {
+            let shard_rows = shapes[0][0];
+            for (k, (t, s)) in infos.iter().zip(&shapes).enumerate() {
+                ensure!(s[0] == shard_rows || k + 1 == infos.len(), "{}: shard of {} rows, the first has {shard_rows}", t.name, s[0]);
+            }
+            (shapes.iter().map(|s| s[0]).sum::<usize>(), shard_rows, src_offs.clone())
+        };
+        let block_rows = 256usize.max(shard_rows.div_ceil(60000)).min(shard_rows);
         for (s, o) in sizes.iter().zip(&offs) {
             ensure!(*s > 0 && *o >= 0 && (o + s) as usize <= rows, "layer {l}: n-gram head [{o}, {}) outside the {rows}-row table", o + s);
         }
@@ -251,48 +397,90 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     };
     std::fs::create_dir_all(out)?;
     let mut w = Writer::new(&out.join(cube_vault::DATA))?;
-    let put_mats = |w: &mut Writer, names: &[String], role: Role, layer: Option<usize>, si: usize, tensors: &mut Vec<TensorRef>, lossy: &mut bool| -> Result<()> {
-        let infos: Vec<&TensorInfo> = names.iter().map(|n| ck.get(n)).collect::<Result<_>>()?;
-        *lossy |= infos.iter().any(|t| t.dtype != "BF16");
+    let put_mats = |w: &mut Writer, items: &[Item], role: Role, layer: Option<usize>, si: usize, tensors: &mut Vec<TensorRef>, lossy: &mut bool| -> Result<()> {
+        let infos: Vec<&TensorInfo> = items.iter().map(|it| ck.get(&it.src)).collect::<Result<_>>()?;
+        *lossy |= infos.iter().any(|t| t.dtype != "BF16" && !mx.is_quant(&t.name));
         let blobs: Vec<Vec<u8>> = infos
             .par_iter()
-            .map(|t| {
+            .zip(items.par_iter())
+            .map(|(t, it)| {
+                if mx.is_quant(&t.name) {
+                    let q = mx.qmat(&t.name)?;
+                    let (r0, n) = it.rows.unwrap_or((0, q.rows));
+                    return mx.blob(&q, r0, n);
+                }
                 let (r, c) = t.matrix();
-                encode(&ck.bf16_bits(t, opt.convert)?, r, c, opt.codec)
+                let (r0, n) = it.rows.unwrap_or((0, r));
+                encode(&ck.bf16_bits(t, opt.convert)?[r0 * c..(r0 + n) * c], n, c, opt.codec)
             })
             .collect::<Result<_>>()?;
-        for (k, t) in infos.iter().enumerate() {
-            tensors.push(tref(t, cstore, si, Some(k), None));
+        let mut raw = 0u64;
+        for (k, (t, it)) in infos.iter().zip(items).enumerate() {
+            let q = mx.is_quant(&t.name);
+            let mut tr = tref(t, if q { "mlxa" } else { cstore }, si, Some(k), it.rows.map(|(a, n)| [0, a, a + n]));
+            if it.name != it.src {
+                // a row slice of a fused release tensor under the name the engine reads; alias_of = its source
+                tr.name = it.name.clone();
+                tr.alias_of = Some(it.src.clone());
+            }
+            tensors.push(tr);
+            let sh = mx.shape(t)?;
+            raw += 2 * (it.rows.map_or(sh[0], |x| x.1) * sh[1..].iter().product::<usize>()) as u64;
         }
-        let raw = infos.iter().map(|t| 2 * t.numel() as u64).sum();
         w.put(&blobs, raw, role, layer, None)
     };
+    let hc_n = need("hc_count")?;
+    let hc_rank = need("hc_lowrank")?;
+    let mut merged = 0usize;
     for l in 0..nl {
         let mut mats: Vec<String> = per[l].iter().filter(|x| matches!(x.1, Kind::Mat)).map(|x| x.0.clone()).collect();
         mats.sort();
-        put_mats(&mut w, &mats, Role::Layer, Some(l), l, &mut tensors, &mut lossy)?;
+        let mut items: Vec<Item> = vec![];
+        for n in mats {
+            if let Some(h) = n.strip_suffix(".input_mix_weight_down.weight") {
+                let inj = format!("{h}.block_inject_weight.weight");
+                if !ck.tensors.contains_key(&inj) {
+                    // mlx-lm: the block inject is the last hc_count rows of the mix down (GatedResidual)
+                    let r = mx.shape(ck.get(&n)?)?[0];
+                    ensure!(r == hc_rank + hc_n, "{n}: {r} rows and no block_inject_weight (expected {hc_rank} mix + {hc_n} inject rows, as mlx-lm merges them)");
+                    items.push(Item { src: n.clone(), name: n.clone(), rows: Some((0, hc_rank)) });
+                    items.push(Item { src: n.clone(), name: inj, rows: Some((hc_rank, hc_n)) });
+                    merged += 1;
+                    continue;
+                }
+            }
+            items.push(Item { src: n.clone(), name: n, rows: None });
+        }
+        put_mats(&mut w, &items, Role::Layer, Some(l), l, &mut tensors, &mut lossy)?;
         log(&format!("stream {}/{total}", l + 1));
     }
-    put_mats(&mut w, &[embed_name.clone()], Role::Embed, None, embed_stream, &mut tensors, &mut lossy)?;
-    put_mats(&mut w, &[head_name.clone()], Role::LmHead, None, head_stream, &mut tensors, &mut lossy)?;
-    put_mats(&mut w, &mixer, Role::Extra, None, mixer_stream, &mut tensors, &mut lossy)?;
+    if merged > 0 {
+        log(&format!("{merged} hyper-connection mix-down matrices hold the block inject (mlx-lm): split into {hc_rank} mix + {hc_n} inject rows"));
+    }
+    put_mats(&mut w, &whole(&[embed_name.clone()]), Role::Embed, None, embed_stream, &mut tensors, &mut lossy)?;
+    put_mats(&mut w, &whole(&[head_name.clone()]), Role::LmHead, None, head_stream, &mut tensors, &mut lossy)?;
+    put_mats(&mut w, &whole(&mixer), Role::Extra, None, mixer_stream, &mut tensors, &mut lossy)?;
     log(&format!("stream {}/{total}", nl + 3));
-    for (p, (l, sh)) in ple_meta.iter().zip(&tables) {
+    for (p, (l, sh, _)) in ple_meta.iter().zip(&tables) {
         for (k, n) in sh.iter().enumerate() {
             let t = ck.get(n)?;
-            ensure!(t.dtype == "BF16", "{n} is {}: the n-gram table must be BF16", t.dtype);
-            let rows = t.shape[0];
+            let qm = if mx.is_quant(n) { Some(mx.qmat(n)?) } else { None };
+            ensure!(qm.is_some() || t.dtype == "BF16", "{n} is {}: the n-gram table must be BF16 (or MLX-quantized)", t.dtype);
+            let rows = mx.shape(t)?[0];
             let nb = rows.div_ceil(p.block_rows);
             let blobs: Vec<Vec<u8>> = (0..nb)
                 .into_par_iter()
                 .map(|b| {
                     let r0 = b * p.block_rows;
                     let r = p.block_rows.min(rows - r0);
-                    huff4::compress(&ck.bf16_range(t, r0 * p.dim, r * p.dim)?, r, p.dim)
+                    match &qm {
+                        Some(q) => mx.blob(q, r0, r),
+                        None => huff4::compress(&ck.bf16_range(t, r0 * p.dim, r * p.dim)?, r, p.dim),
+                    }
                 })
                 .collect::<Result<_>>()?;
             tensors.push(tref(t, "table", p.table_stream0 + k, None, None));
-            w.put(&blobs, 2 * t.numel() as u64, Role::Extra, Some(*l), None)?;
+            w.put(&blobs, 2 * (rows * p.dim) as u64, Role::Extra, Some(*l), None)?;
             log(&format!("stream {}/{total} (n-gram table of layer {l}, shard {}/{})", p.table_stream0 + k + 1, k + 1, sh.len()));
         }
     }
@@ -304,6 +492,15 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
                 let mut raw = 0u64;
                 for (n, code) in ex {
                     let t = ck.get(n)?;
+                    if *code >= SW {
+                        // MLX switch_mlp: expert e's rows of the stacked [E, rows, cols] tensor, as released
+                        let (e, wk) = ((code - SW) / 3, (code - SW) % 3);
+                        let q = mx.qmat(n)?;
+                        let r = if wk == 2 { hid } else { inter };
+                        raw += 2 * (r * q.cols) as u64;
+                        blobs.push(mx.blob(&q, e * r, r)?);
+                        continue;
+                    }
                     let (bits, r, c) = if *code == usize::MAX {
                         let (r, c) = t.matrix();
                         (ck.bf16_bits(t, opt.convert)?, r, c)
@@ -327,6 +524,11 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
             let si = expert_stream0 + l * ne + e;
             for (k, (n, code)) in ex.iter().enumerate() {
                 let t = ck.get(n)?;
+                if *code >= SW {
+                    let r = if (code - SW) % 3 == 2 { hid } else { inter };
+                    tensors.push(tref(t, "mlxa", si, Some(k), Some([e, 0, r])));
+                    continue;
+                }
                 lossy |= t.dtype != "BF16";
                 let part = (*code != usize::MAX).then(|| match code % 3 {
                     0 => [e, 0, inter],
@@ -370,9 +572,15 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     // every text tensor is accounted for
     let placed: HashSet<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
     for n in ck.tensors.keys() {
-        if !(n.starts_with("mtp.") || n.contains("visual.")) {
+        if !skip_src(n) && !mx.is_side(n) {
             ensure!(placed.contains(n.as_str()), "tensor {n} was not packed");
         }
+    }
+    if is_mlx {
+        log("MLX affine release: quantized matrices kept exactly as released (MLXA), the rest lossless");
+    }
+    if mlxlm {
+        log("mlx-lm layout: RMSNorm weights are stored folded (1 + w); the engine scales by them as stored");
     }
 
     let moe = Moe {
@@ -386,8 +594,8 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     let q = Qwen4 {
         prefix: prefix.clone(),
         layer_kinds: kinds,
-        hc: need("hc_count")?,
-        hc_rank: need("hc_lowrank")?,
+        hc: hc_n,
+        hc_rank,
         lin_key_heads: need("linear_num_key_heads")?,
         lin_value_heads: need("linear_num_value_heads")?,
         lin_key_dim: need("linear_key_head_dim")?,
@@ -404,6 +612,7 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         resident_len: resident.len(),
         gate_act: Some(gate_act),
         ngram_eos,
+        norm_folded: mlxlm,
     };
     ensure!(g("indexer_kv_heads").unwrap_or(1) == 1, "the QSA indexer must have one key head");
     let meta = ModelMeta {
@@ -438,4 +647,36 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     let m = Manifest { flags: 0, meta, streams: sinfo, resident, rope_inv: vec![], files: copy_files(model), data: None };
     m.write(&out.join(MANIFEST))?;
     Ok(Report { streams: total, raw, stored, lossy, arch: Arch::Qwen4Moe })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the tiny fixture's int64 buffers, written by transformers (tools/qwen4/fixture)
+    #[test]
+    fn ngram_constants_match_transformers() {
+        let (m, s, o) = ngram_constants(512, 3, 4, 0, 1234, 997);
+        assert_eq!(m, vec![4295158889763781, 17440218147737327, 1270917961434445]);
+        assert_eq!(s, vec![997, 1009, 1013, 1019]);
+        assert_eq!(o, vec![0, 997, 2006, 3019]);
+    }
+
+    /// Qwen4-35B-A3B (unsloth MLX release): the 16 per-head n-gram tables' row counts
+    #[test]
+    fn ngram_head_sizes_35b() {
+        let (_, s, _) = ngram_constants(248320, 3, 16, 0, 1234, 10_000_000);
+        let rows = [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339];
+        assert_eq!(s, rows.to_vec());
+    }
+
+    /// Qwen4-35B-A3B: the int64 buffers unsloth's current MLX release ships (mlx-vlm layout, read from the hub
+    /// 2026-12-12); its config has no `seed`, so 1234
+    #[test]
+    fn ngram_constants_35b_release() {
+        let (m, _, o) = ngram_constants(248320, 3, 16, 0, 1234, 10_000_000);
+        assert_eq!(m, vec![23703573157769, 20109073645365, 8052911324071]);
+        assert_eq!(o[..4], [0, 10000019, 20000098, 30000201]);
+        assert_eq!(o[15], 150002747);
+    }
 }

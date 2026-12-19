@@ -11,6 +11,7 @@ pub mod hash;
 pub mod huff4;
 pub mod legacy;
 pub mod meta;
+pub mod mlxa;
 pub mod mxf;
 pub mod quant;
 pub mod rans4;
@@ -280,6 +281,25 @@ impl Vault {
         Ok(buf)
     }
 
+    /// A second handle on the data file that bypasses the OS file cache (Windows FILE_FLAG_NO_BUFFERING, Linux O_DIRECT):
+    /// stream reads go from the drive straight into the caller's buffer, which must be 4096-aligned.
+    pub fn direct(&self) -> Result<Direct> {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.custom_flags(0x2000_0000);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(0o40000);
+        }
+        let f = o.open(&self.data_path).with_context(|| format!("cannot open {} unbuffered", self.data_path.display()))?;
+        Ok(Direct { f })
+    }
+
     /// Read a stream and check its hash.
     pub fn read_stream_checked(&self, i: usize) -> Result<Vec<u8>> {
         let buf = self.read_stream(i)?;
@@ -323,4 +343,22 @@ fn read_exact_at(f: &File, mut off: u64, mut buf: &mut [u8]) -> std::io::Result<
         buf = &mut buf[n..];
     }
     Ok(())
+}
+
+/// Unbuffered reader of a vault's data file (`Vault::direct`).
+pub struct Direct {
+    f: File,
+}
+impl Direct {
+    /// Stream `i` of `v` (its padded size) into `dst`: drive -> buffer, no OS cache. Needs a 4096-aligned `dst` at least
+    /// that long and a 4096-aligned stream; returns false (nothing read) otherwise.
+    pub fn read_stream_into(&self, v: &Vault, i: usize, dst: &mut [u8]) -> Result<bool> {
+        let e = v.stream(i);
+        let n = e.padded as usize;
+        if e.off % 4096 != 0 || n % 4096 != 0 || dst.len() < n || (dst.as_ptr() as usize) % 4096 != 0 {
+            return Ok(false);
+        }
+        read_exact_at(&self.f, e.off, &mut dst[..n]).with_context(|| format!("vault.bin unbuffered read failed at {}", e.off))?;
+        Ok(true)
+    }
 }

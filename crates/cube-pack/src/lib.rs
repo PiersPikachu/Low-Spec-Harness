@@ -5,6 +5,7 @@
 //! again and compared with the source before it is written.
 
 pub mod graph;
+pub mod mlx;
 pub mod qwen4;
 pub mod safetensors;
 
@@ -848,7 +849,9 @@ pub fn verify_against_source_with(vault: &cube_vault::Vault, model: &Path, log: 
 
 fn check_one(vault: &cube_vault::Vault, m: &ModelMeta, ck: &Checkpoint, t: &TensorRef, buf: Option<&[u8]>, bad: &std::sync::atomic::AtomicUsize) -> Result<()> {
     {
-        let src = ck.get(&t.name)?;
+        // a row slice of a fused release tensor (mlx-lm's merged mix down + block inject) names its source in alias_of
+        let src_name = if t.store != "alias" { t.alias_of.as_deref().unwrap_or(&t.name) } else { &t.name };
+        let src = ck.get(src_name)?;
         let ok = match t.store.as_str() {
             "resident" => {
                 let (o, n) = t.resident.context("resident offset")?;
@@ -869,6 +872,36 @@ fn check_one(vault: &cube_vault::Vault, m: &ModelMeta, ck: &Checkpoint, t: &Tens
                     false
                 }
             }
+            "mlxa" => {
+                // MLX affine (as released): codes, scales and biases byte for byte
+                let mx = crate::mlx::Mlx::new(ck);
+                let q = mx.qmat(src_name)?;
+                let subs = stream::sub_blobs(buf.context("stream")?)?;
+                let m = cube_vault::mlxa::MlxA::parse(subs[t.sub.context("sub")?])?;
+                let (r0, n) = match t.part {
+                    Some([e, a, b]) => (e * mx.shape(src)?[1] + a, b - a),
+                    None => (0, q.rows),
+                };
+                let (c, s, z) = mx.parts(&q, r0, n)?;
+                m.bits == q.bits && m.gs == q.gs && m.cols == q.cols && m.rows == n && m.parts() == (c, s, z)
+            }
+            "table" if cube_vault::mlxa::is_mlxa(stream::sub_blobs(buf.context("stream")?)?[0]) => {
+                // MLX n-gram table shard: its blocks' bytes in order = the release's
+                let mx = crate::mlx::Mlx::new(ck);
+                let q = mx.qmat(&t.name)?;
+                let (mut c, mut s, mut z) = (Vec::new(), Vec::new(), Vec::new());
+                let mut rows = 0;
+                for b in stream::sub_blobs(buf.context("stream")?)? {
+                    let m = cube_vault::mlxa::MlxA::parse(b)?;
+                    let (a, bb, cc) = m.parts();
+                    c.extend_from_slice(a);
+                    s.extend_from_slice(bb);
+                    z.extend_from_slice(cc);
+                    rows += m.rows;
+                }
+                let (wc, ws, wz) = mx.parts(&q, 0, q.rows)?;
+                rows == q.rows && c == wc && s == ws && z == wz
+            }
             "table" => {
                 // Qwen4 n-gram table shard: its blocks in order
                 let mut dec = Vec::with_capacity(src.numel());
@@ -882,10 +915,10 @@ fn check_one(vault: &cube_vault::Vault, m: &ModelMeta, ck: &Checkpoint, t: &Tens
                 let subs = stream::sub_blobs(buf.context("stream")?)?;
                 let blob = subs[tr.sub.context("sub")?];
                 let want = match t.part {
-                    // rows r0..r1 of [e] of a 3-D source tensor
+                    // rows r0..r1 of [e] of a 3-D source tensor, or of a 2-D one (e = 0)
                     Some([e, r0, r1]) => {
-                        let cols = src.shape[2];
-                        ck.bf16_range(src, (e * src.shape[1] + r0) * cols, (r1 - r0) * cols)?
+                        let (per_e, cols) = if src.shape.len() == 3 { (src.shape[1], src.shape[2]) } else { (src.shape[0], src.shape[1]) };
+                        ck.bf16_range(src, (e * per_e + r0) * cols, (r1 - r0) * cols)?
                     }
                     None => ck.bf16_bits(src, true)?,
                 };

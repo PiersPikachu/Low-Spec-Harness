@@ -36,10 +36,21 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn open(dir: &Path) -> Result<Checkpoint> {
-        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).context("config.json missing")?)?;
+        // `cube download` marks a folder complete only once every file is in and hash-checked
+        if let Ok(t) = std::fs::read_to_string(dir.join(".cube_download.json")) {
+            if let Ok(st) = serde_json::from_str::<serde_json::Value>(&t) {
+                ensure!(
+                    st["complete"] != serde_json::Value::Bool(false),
+                    "{}: its download is not finished (stopped in {}) - run the download again; it continues where it stopped",
+                    dir.display(),
+                    st["partial"].as_object().filter(|m| !m.is_empty()).map_or("between files".to_string(), |m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                );
+            }
+        }
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).context("config.json missing")?).with_context(|| format!("{}: not valid JSON", dir.join("config.json").display()))?;
         let idx = dir.join("model.safetensors.index.json");
         let mut names: Vec<String> = if idx.exists() {
-            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx)?)?;
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx)?).with_context(|| format!("{}: not valid JSON", idx.display()))?;
             let mut s: Vec<String> = v["weight_map"].as_object().context("weight_map")?.values().filter_map(|x| x.as_str().map(String::from)).collect();
             s.sort();
             s.dedup();

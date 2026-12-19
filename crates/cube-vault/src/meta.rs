@@ -163,6 +163,11 @@ pub struct Qwen4 {
     /// None in vaults packed before it was recorded: read the vault's config.json
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ngram_eos: Option<i64>,
+    /// the `(1 + w)` RMSNorm weights (hc_norm, q/k_norm, indexer q/k_layernorm, PLE norm_key/norm_query/norm_conv) are
+    /// stored folded as `1 + w`, as mlx-lm saves its own Qwen4 port: the engine scales by the stored value. false (and
+    /// absent in older vaults): stored as `w`, like the bf16 release
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub norm_folded: bool,
 }
 
 /// One n-gram embedding (PLE) layer. Its table (`rows` x `dim`, bf16) is split over `table_streams` streams from
