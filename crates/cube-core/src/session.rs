@@ -44,6 +44,11 @@ pub struct Session {
     pub pool: rayon::ThreadPool,
     /// speculative decoding: the draft model (Config 'draft') and the last reply's draft statistics
     pub spec: Spec,
+    /// the model's generation_config.json "do_sample" (greedy auto follows it when the model does not reason)
+    pub gen_sample: Option<bool>,
+    /// this conversation's memory: the harness's summary of its messages that no longer fit the context (set by the
+    /// window per reply; a reply that summarises more sends Event::Act {"ev": "memory"})
+    pub memory: Option<String>,
 }
 
 #[derive(Default)]
@@ -64,6 +69,12 @@ pub struct Spec {
     pub pcache: Option<PromptCache>,
     /// what the prompt cache did in the last round
     pub pcache_note: Option<String>,
+    /// this conversation's ledger folder (Config kv_ledger; set by the window per reply): its KV cache on disk
+    pub ledger: Option<PathBuf>,
+    /// what the ledger did in the last round
+    pub ledger_note: Option<String>,
+    /// a long prompt from scratch is read by the GPU layer-major rebuild where the engine has one (Config fast_reload)
+    pub fast_reload: bool,
 }
 
 /// A prompt prefix that every conversation shares (system prompt + tool descriptions) and the file its KV cache is saved
@@ -154,6 +165,21 @@ impl Session {
         let tok = Tok::from_vault(&vault).with_context(|| format!("no tokenizer in {} (repack, or copy the model's tokenizer files into the vault folder)", vp.display()))?;
         let m = vault.meta().clone();
         crate::template::check_vocab(&tok, m.vocab, &vp)?;
+        let gen_sample = vault.file("generation_config.json").and_then(|b| serde_json::from_slice::<J>(&b).ok()).and_then(|g| g["do_sample"].as_bool());
+        // Config keel 'auto': decided here from the model, the context and the GPU; the rest of open sees a concrete spec
+        let mut cfg_eff = cfg.clone();
+        let mut keel_note = None;
+        if cfg.str("keel").trim().eq_ignore_ascii_case("auto") {
+            let ctx = cfg.i64("ctx").max(64) as usize;
+            let gpu = cfg.str("mode") != "cpu" && cube_gpu::gpu().is_some();
+            let (spec, why) = keel_auto(m.arch, ctx, gpu);
+            cfg_eff.set("keel", json!(spec.clone().unwrap_or_else(|| "off".into())));
+            keel_note = Some(match spec {
+                Some(sp) => format!("KEEL auto: {sp} ({why})"),
+                None => format!("KEEL auto: off ({why})"),
+            });
+        }
+        let cfg = &cfg_eff;
         let eos: Vec<u32> = m.eos.iter().filter(|&&e| e >= 0).map(|&e| e as u32).collect();
         let mut o = Options { ctx: cfg.i64("ctx").max(64) as usize, kv16: cfg.bool("kv16"), route_probe: cfg.bool("route_probe"), expert_read_threads: cfg.i64("expert_read_threads").max(0) as usize, no_expert_overlap: cfg.bool("no_expert_overlap"), ..Default::default() };
         let ram = crate::hw::ram_mb();
@@ -221,7 +247,42 @@ impl Session {
                 Err(e) => hot_note = Some(format!("NVMe expert file not used: {e:#}")),
             }
         }
-        let (eng, mut how) = pool.install(|| open_backend(vault, o, cfg, how))?;
+        let keel = keel_spec(cfg)?;
+        let (mut eng, mut how) = pool.install(|| open_backend(vault, o, cfg, how))?;
+        // KEEL (Config keel): set on the empty engine; with a KV device, decode attention reads the codes there
+        let has_dev = eng.kvdev(&["STATS"]).map_or(false, |r| r.starts_with("V "));
+        if let Some(n) = &keel_note {
+            how = format!("{how}; {n}");
+        }
+        let mut keel_failed = false;
+        match &keel {
+            Some(spec) => match eng.keel(&["SET", spec]) {
+                Some(r) if r.starts_with("OK") => {
+                    how = format!("{how}; KEEL KV codec {spec} ({})", r[2..].trim());
+                    if has_dev && eng.kvdev(&["KEEL"]).map_or(false, |r| r.starts_with("OK")) {
+                        how = format!("{how}, decode attention from the codes on the GPU");
+                    }
+                }
+                Some(r) => {
+                    keel_failed = true;
+                    how = format!("{how}; KEEL {spec} not applied: {}", r.trim_start_matches("ERR ").trim())
+                }
+                None => {
+                    keel_failed = true;
+                    how = format!("{how}; KEEL {spec} not applied: this engine has no KV codec (GPU-resident dense, Qwen4-MoE and architecture-file models)")
+                }
+            },
+            None if has_dev => {
+                if eng.kvdev(&["F16"]).map_or(false, |r| r.starts_with("OK")) {
+                    how = format!("{how}; decode attention on the GPU (fp16 rows)");
+                }
+            }
+            None => {}
+        }
+        // a KV device attached for a KEEL that the engine refused: it still serves decode attention from fp16 rows
+        if keel_failed && has_dev && eng.kvdev(&["F16"]).map_or(false, |r| r.starts_with("OK")) {
+            how = format!("{how}; decode attention on the GPU (fp16 rows)");
+        }
         if let Some(n) = hot_note {
             how = format!("{how}; {n}");
         }
@@ -252,7 +313,39 @@ impl Session {
             stop: Arc::new(AtomicBool::new(false)),
             pool,
             spec: Spec { draft, k, draft_dir, ..Default::default() },
+            gen_sample,
+            memory: None,
         })
+        .map(|mut s: Session| {
+            cube_engine::model::REBUILD_HOOK.set(session_rebuild_hook).ok();
+            if cfg.get("kv_ledger").as_bool().unwrap_or(true) {
+                s.eng.ledger_keep_codes();
+            }
+            s
+        })
+    }
+
+    /// Does the model reason before answering in this reply? gpt-oss always; a thinking template with 'think' on;
+    /// a template that opens the reasoning itself.
+    pub fn reasons(&self, cfg: &Config, open_think: bool) -> bool {
+        let tpl = self.tok.chat_template.as_deref().unwrap_or("");
+        open_think || self.harmony() || (cfg.bool("think") && (tpl.contains("enable_thinking") || tpl.contains("<think>")))
+    }
+
+    /// Config greedy: on / off, or auto. Auto (the reason is returned for the stats line): greedy when the temperature
+    /// is 0; sampled while the model reasons (the Qwen3 / Hermes cards: greedy reasoning can loop; gpt-oss: temperature
+    /// 1); otherwise the model's own generation_config.json do_sample; sampled when it says nothing.
+    pub fn greedy_now(&self, cfg: &Config, open_think: bool) -> (bool, Option<&'static str>) {
+        match greedy_setting(cfg) {
+            Some(g) => (g, None),
+            None if cfg.f64("temp") <= 0.0 => (true, Some("auto: temperature 0")),
+            None if self.reasons(cfg, open_think) => (false, Some("auto: the model reasons")),
+            None => match self.gen_sample {
+                Some(false) => (true, Some("auto: the model's generation_config")),
+                Some(true) => (false, Some("auto: the model's generation_config")),
+                None => (false, Some("auto: no greedy hint from the model")),
+            },
+        }
     }
 
     /// True for models that call tools in the harmony format (gpt-oss).
@@ -327,11 +420,97 @@ impl Session {
         pool.install(|| gen_with(eng, sp, fed, stop, eos, ids, max_new, temp, topp, topk, seed, on_tok))
     }
 
+    /// The artifact that keeps this conversation's trimmed messages word for word.
+    fn memory_name(&self, history: &[J]) -> String {
+        // the conversation's id when the window gave one (stable when earlier messages move into the memory)
+        if let Some(id) = self.spec.ledger.as_ref().and_then(|d| d.file_name()).map(|f| f.to_string_lossy().into_owned()) {
+            return format!("memory-{}", sha1_hex8(&id));
+        }
+        let first = history.iter().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).filter(|s| !s.is_empty()).unwrap_or("chat");
+        format!("memory-{}", sha1_hex8(first))
+    }
+
+    /// The conversation no longer fits: pick the oldest messages after the system prompt, up to `batch` tokens (and at
+    /// most half the context) and at least enough to fit again, and have the model fold them into the memory. The
+    /// summary prompt is the conversation as it already sits in the KV cache (system + the messages up to some point)
+    /// plus one instruction, so only the instruction and the summary are computed. Returns (messages summarised, memory).
+    #[allow(clippy::too_many_arguments)]
+    fn summarise_batch(&mut self, msgs: &[J], s0: usize, last_user: usize, schemas: &[J], ctx: usize, max_new: usize, batch: usize, had_memory: bool, cfg: &Config, on: &mut (dyn FnMut(Event) + Send)) -> Result<Option<(usize, String)>> {
+        let mem_tokens = (cfg.i64("memory_tokens").max(128) as usize).min(ctx / 4);
+        let total = self.ids(msgs, schemas)?.len();
+        let target = batch.min(ctx / 2).max(1);
+        let mut d = 0usize;
+        let mut removed = 0usize;
+        // the batch must itself fit in one summary prompt (with the instruction and the summary): a longer overflow is
+        // folded in batch after batch (the caller repeats)
+        let instruction = |d: usize, removed: usize, quote: &str| -> String {
+            format!(
+                "[Harness] This conversation has grown past the model's context. The {d} oldest message(s) after the system prompt (about {removed} tokens, ending with: \"{quote}\") are about to leave your context. Write the conversation memory: {}one summary that keeps every fact, decision, name, number, file or artifact name, code identifier, preference of the user and open task from {}, in order, and drops small talk. Plain text, at most {} words. Reply with the memory only.",
+                if had_memory { "merge the existing conversation memory (in the system prompt) and those messages into " } else { "" },
+                if had_memory { "both" } else { "those messages" },
+                mem_tokens * 3 / 5
+            )
+        };
+        let instr_room = self.ids(&[json!({"role": "user", "content": instruction(9999, 999999, &"x".repeat(90))})], schemas)?.len() + 16;
+        while s0 + d < last_user {
+            let head = self.ids(&msgs[..s0 + d + 1], schemas)?.len();
+            if d > 0 && head + instr_room + mem_tokens > ctx {
+                break;
+            }
+            d += 1;
+            let mut trial = msgs[..s0].to_vec();
+            trial.extend_from_slice(&msgs[s0 + d..]);
+            let len = self.ids(&trial, schemas)?.len();
+            removed = total.saturating_sub(len);
+            // room for the memory block: the summary (re-tokenized, it can run a little longer) and its heading
+            if removed >= target && len + mem_tokens * 5 / 4 + 128 + max_new <= ctx {
+                break;
+            }
+        }
+        let _ = instr_room;
+        if d == 0 {
+            return Ok(None);
+        }
+        let last = msgs[s0 + d - 1]["content"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        let quote: String = last.chars().take(90).collect();
+        let instruction = instruction(d, removed, &quote);
+        // the conversation prefix (cached) + the instruction, shortened from the end until the summary fits
+        let mut k = last_user;
+        let sids = loop {
+            let mut sm = msgs[..k].to_vec();
+            sm.push(json!({"role": "user", "content": instruction}));
+            let ids = self.ids(&sm, schemas)?;
+            if ids.len() + mem_tokens <= ctx {
+                break ids;
+            }
+            if k <= s0 + d {
+                on(Event::Tool(format!("[memory] not summarised: the {d} oldest messages and the instruction do not fit the context with room for a {mem_tokens}-token summary\n")));
+                return Ok(None);
+            }
+            k -= 1;
+        };
+        on(Event::Act(json!({"ev": "memory_start", "dropped": d, "tokens": removed})));
+        on(Event::Tool(format!("[memory] summarising the {d} oldest messages (~{removed} tokens) into the conversation memory ...\n")));
+        let t0 = Instant::now();
+        let (out, _, st) = self.generate(&sids, mem_tokens, 0.0, 1.0, 1, 0, &mut |_| {})?;
+        let text = parse_reply(&self.decode(&out)).answer.trim().to_string();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        on(Event::Tool(format!(
+            "[memory] {} words in {:.1} s (summary prompt {} tokens, {} of them read: the rest came from the KV cache)\n",
+            text.split_whitespace().count(),
+            t0.elapsed().as_secs_f64(),
+            sids.len(),
+            st.prefill_tokens
+        )));
+        Ok(Some((d, text)))
+    }
+
     /// Append trimmed turns verbatim to the artifact memory-<id> and return the note that replaces them.
     fn archive(&self, history: &[J], dropped: &[J], tools: &Tools) -> Option<String> {
         let a = &tools.artifacts;
-        let first = history.iter().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).filter(|s| !s.is_empty()).unwrap_or("chat");
-        let name = format!("memory-{}", sha1_hex8(first));
+        let name = self.memory_name(history);
         let mut lines = Vec::new();
         for m in dropped {
             let mut body = m["content"].as_str().unwrap_or("").to_string();
@@ -356,8 +535,9 @@ impl Session {
     pub fn reply(&mut self, p: &Paths, history: &[J], system: &str, tools: &Tools, enabled: &[String], max_tool_rounds: usize, on: &mut (dyn FnMut(Event) + Send), should_stop: &(dyn Fn() -> bool + Sync)) -> Result<(Vec<J>, String)> {
         let cfg = self.cfg.clone();
         self.eng.abort_flag().store(false, Ordering::SeqCst);
-        let schemas = tools.schemas(enabled);
-        let acts = tools.actions(enabled);
+        let mut schemas = tools.schemas(enabled);
+        let mut acts = tools.actions(enabled);
+        let mut nextra = tools.extras().len();
         let mut system = system.to_string();
         if !schemas.is_empty() {
             let auto = crate::skills::tool_skill_text(&p.skills(), &schemas, self.harmony());
@@ -370,6 +550,9 @@ impl Session {
         let mut new_msgs: Vec<J> = Vec::new();
         let mut stats = String::new();
         let (mut rnd, mut budget, mut chunks, mut conts) = (-1i64, max_tool_rounds as i64 + 1, 0usize, 0usize);
+        // Config max_continues: a reply cut by the max-new-tokens limit carries on this many more times (0 = off)
+        let max_cont = cfg.i64("max_continues").max(0) as usize;
+        let mut maxc = 0usize;
         let mut cont: Vec<u32> = Vec::new();
         let mut carry: Option<(String, String)> = None;
         let cap_chars: i64 = { let g = cfg.i64("max_file_growth"); if g > 0 { g } else { 4 * max_new as i64 } };
@@ -377,16 +560,61 @@ impl Session {
         let mut capped = false;
         tools.artifacts.live_keep();
         self.spec.pcache = self.prompt_cache(p, &system, &schemas, &cfg);
+        self.spec.fast_reload = !matches!(cfg.str("fast_reload").as_str(), "off" | "false");
+        // the conversation memory (summaries of earlier 32K-token batches) rides in the system prompt
+        let base_system = system.clone();
+        let mut memory = self.memory.clone().filter(|m| !m.trim().is_empty());
+        let mem_name = self.memory_name(history);
+        if let Some(m) = &memory {
+            system = with_memory(&base_system, m, &mem_name);
+        }
+        let mem_batch = cfg.i64("memory_batch").max(0) as usize;
+        let mut skip = 0usize; // history messages summarised during this reply
+        let hist: Vec<J> = history.iter().filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool"))).cloned().collect();
         while rnd + 1 < budget {
             rnd += 1;
+            // a plugin the model wrote and the user allowed in this reply: offer it from the next round on
+            if tools.extras().len() != nextra {
+                nextra = tools.extras().len();
+                schemas = tools.schemas(enabled);
+                acts = tools.actions(enabled);
+                self.spec.pcache = None;
+            }
             let mut msgs: Vec<J> = if system.is_empty() { Vec::new() } else { vec![json!({"role": "system", "content": system})] };
-            msgs.extend(history.iter().chain(new_msgs.iter()).filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool"))).cloned());
+            msgs.extend(hist[skip..].iter().chain(new_msgs.iter()).filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool"))).cloned());
             let mut msgs = compact_history(&msgs, 1);
             let mut ids: Vec<u32>;
             if self.chat_mode {
                 ids = self.ids(&msgs, &schemas)?;
-                let s0 = usize::from(!system.is_empty());
+                let mut s0 = usize::from(!system.is_empty());
                 let mut last_user = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+                // too long: summarise the oldest batch (up to memory_batch tokens) into the conversation memory
+                let mut passes = 0;
+                while ids.len() + cont.len() + max_new > ctx && mem_batch > 0 && cont.is_empty() && s0 < last_user && passes < 16 {
+                    passes += 1;
+                    match self.summarise_batch(&msgs, s0, last_user, &schemas, ctx, max_new, mem_batch, memory.is_some(), &cfg, on) {
+                        Ok(Some((d, text))) => {
+                            let gone: Vec<J> = msgs[s0..s0 + d].to_vec();
+                            let _ = self.archive(history, &gone, tools);
+                            skip += d;
+                            memory = Some(text.clone());
+                            self.memory = memory.clone();
+                            system = with_memory(&base_system, &text, &mem_name);
+                            on(Event::Act(json!({"ev": "memory", "text": text, "dropped": d})));
+                            msgs = if system.is_empty() { Vec::new() } else { vec![json!({"role": "system", "content": system})] };
+                            msgs.extend(hist[skip..].iter().chain(new_msgs.iter()).cloned());
+                            msgs = compact_history(&msgs, 1);
+                            ids = self.ids(&msgs, &schemas)?;
+                            s0 = usize::from(!system.is_empty());
+                            last_user = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            on(Event::Tool(format!("[memory] not summarised: {e:#}\n")));
+                            break;
+                        }
+                    }
+                }
                 let mut dropped: Vec<J> = Vec::new();
                 while ids.len() + cont.len() + max_new > ctx {
                     if s0 >= last_user {
@@ -400,12 +628,20 @@ impl Session {
                     if let Some(note) = self.archive(history, &dropped, tools) {
                         msgs.insert(s0, json!({"role": "user", "content": note}));
                         ids = self.ids(&msgs, &schemas)?;
+                        last_user += 1;
+                        // the note itself takes room: drop more after it until the prompt fits again
+                        while ids.len() + cont.len() + max_new > ctx && s0 + 1 < last_user {
+                            let m = msgs.remove(s0 + 1);
+                            last_user -= 1;
+                            let _ = self.archive(history, &[m], tools);
+                            ids = self.ids(&msgs, &schemas)?;
+                        }
                     }
                 }
             } else {
                 let text: String = msgs.iter().map(|m| m["content"].as_str().unwrap_or("")).collect();
                 ids = self.tok.tk.encode(text.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
-                let keep = ctx.saturating_sub(max_new + 1);
+                let keep = ctx.saturating_sub(max_new + cont.len() + 1);
                 if ids.len() > keep {
                     ids = ids[ids.len() - keep..].to_vec();
                 }
@@ -413,9 +649,7 @@ impl Session {
             let pre = cont.clone();
             // a template that opens the reasoning itself (Qwen4: the prompt ends in `<think>`): the output starts inside it
             let open_think = self.chat_mode && ends_in_think(&self.tok, &ids);
-            if self.chat_mode {
-                ids.extend_from_slice(&pre);
-            }
+            ids.extend_from_slice(&pre);
             let (mut shown_t, mut shown_a) = carry.take().unwrap_or_default();
             let mut last_pc = (Instant::now() - std::time::Duration::from_secs(10), -1i64);
             let mut cut_at: Option<usize> = None;
@@ -430,7 +664,8 @@ impl Session {
                 J::String(s) if !s.trim().is_empty() => s.trim().parse().unwrap_or(1),
                 _ => (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() % (1u128 << 62)) as u64,
             };
-            let (temp, topp, topk) = if cfg.bool("greedy") { (0.0f32, 1.0f32, 1i32) } else { (cfg.f64("temp") as f32, cfg.f64("top_p") as f32, cfg.i64("top_k") as i32) };
+            let (greedy, greedy_why) = self.greedy_now(&cfg, open_think);
+            let (temp, topp, topk) = if greedy { (0.0f32, 1.0f32, 1i32) } else { (cfg.f64("temp") as f32, cfg.f64("top_p") as f32, cfg.i64("top_k") as i32) };
             on(Event::Act(json!({"ev": "prompt", "tokens": ids.len()})));
             let t0 = Instant::now();
             let stop = self.stop.clone();
@@ -527,6 +762,19 @@ impl Session {
                 on(Event::Act(json!({"ev": "round", "n": rnd + 2})));
                 continue;
             }
+            // the token limit: carry on from where it stopped (the engine keeps those tokens, so nothing is read again);
+            // a cut inside a tool call goes to the file-chunk handling below instead
+            if end == End::Max && maxc < max_cont && cut_at.is_none() && !cut_ui && !should_stop() {
+                let raw = self.decode(&out_all);
+                if !(has_tools && partial_call(&raw).is_some()) {
+                    cont = out_all;
+                    maxc += 1;
+                    budget += 1;
+                    carry = Some((shown_t, shown_a));
+                    on(Event::Act(json!({"ev": "round", "n": rnd + 2, "continue": maxc})));
+                    continue;
+                }
+            }
             let raw = self.decode(&out_all);
             let raw = if open_think { format!("<think>{raw}") } else { raw };
             let r = parse_reply(&raw);
@@ -562,8 +810,20 @@ impl Session {
                 st.prefill_tokens,
                 st.prefill_ms / 1e3
             );
+            if let Some(w) = greedy_why {
+                stats += &format!(", {} ({w})", if greedy { "greedy" } else { "sampled" });
+            }
+            if maxc > 0 {
+                stats += &format!(", continued {maxc} time{} past the {max_new}-token limit", if maxc == 1 { "" } else { "s" });
+            }
             if let Some(n) = &self.spec.pcache_note {
                 stats += &format!(", {n}");
+            }
+            if let Some(n) = &self.spec.ledger_note {
+                stats += &format!(", {n}");
+                if let Some(w) = self.eng.warm_status() {
+                    stats += &format!(", {w}");
+                }
             }
             if let Some(ss) = &self.spec.last {
                 stats += &if self.spec.last_tree {
@@ -673,7 +933,7 @@ impl Session {
                 // only enabled tools run (the Python harness ran any loaded plugin a model named, enabled or not)
                 let mut res = match args.get("_error").and_then(|e| e.as_str()) {
                     Some(e) => format!("error: {e}"),
-                    None if enabled.contains(&name) => tools.run(&name, &args),
+                    None if enabled.iter().any(|e| crate::tools::on(e, &name)) || tools.is_extra(&name) => tools.run(&name, &args),
                     None => format!(
                         "error: no tool named '{name}'. Available tools: {}. Call a tool by its name and put the operation in its arguments (e.g. artifact with action='create').",
                         acts.iter().map(|a| a.0.clone()).collect::<Vec<_>>().join(", ")
@@ -708,6 +968,20 @@ impl Session {
             }
             on(Event::AssistantNext);
         }
+        // this conversation's KV cache to its ledger (32K-token batches; unchanged batches are not rewritten)
+        if let Some(dir) = self.spec.ledger.clone() {
+            let t0 = Instant::now();
+            let fed = self.fed.clone();
+            match self.eng.save_ledger(&dir, &fed) {
+                Ok(r) => {
+                    stats += &format!(", {r} in {:.1} s", t0.elapsed().as_secs_f64());
+                    if let Some(root) = dir.parent() {
+                        prune_ledgers(root, cfg.f64("ledger_mb"), &dir);
+                    }
+                }
+                Err(e) => stats += &format!(", ledger not saved ({e:#})"),
+            }
+        }
         Ok((new_msgs, stats))
     }
 }
@@ -728,6 +1002,101 @@ fn prune_kv_cache(dir: &std::path::Path, cap_mb: f64, keep: &std::path::Path) {
             break;
         }
         if p != keep && std::fs::remove_file(&p).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+/// New prompt tokens from which the GPU rebuild reads the prompt (Config fast_reload).
+pub const FAST_RELOAD_MIN: usize = 512;
+
+/// serve-style rebuild hook for the session (cube-gpu's layer-major rebuild; gpt-oss only)
+fn session_rebuild_hook(e: &mut cube_engine::Engine, toks: &[u32], precise: bool) -> Result<String> {
+    let t0 = Instant::now();
+    let r = cube_gpu::rebuild(e, toks, &cube_gpu::RebuildOpts { prof: false, io_threads: 4, precise, routes: true })?;
+    // the rebuild's own wall time (KEEL coding included), apart from the warm-up after it
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    let warm = warm_after_rebuild(e, &r);
+    Ok(format!("{ms:.0} {} {}{}", e.pos, if precise { "precise" } else { "fast" }, warm.map(|w| format!("|{w}")).unwrap_or_default()))
+}
+
+/// After a GPU rebuild: fill the expert caches from its routing counts (the prompt never went through them). A note,
+/// or None without an expert cache.
+pub fn warm_after_rebuild(e: &mut cube_engine::Engine, r: &cube_gpu::RebuildReport) -> Option<String> {
+    // every token's choices (RebuildOpts::routes): weighted as the cache weighs uses; else the counts over the prompt
+    let ne = e.meta().moe.as_ref().map_or(0, |m| m.experts);
+    let s = if !r.routes.is_empty() && ne > 0 {
+        let per: Vec<Vec<f32>> = r.routes.iter().map(|ids| route_scores(ids, r.tokens, ne)).collect();
+        e.expert_scores_by_layer(&per)?
+    } else {
+        e.expert_scores(&r.counts, r.tokens)?
+    };
+    Some(match e.warm_experts(&s)? {
+        Ok(w) => w,
+        Err(err) => format!("experts not warmed ({err:#})"),
+    })
+}
+
+/// One layer's expert scores from every token's top-k choices (`ids`: tokens x k, token order), weighed as the expert
+/// cache weighs uses: +1 per use, all halved every 32 tokens, so the last tokens of the prompt decide (they are what
+/// decoding continues from). Plus 0.01 x the uses per token over the whole prompt, so experts last used long ago still
+/// rank (by how often) instead of decaying to 0 on a long prompt.
+pub fn route_scores(ids: &[i32], tokens: usize, ne: usize) -> Vec<f32> {
+    let mut s = vec![0f64; ne];
+    let mut all = vec![0f64; ne];
+    let k = if tokens == 0 { 0 } else { ids.len() / tokens };
+    if k == 0 {
+        return vec![0.0; ne];
+    }
+    for (t, row) in ids.chunks(k).enumerate() {
+        // halvings between token t and the end of the prompt
+        let age = (tokens - 1 - t) / 32;
+        let w = if age >= 1000 { 0.0 } else { 0.5f64.powi(age as i32) };
+        for &e in row {
+            if e >= 0 && (e as usize) < ne {
+                s[e as usize] += w;
+                all[e as usize] += 1.0;
+            }
+        }
+    }
+    s.iter().zip(&all).map(|(a, b)| (a + 0.01 * b / tokens as f64) as f32).collect()
+}
+
+/// The system prompt with the conversation memory appended.
+pub fn with_memory(system: &str, memory: &str, artifact: &str) -> String {
+    let block = format!(
+        "## Conversation memory\nEarlier messages of this conversation no longer fit your context; the harness summarised them here (the full text is in the artifact '{artifact}', notes.md, if you need a detail):\n{}",
+        memory.trim()
+    );
+    if system.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n\n{block}", system.trim_end())
+    }
+}
+
+/// The ledger folder of conversation `conv` (Config kv_ledger on; None for no conversation or an engine without one).
+pub fn ledger_dir(p: &Paths, cfg: &Config, conv: &str) -> Option<PathBuf> {
+    let id: String = conv.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (cfg.get("kv_ledger").as_bool().unwrap_or(true) && !id.is_empty()).then(|| p.data.join("kv_ledger").join(id))
+}
+
+/// Keep data/kv_ledger under `cap_mb` (0 = no cap): the conversations used longest ago go first, never `keep`.
+pub fn prune_ledgers(root: &std::path::Path, cap_mb: f64, keep: &std::path::Path) {
+    if cap_mb <= 0.0 {
+        return;
+    }
+    let size = |d: &std::path::Path| -> u64 { std::fs::read_dir(d).map(|r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0) };
+    let mut v: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(root)
+        .map(|r| r.flatten().map(|e| e.path()).filter(|p| p.is_dir()).map(|p| (std::fs::metadata(p.join("ledger.json")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), size(&p), p)).collect())
+        .unwrap_or_default();
+    v.sort();
+    let mut total: u64 = v.iter().map(|x| x.1).sum();
+    for (_, len, d) in v {
+        if total as f64 <= cap_mb * 1e6 {
+            break;
+        }
+        if d != keep && std::fs::remove_dir_all(&d).is_ok() {
             total -= len;
         }
     }
@@ -766,6 +1135,69 @@ fn gen_with(
         }
     } else if !fed.is_empty() {
         reset(eng, draft, fed);
+    }
+    // this conversation's KV cache from its ledger, when it holds more of the prompt than the engine does now
+    sp.ledger_note = None;
+    if let Some(dir) = sp.ledger.clone().filter(|d| d.join("ledger.json").exists() && lcp + 64 < ids.len()) {
+        let t0 = Instant::now();
+        match eng.load_ledger(&dir, ids, lcp) {
+            Ok(r) if r > lcp => {
+                let dr = match draft.as_mut() {
+                    Some(d) => {
+                        d.reset();
+                        let bs = d.batch().max(1);
+                        ids[..r].chunks(bs).try_for_each(|ch| d.forward(ch, 0, false))
+                    }
+                    None => Ok(()),
+                };
+                match dr {
+                    Ok(()) => {
+                        *fed = ids[..r].to_vec();
+                        lcp = r;
+                        let restored = t0.elapsed().as_secs_f64();
+                        // the prompt did not pass through the expert caches: fill them as this conversation left them
+                        let warm = match eng.ledger_warm(&dir) {
+                            Some(Ok(w)) => format!("; {w}"),
+                            Some(Err(e)) => format!("; experts not warmed ({e:#})"),
+                            None => String::new(),
+                        };
+                        sp.ledger_note = Some(format!("ledger: {r} tokens restored in {restored:.1} s{}{warm}", if draft.is_some() { " (the draft read them)" } else { "" }));
+                    }
+                    Err(e) => {
+                        reset(eng, draft, fed);
+                        lcp = 0;
+                        sp.ledger_note = Some(format!("ledger not used (draft: {e:#})"));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                reset(eng, draft, fed);
+                lcp = 0;
+                sp.ledger_note = Some(format!("ledger not used ({e:#})"));
+            }
+        }
+    }
+    // a long stretch to read: the GPU layer-major rebuild reads the whole prompt from position 0 in one pass per layer
+    // (gpt-oss with cube-gpu); it fails cleanly (VRAM, shapes) and the engine then reads the prompt itself
+    if sp.fast_reload && draft.is_none() && ids.len() > lcp + FAST_RELOAD_MIN && eng.meta().arch == cube_vault::meta::Arch::Gptoss {
+        let t0 = Instant::now();
+        match eng.rebuild(&ids[..ids.len() - 1], false) {
+            Some(Ok(hook)) => {
+                let warm = hook.split_once('|').map(|(_, w)| format!("; {w}")).unwrap_or_default();
+                let rebuilt_s = hook.split_whitespace().next().and_then(|x| x.parse::<f64>().ok()).map_or(t0.elapsed().as_secs_f64(), |ms| ms / 1e3);
+                *fed = ids[..ids.len() - 1].to_vec();
+                lcp = fed.len();
+                eng.ledger_mark(fed);
+                sp.ledger_note = Some(format!("{}fast reload: {} tokens rebuilt on the GPU in {rebuilt_s:.1} s{warm}", sp.ledger_note.as_ref().map(|n| format!("{n}; ")).unwrap_or_default(), lcp));
+            }
+            Some(Err(e)) => {
+                reset(eng, draft, fed);
+                lcp = 0;
+                sp.ledger_note = Some(format!("fast reload not used ({e:#})"));
+            }
+            None => {}
+        }
     }
     // the shared prompt prefix (system + tools) from its saved KV cache instead of reading it through the model again
     sp.pcache_note = None;
@@ -816,8 +1248,12 @@ fn gen_with(
         }
     }
     let prefill_all = ids.len() - lcp;
+    let _ = &prefill_all;
     // an engine with recurrent state (Qwen4) can save it only where a forward ends: run the shared prefix on its own
+    // time of that separate prefix pass: it is part of reading the prompt (the stats used to leave it out)
+    let mut split_ms = 0.0;
     if let Some(c) = pc.as_ref().filter(|c| eng.prefix_split() && !loaded && !c.file.exists() && lcp < c.prefix.len()) {
+        let ts = Instant::now();
         let bs = eng.batch().max(1);
         for ch in ids[lcp..c.prefix.len()].chunks(bs) {
             if let Err(e) = eng.forward(ch, 0, false) {
@@ -826,6 +1262,21 @@ fn gen_with(
             }
         }
         lcp = c.prefix.len();
+        split_ms = ts.elapsed().as_secs_f64() * 1e3;
+    }
+    // sliding rings cannot roll back: mark a ledger restore point at the end of the prompt (retry / edit resume there)
+    if sp.ledger.is_some() && draft.is_none() && eng.wants_ring_marks() && ids.len() - lcp > 1 {
+        let ts = Instant::now();
+        let bs = eng.batch().max(1);
+        for ch in ids[lcp..ids.len() - 1].chunks(bs) {
+            if let Err(e) = eng.forward(ch, 0, false) {
+                reset(eng, draft, fed);
+                return Err(e);
+            }
+        }
+        eng.ledger_mark(&ids[..ids.len() - 1]);
+        lcp = ids.len() - 1;
+        split_ms += ts.elapsed().as_secs_f64() * 1e3;
     }
     let new = &ids[lcp..];
     stop.store(false, Ordering::SeqCst);
@@ -866,6 +1317,7 @@ fn gen_with(
         }
     };
     st.prefill_tokens = prefill_all;
+    st.prefill_ms += split_ms;
     if let (Some(c), Some(d)) = (pc.as_ref(), draft.as_ref()) {
         if let Some(f) = c.draft_file.as_ref().filter(|f| !f.exists() && d.pos() >= c.prefix.len()) {
             if std::fs::create_dir_all(f.parent().unwrap()).is_ok() {
@@ -896,6 +1348,110 @@ fn gen_with(
 
 /// The engine for this configuration: `mode` auto | cpu | gpu | split (`gpu_layers` layers on the GPU, the rest on the CPU).
 /// auto: the whole model on the GPU when it is dense and fits in free VRAM (with 400 MB to spare), else the CPU engine.
+/// Config `keel`: the KEEL KV-codec spec (`LK,LV[,S,W][,post]`, keel.rs), None when off / blank / none. A spec that
+/// does not parse is an error, not a silent "off".
+pub fn keel_spec(cfg: &Config) -> Result<Option<String>> {
+    let s = cfg.str("keel");
+    let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    // 'auto' is resolved in Session::open (keel_auto); anywhere else it means "not decided yet" = off
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    cube_engine::keel::KeelCfg::parse(s).map_err(|e| anyhow::anyhow!("Config keel: {e} (off, or LK,LV[,S,W][,post], e.g. 16,4 or 8,3,post)"))?;
+    Ok(Some(s.to_string()))
+}
+
+/// Config greedy: Some(on/off), None = auto. Old configs hold true / false.
+pub fn greedy_setting(cfg: &Config) -> Option<bool> {
+    match cfg.get("greedy") {
+        J::Bool(b) => Some(*b),
+        J::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => None,
+            "on" | "true" | "1" | "yes" => Some(true),
+            _ => Some(false),
+        },
+        J::Null => Some(false),
+        v => Some(v.as_f64().unwrap_or(0.0) != 0.0),
+    }
+}
+
+/// Config keel 'auto': (spec, why). Off. Measured on gpt-oss-20b (RTX 3060 Laptop, 16K context, 3,397-token prompt):
+/// fp16 decode attention on the GPU (Config kv_dev) decoded at 5.81 tok/s against 5.62 / 4.91 with KEEL 8,3,post, kept
+/// the CPU's answer word for word while KEEL changed it, and the KV device takes the same VRAM either way (it holds
+/// fp16 rows and code buffers). KEEL stays available as an explicit spec.
+pub fn keel_auto(_arch: cube_vault::meta::Arch, _ctx: usize, _gpu: bool) -> (Option<String>, String) {
+    (None, "fp16 attention on the GPU is as fast and keeps the answer exact".into())
+}
+
+/// Config kv_dev 'auto' attaches the KV device (fp16 decode attention on the GPU) when it takes at most this share of
+/// the GPU's memory: the experts get the rest. gpt-oss-20b, 6 GB: up to about 64K tokens of context.
+pub const KV_DEV_AUTO_SHARE: f64 = 1.0 / 3.0;
+
+/// Config `kv_dev`: decode attention on the GPU (the KV device of `serve --kv-dev`).
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum KvDev {
+    Off,
+    On,
+    /// with a CUDA device: always with KEEL, else when the device fits in KV_DEV_AUTO_SHARE of the VRAM
+    Auto,
+}
+fn want_kv_dev(cfg: &Config, gpu: bool) -> Result<KvDev> {
+    keel_spec(cfg)?;
+    match cfg.str("kv_dev").trim() {
+        "on" => {
+            anyhow::ensure!(gpu, "kv_dev on: no CUDA device found");
+            Ok(KvDev::On)
+        }
+        "off" => Ok(KvDev::Off),
+        "" | "auto" => Ok(if gpu { KvDev::Auto } else { KvDev::Off }),
+        x => anyhow::bail!("Config kv_dev: auto, on or off, not '{x}'"),
+    }
+}
+
+/// VRAM the KV device takes (GpuKv::open): fp16 K/V rows, code buffers and scales per full-attention layer, RoPE tables.
+pub fn kv_dev_bytes(layers: usize, ctx: usize, nkv: usize, hd: usize, nh: usize) -> usize {
+    let kvd = nkv * hd;
+    let per = 2 * ctx * kvd * 2 + 2 * ctx * nkv * hd / 2 + 2 * ctx * nkv * 2 + 2 * kvd * 4 + nh * 4;
+    per * layers + 2 * ctx * (hd / 2) * 4
+}
+
+/// kv_dev auto without KEEL: Ok when the device fits (KV_DEV_AUTO_SHARE of `total` VRAM bytes), else why not.
+fn kv_dev_auto_fits(need: usize, total: usize, hd: usize) -> std::result::Result<(), String> {
+    if hd != 64 {
+        return Err(format!("head dim {hd}: the KV device kernels need 64"));
+    }
+    if need as f64 > total as f64 * KV_DEV_AUTO_SHARE {
+        return Err(format!("the KV device would take {:.0} MB of {:.0} MB VRAM, more than a third", need as f64 / 1e6, total as f64 / 1e6));
+    }
+    Ok(())
+}
+
+/// Attach the KV device to a CPU-attention engine when Config kv_dev asks for it: a note for the "how" line.
+fn attach_kv_dev_cfg(e: &mut Engine, cfg: &Config, gpu: bool) -> Result<Option<String>> {
+    let want = want_kv_dev(cfg, gpu)?;
+    if want == KvDev::Off {
+        return Ok(None);
+    }
+    if want == KvDev::Auto && keel_spec(cfg)?.is_none() {
+        let m = e.meta().clone();
+        let need = kv_dev_bytes(e.full_layers().len(), e.opt.ctx, m.kv_heads, m.head_dim, m.heads);
+        let total = cube_gpu::vram().map_or(0, |v| v.1);
+        if let Err(why) = kv_dev_auto_fits(need, total, m.head_dim) {
+            return Ok(Some(format!("decode attention on the CPU (kv_dev auto: {why})")));
+        }
+    }
+    Ok(Some(match cube_gpu::attach_kv_dev(e) {
+        Ok(d) => format!("KV device: {d}"),
+        Err(err) => {
+            anyhow::ensure!(want != KvDev::On, "kv_dev on: {err:#}");
+            format!("no KV device ({err:#})")
+        }
+    }))
+}
+
 pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> Result<(Box<dyn Backend>, String)> {
     let mode = match cfg.str("mode").as_str() {
         "" => "auto".to_string(),
@@ -979,14 +1535,16 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
         if let Some(p) = &pt {
             e.attach_patches(p.clone());
         }
+        // the KV device first: the expert tiers take the VRAM that is left
+        let kvd = attach_kv_dev_cfg(&mut e, cfg, true)?.map(|x| format!("; {x}")).unwrap_or_default();
         match cube_gpu::attach_moe_tiers(&mut e, !cfg.bool("cpu_head"), 600_000_000, None) {
             Ok(what) => {
                 let how = if e.head.is_some() { how_cpu.replace("attention + output pinned", "attention pinned, output layer on the GPU") } else { how_cpu.to_string() };
-                return Ok((Box::new(e), format!("{how}; RAM + VRAM expert tiers ({what})")));
+                return Ok((Box::new(e), format!("{how}; RAM + VRAM expert tiers ({what}){kvd}")));
             }
             Err(err) => {
                 anyhow::ensure!(mode != "gpu", "mode 'gpu': {err:#}");
-                return Ok((Box::new(e), format!("{how_cpu} (VRAM expert tier unavailable: {err:#})")));
+                return Ok((Box::new(e), format!("{how_cpu} (VRAM expert tier unavailable: {err:#}){kvd}")));
             }
         }
     }
@@ -1025,6 +1583,9 @@ pub fn open_backend(vault: Vault, o: Options, cfg: &Config, how_cpu: String) -> 
     if let Some(p) = &pt {
         e.attach_patches(p.clone());
     }
+    let kvd = attach_kv_dev_cfg(&mut e, cfg, gpu.is_some())?.map(|x| format!("; {x}")).unwrap_or_default();
+    let how_cpu = format!("{how_cpu}{kvd}");
+    let how_cpu = how_cpu.as_str();
     if let Some((mut x, name)) = offload {
         // Config gpu_hold: auto (default) fills the VRAM left after the draft and this offload with layers, keeping
         // 400 MB + the attention buffers spare; a number caps the layers; off holds none. Held layers are never read
@@ -1186,5 +1747,95 @@ mod think_shape_tests {
         assert_eq!(out[2], msgs[2]);
         assert_eq!(think_shape(tpl, false, &msgs), msgs);
         assert_eq!(think_shape("{{ content }}", true, &msgs), msgs);
+    }
+}
+
+#[cfg(test)]
+mod keel_config_tests {
+    use super::*;
+
+    fn cfg(keel: &str, kv_dev: &str) -> Config {
+        let mut c = Config(crate::paths::defaults());
+        c.set("keel", json!(keel));
+        c.set("kv_dev", json!(kv_dev));
+        c
+    }
+
+    #[test]
+    fn auto_modes() {
+        use cube_vault::meta::Arch;
+        // KEEL auto: off everywhere (fp16 attention on the GPU instead)
+        assert_eq!(keel_auto(Arch::Gptoss, 50000, true).0, None);
+        assert_eq!(keel_auto(Arch::Dense, 16384, true).0, None);
+        assert_eq!(keel_spec(&cfg("auto", "auto")).unwrap(), None);
+        // greedy: old booleans, on / off / auto strings
+        let g = |v: J| {
+            let mut c = Config(crate::paths::defaults());
+            c.set("greedy", v);
+            greedy_setting(&c)
+        };
+        assert_eq!(g(json!(true)), Some(true));
+        assert_eq!(g(json!(false)), Some(false));
+        assert_eq!(g(json!("auto")), None);
+        assert_eq!(g(json!("on")), Some(true));
+        assert_eq!(g(json!("off")), Some(false));
+        assert_eq!(g(J::Null), Some(false));
+    }
+
+    #[test]
+    fn keel_setting_parses_or_fails_loudly() {
+        for off in ["off", "", "none", "OFF"] {
+            assert_eq!(keel_spec(&cfg(off, "auto")).unwrap(), None);
+        }
+        assert_eq!(keel_spec(&cfg("16,4", "auto")).unwrap().as_deref(), Some("16,4"));
+        assert_eq!(keel_spec(&cfg(" 8,3,post ", "auto")).unwrap().as_deref(), Some("8,3,post"));
+        assert!(keel_spec(&cfg("5,3", "auto")).is_err());
+        assert!(keel_spec(&cfg("16", "auto")).is_err());
+        // defaults: KEEL off, KV device auto
+        assert_eq!(keel_spec(&Config(crate::paths::defaults())).unwrap(), None);
+        assert_eq!(Config(crate::paths::defaults()).str("kv_dev"), "auto");
+    }
+
+    #[test]
+    fn route_scores_follow_the_end_of_the_prompt() {
+        // 1000 tokens, top-2 of 4 experts: expert 0 on every token of the first 900, expert 1 on the last 100, expert 2
+        // on every token, expert 3 never
+        let t = 1000;
+        let mut ids = Vec::new();
+        for i in 0..t {
+            ids.push(if i < 900 { 0 } else { 1 });
+            ids.push(2);
+        }
+        let s = route_scores(&ids, t, 4);
+        assert!(s[2] > s[1] && s[1] > s[0] && s[0] > s[3], "{s:?}");
+        assert_eq!(s[3], 0.0);
+        // a token's weight halves every 32 tokens: always-used reaches about 64 (32 per halving step, doubled)
+        assert!((s[2] - 64.0).abs() < 1.5, "{}", s[2]);
+        // used long ago still ranks above never used, even past 1000 halvings
+        let long: Vec<i32> = (0..40000).flat_map(|i| [if i < 100 { 0 } else { 1 }, 2]).collect();
+        let s = route_scores(&long, 40000, 4);
+        assert!(s[0] > 0.0 && s[3] == 0.0);
+    }
+
+    #[test]
+    fn kv_dev_follows_keel_and_the_gpu() {
+        assert_eq!(want_kv_dev(&cfg("off", "auto"), true).unwrap(), KvDev::Auto);
+        assert_eq!(want_kv_dev(&cfg("16,4", "auto"), true).unwrap(), KvDev::Auto);
+        assert_eq!(want_kv_dev(&cfg("16,4", "auto"), false).unwrap(), KvDev::Off);
+        assert_eq!(want_kv_dev(&cfg("off", "auto"), false).unwrap(), KvDev::Off);
+        assert_eq!(want_kv_dev(&cfg("16,4", "off"), true).unwrap(), KvDev::Off);
+        assert_eq!(want_kv_dev(&cfg("off", "on"), true).unwrap(), KvDev::On);
+        assert!(want_kv_dev(&cfg("off", "on"), false).is_err());
+        assert!(want_kv_dev(&cfg("off", "sometimes"), true).is_err());
+        assert!(want_kv_dev(&cfg("5,3", "auto"), true).is_err());
+        // the device's size as GpuKv::open allocates it: gpt-oss-20b at 16384 tokens = the 514 MB the run reported
+        let b = kv_dev_bytes(12, 16384, 8, 64, 64);
+        assert!((b as f64 / 1e6 - 514.0).abs() < 2.0, "{b}");
+        // auto without KEEL: fits up to a third of the VRAM, head dim 64 only
+        let six = 6_441_926_656usize;
+        assert!(kv_dev_auto_fits(kv_dev_bytes(12, 32768, 8, 64, 64), six, 64).is_ok());
+        assert!(kv_dev_auto_fits(kv_dev_bytes(12, 65536, 8, 64, 64), six, 64).is_ok());
+        assert!(kv_dev_auto_fits(kv_dev_bytes(12, 131072, 8, 64, 64), six, 64).is_err());
+        assert!(kv_dev_auto_fits(1, six, 128).is_err());
     }
 }

@@ -20,6 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 num-bigint = "0.4"
 num-traits = "0.2"
 sha1_smol = "1"
+ring = "0.17"
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs", "json", "proxy-from-env"] }
 cube-pack = { path = "../cube-pack" }

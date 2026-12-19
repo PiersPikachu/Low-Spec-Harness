@@ -14,12 +14,15 @@ use std::sync::{Arc, Mutex};
 pub const NAME: &str = "artifact";
 pub const MAX_WRITE: usize = 2_000_000;
 pub const MAX_FILES: usize = 500;
-pub const DESCRIPTION: &str = "Call this tool by the name 'artifact' and put the operation in the 'action' argument, e.g. artifact(action='create', name='my-notes', type='note'). Create and maintain persistent artifacts saved in the harness (kept across chats): notes, pages, websites, programs in many languages, documents, diagrams, data. Use 'list' to see what exists, 'read' before editing, and 'edit' for small changes (old text must match exactly once). Actions: list | types | create | files | read | write | edit | append | delete_file | history | revert | run. 'types' lists every type with its main file, its commands and whether its tools are installed. 'run' runs one of the artifact's commands (run, build, test, ...) and returns the output and the files it made; whether you may run code is the user's setting. Paths are relative to the artifact, e.g. 'index.html' or 'src/app.js'. Every change can be undone with revert.";
+pub const DESCRIPTION: &str = "Call this tool by the name 'artifact' and put the operation in the 'action' argument, e.g. artifact(action='create', name='my-notes', type='note'). Create and maintain persistent artifacts saved in the harness (kept across chats): notes, pages, websites, programs in many languages, documents, diagrams, data. Use 'list' to see what exists, 'read' before editing, and 'edit' for small changes (old text must match exactly once). Actions: list | types | create | files | read | write | edit | append | delete_file | history | revert | run. 'types' lists every type with its main file, its commands and whether its tools are installed. 'run' runs one of the artifact's commands (run, build, test, ...) and returns the output and the files it made; whether you may run code is the user's setting. Paths are relative to the artifact, e.g. 'index.html' or 'src/app.js'. Every change can be undone with revert. 'mcp_enable' turns an artifact whose main file is an MCP server into tools (how: see 'types').";
+
+/// How to make an MCP-enabled artifact: shown by 'types' (kept out of the description, which is in every prompt).
+pub const MCP_HOWTO: &str = "MCP-enabled artifacts: write an MCP server as the main file (Python: 'from cube_mcp import tool, serve', decorate functions with @tool(name, description, properties), end with serve('name')), then call mcp_enable (optional command, e.g. 'python server.py'); 'mcp_start' starts an enabled one again. Its tools are named mcp__art-<artifact>__<tool>; call them one after another. Write a skill for it (harness_dev write_skill with artifact=<name>) so it starts whenever the skill is used.";
 
 pub fn parameters(kinds: &[Kind]) -> J {
     let names: Vec<&str> = kinds.iter().map(|k| k.name.as_str()).collect();
     json!({"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["list", "types", "create", "files", "read", "write", "edit", "append", "delete_file", "history", "revert", "run"], "description": "what to do"},
+        "action": {"type": "string", "enum": ["list", "types", "create", "files", "read", "write", "edit", "append", "delete_file", "history", "revert", "run", "mcp_enable", "mcp_start"], "description": "what to do"},
         "name": {"type": "string", "description": "artifact name (lowercase words joined by '-', e.g. 'trip-notes'); not needed for list / types"},
         "type": {"type": "string", "enum": names, "description": "create only: kind of artifact (see action 'types')"},
         "title": {"type": "string", "description": "create only: human-readable title"},
@@ -29,7 +32,7 @@ pub fn parameters(kinds: &[Kind]) -> J {
         "new": {"type": "string", "description": "edit: replacement text"},
         "version": {"type": "integer", "description": "revert: change number from history (restores the file as it was before that change)"},
         "start_line": {"type": "integer", "description": "read: first line to show (1-based), for long files"},
-        "command": {"type": "string", "description": "run: which command of the artifact's type (run, build, test, ...; default run)"}
+        "command": {"type": "string", "description": "run: which command (run, build, test, ...; default run); mcp_enable: the server's start command (default: its main file)"}
     }, "required": ["action"]})
 }
 
@@ -99,7 +102,12 @@ pub struct Artifacts {
     /// last run per artifact (by the model or the user)
     pub last_run: Mutex<HashMap<String, RunResult>>,
     pub running: Mutex<Option<String>>,
+    /// MCP-enabled artifacts: start the named artifact's server and offer its tools (set by Tools::load)
+    pub mcp_hook: Mutex<Option<McpHook>>,
 }
+
+/// Starts an artifact's MCP server and registers its tools; returns a line listing them.
+pub type McpHook = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 type R<T> = Result<T, String>;
 
@@ -126,6 +134,7 @@ impl Artifacts {
             live_out: Arc::new(Mutex::new(String::new())),
             last_run: Mutex::new(HashMap::new()),
             running: Mutex::new(None),
+            mcp_hook: Mutex::new(None),
         }
     }
 
@@ -395,6 +404,32 @@ impl Artifacts {
                 .collect();
             return Ok(if rows.is_empty() { "no artifacts yet - create one with action=create".into() } else { rows.join("\n") });
         }
+        if action == "mcp_enable" || action == "mcp_start" {
+            let d = self.dir(&name, true)?;
+            let dn = d.file_name().unwrap().to_string_lossy().into_owned();
+            if action == "mcp_enable" {
+                let mut m = self.meta(&d);
+                m["mcp"] = match s("command") {
+                    Some(c) if !c.trim().is_empty() => {
+                        // "python server.py --x": the command and its arguments (an 'args' array still works)
+                        let mut words: Vec<String> = c.split_whitespace().map(str::to_string).collect();
+                        let cmd = words.remove(0);
+                        let mut args: Vec<String> = a.get("args").and_then(|x| x.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                        words.append(&mut args);
+                        json!({"command": cmd, "args": words})
+                    }
+                    _ => json!(true),
+                };
+                self.save_meta(&d, &mut m)?;
+            } else if self.meta(&d)["mcp"].is_null() {
+                return Ok(format!("error: '{dn}' is not MCP-enabled - use action 'mcp_enable' first"));
+            }
+            let hook = self.mcp_hook.lock().unwrap().clone().ok_or("MCP is not available in this harness session")?;
+            return match hook(&dn) {
+                Ok(t) => Ok(format!("{} '{dn}': its MCP server is running. {t}", if action == "mcp_enable" { "enabled" } else { "started" })),
+                Err(e) => Ok(format!("error: the MCP server of '{dn}' did not start: {e}. Fix the server code (read the log), then call mcp_start.")),
+            };
+        }
         if action == "create" {
             let d = self.dir(&name, false)?;
             let dn = d.file_name().unwrap().to_string_lossy().into_owned();
@@ -461,7 +496,7 @@ impl Artifacts {
                     format!("{}  main {}  - {}{}  [{st}]", k.name, k.main, k.description, if cmds.is_empty() { String::new() } else { format!("; commands: {}", cmds.join(", ")) })
                 })
                 .collect();
-            return Ok(rows.join("\n"));
+            return Ok(format!("{}\n\n{MCP_HOWTO}", rows.join("\n")));
         }
         let d = self.dir(&name, true)?;
         let mut m = self.meta(&d);

@@ -111,9 +111,11 @@ impl Paths {
 pub fn defaults() -> Map<String, J> {
     let v = json!({
         "vault": "", "mode": "auto", "gpu_layers": 0, "ctx": 2048, "max_new": 512, "kv16": false, "max_file_growth": 0,
-        "temp": 0.7, "top_p": 0.8, "top_k": 20, "greedy": false, "seed": null,
+        "temp": 0.7, "top_p": 0.8, "top_k": 20, "greedy": "auto", "seed": null,
         "draft": "auto", "k": 8, "tree_w": 3, "tree_budget": 24, "tree_verify": "match", "prefill_batch": 0, "gpu_offload": "auto", "gpu_hold": "auto", "kv_cache_mb": 4096, "moe_prefetch": -1, "think": false, "system": "",
-        "model_dirs": [], "enabled_plugins": ["calculator", "clock", "artifact"], "max_tool_rounds": 4,
+        "keel": "auto", "kv_dev": "auto", "kv_ledger": true, "ledger_mb": 20000, "memory_batch": 32000, "memory_tokens": 1200, "fast_reload": "auto",
+        "enter_sends": true, "dock_auto": true, "webhooks_on": false,
+        "model_dirs": [], "enabled_plugins": ["calculator", "clock", "artifact"], "max_tool_rounds": 4, "max_continues": 3,
         "resident_mb": 0, "threads": 0, "cpu_head": false, "artifact_run_by_model": "off", "artifact_sandbox": false, "patch": ""
     });
     v.as_object().unwrap().clone()
@@ -132,6 +134,10 @@ impl Config {
                     c.insert(k, v);
                 }
             }
+        }
+        // older configs: memory_batch 32768 (the old default) becomes 32,000 tokens per batch
+        if c.get("memory_batch").and_then(|x| x.as_i64()) == Some(32768) {
+            c.insert("memory_batch".into(), json!(32000));
         }
         // older configs: extra_vault_dirs / hub_vault_dir become entries of model_dirs
         let mut md: Vec<J> = c.get("model_dirs").and_then(|x| x.as_array().cloned()).unwrap_or_default();

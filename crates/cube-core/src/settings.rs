@@ -133,7 +133,7 @@ pub fn recommended(vault_dir: &Path) -> anyhow::Result<(Map<String, J>, Vec<Stri
         notes.push(format!("Max reply {} tokens (large files are written in 3,000-character tool calls, so this mostly bounds reasoning + answer).", crate::session::fmt_int(x)));
     }
     s.insert("think".into(), json!(think));
-    s.insert("greedy".into(), json!(false));
+    s.insert("greedy".into(), json!("auto"));
     s.insert("mode".into(), json!("auto"));
     s.insert("draft".into(), json!(if moe { "none" } else { "auto" }));
     notes.push(if think { format!("Thinking: on ({}).", if gptoss { "harmony analysis channel" } else { "<think>" }) } else { "Thinking: off (this model's template has no reasoning mode).".into() });

@@ -8,6 +8,13 @@ use std::time::Instant;
 
 const USAGE: &str = "usage:
   cube info <vault>                     model description and streams
+  cube pcie [MiB]                       host <-> VRAM copy rates (pinned, pageable, one and two streams) and the PCIe link
+  cube foldcheck <vault> --text f.txt [--tokens 128] [--threads 14]
+                                        logits with H folded into W_v / b_v / W_o vs the vault's matrices (CPU, f32 KV, KEEL off)
+  cube determinism <vault> --text f.txt [--prompt 4096] [--decode 256] [--probe 512] [--modes lm,fast,precise] [--keel 8,3,post;4,3,post] [--cpu] [--kv16] [--slots-mb 0=no cap] [--host-mb 4000] [--lm-chunk 4096] [--vram-mb 5400] [--direct]
+                                        rebuild against the engine's own prefill + decode rows: hashes, KEEL code flips, probe KL / top-1
+  cube rebuild <vault> [--tokens 4096,32768|none] [--text f.txt] [--check N [--ref f.bin]] [--modes fast,precise] [--repeat] [--kv16] [--kv-dev] [--io-threads 4] [--no-prof]
+                                        layer-major prefill of whole prompts on the GPU (gpt-oss), timed
   cube check <vault> [--decode]         verify every stream checksum (--decode: also decode every matrix)
   cube convert <vault>                  write vault.cv8 next to a v3-v7 vault (streams untouched)
   cube convert --single <vault> <out>   one-file vault: <out> = vault_x/vault.cv8 or x.cv8 (streams copied byte for byte)
@@ -54,7 +61,7 @@ const USAGE: &str = "usage:
                                         --by auto: the ranking that serves more of FILE's (--held) disk reads
   cube serve <vault> [--ctx N] [--threads N] [--batch N] [--resident-mb MB] [--expert-mb MB] [--kv16] [--log FILE] [--gpu | --gpu-layers N] [--patch FILE.wpat]
                                         run the engine on the nvme_engine_u line protocol (stdin/stdout)
-  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--ctx N] [--greedy] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N] [--route-probe] [--expert-read-threads N] [--no-overlap] [--no-hot] [--expert-use [FILE]]
+  cube chat <vault> [--prompt TEXT] [--tools a,b] [--think|--no-think] [--mode auto|cpu] [--max-new N] [--continues N] [--conv ID] [--fast-reload auto|off] [--ctx N] [--greedy [on|off|auto]] [--seed N] [--draft auto|none|VAULT] [--k N] [--prefill-batch N] [--count] [--tool-rounds N] [--kv-cache-mb N] [--gpu-hold auto|off|N] [--keel auto|off|LK,LV[,S,W][,post]] [--kv-dev auto|on|off] [--route-probe] [--expert-read-threads N] [--no-overlap] [--no-hot] [--expert-use [FILE]]
                                         talk to a model (with tools); without --prompt reads lines from stdin
   cube gpu-check <vault> [--ctx N] [--tokens N] [--layers N]   GPU engine vs CPU engine: logits, hidden states, greedy text, speed
   cube bench <vault> [--prompt N] [--tokens N] [serve options]   greedy prefill + decode timing (synthetic tokens)
@@ -184,6 +191,17 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("serve") => serve(&a),
+        Some("rebuild") => rebuild_cmd(&a),
+        Some("determinism") => determinism_cmd(&a),
+        Some("foldcheck") => foldcheck_cmd(&a),
+        Some("ledger-check") => ledger_check(&a),
+        Some("memory-check") => memory_check(&a),
+        Some("pcie") => {
+            // host <-> VRAM copy rates with nothing else running: cube pcie [MiB, default 1024]
+            let mb = a.get(2).map_or(Ok(1024), |x| x.parse::<usize>())?;
+            print!("{}", cube_gpu::pcie_test(mb)?);
+            Ok(())
+        }
         Some("adapt") => adapt(&a),
         Some("compress") => {
             // what the Models tab's "Compress selected" does: pack (built-in engine or architecture file), check
@@ -495,7 +513,7 @@ fn engine_opts(a: &[String], from: usize, extra: &mut Vec<(String, String)>) -> 
             "--io-buffered" => o.io_mode = cube_engine::model::IoMode::Buffered,
             "--io-direct" => o.io_mode = cube_engine::model::IoMode::Direct,
             "--log-detail" | "--vram-mb" | "--dev-experts-cpu" | "--patch" | "--hold" => { i += 1; }
-            "--cpu-head" | "--dev-head-cpu" | "--gpu-offload" | "--host-offload" => {}
+            "--cpu-head" | "--dev-head-cpu" | "--gpu-offload" | "--host-offload" | "--kv-dev" | "--gpu-lm" => {}
             "--allow-failed-gate" => o.allow_failed_gate = true,
             "--route-probe" => o.route_probe = true,
             "--expert-read-threads" => { o.expert_read_threads = val(i)?.parse()?; i += 1; }
@@ -587,7 +605,8 @@ fn auto_ram(v: &Vault, o: &mut cube_engine::Options) {
         let kv = cube_core::hw::kv_bytes(v.meta(), o.ctx, o.kv16) / 1e6;
         o.resident_mb = ((cube_core::hw::ram_mb().1 - 1500.0 - kv).max(0.0)) * 0.8;
         if v.meta().moe.is_some() {
-            o.batch = 128;
+            // at least the app's 128 (a larger --batch stands)
+            o.batch = o.batch.max(128);
         }
     }
 }
@@ -821,7 +840,546 @@ fn tiers_line(e: &dyn cube_engine::Backend) -> Option<String> {
     e.expert_tiers().map(|(r, d, m, rc, dc)| format!("M ram_hits={r} vram_hits={d} misses={m} ram_slots={rc} vram_slots={dc} hit_pct={:.1}", 100.0 * (r + d) as f64 / (r + d + m).max(1) as f64))
 }
 
+/// `cube foldcheck <vault> --text f.txt [--tokens 128] [--threads 14] [--expert-mb 6000]`: logits with H folded into
+/// W_v, b_v and W_o (Engine::set_fold_h) against the vault's matrices, on the CPU engine with f32 KV and KEEL off (before
+/// any quantization). Per position ||a - b|| / ||a|| over the vocabulary; PASS: max <= 1e-6.
+fn foldcheck_cmd(a: &[String]) -> Result<()> {
+    use cube_engine::Backend;
+    let vdir = a.get(2).context(USAGE)?;
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let num = |k: &str, d: usize| -> Result<usize> { Ok(opt(k).map_or(Ok(d), |x| x.parse())?) };
+    let (nt, threads) = (num("--tokens", 128)?, num("--threads", 0)?);
+    if threads > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
+    }
+    let v = Vault::open(vdir)?;
+    let toks: Vec<u32> = {
+        let f = opt("--text").context("--text file needed")?;
+        let tk = cube_core::template::Tok::from_vault(&v)?;
+        let one = tk.encode(&std::fs::read_to_string(&f).with_context(|| format!("cannot read {f}"))?)?;
+        one.iter().copied().cycle().take(nt).collect()
+    };
+    let o = cube_engine::Options { ctx: nt + 16, kv16: false, resident_mb: 0.0, expert_cache_mb: num("--expert-mb", 6000)? as f64, threads, batch: nt, ..Default::default() };
+    let mut e = cube_engine::Engine::open(v, o)?;
+    anyhow::ensure!(e.keel.is_none(), "foldcheck: unset CUBE_KEEL (the check is before quantization)");
+    let vocab = e.m.vocab;
+    // A: the vault's matrices; C: the control (W_v, b_v, W_o as f32 through the folded path's matvec, no H); B: H folded
+    let mut run = |e: &mut cube_engine::Engine, mode: u8| -> Result<(Vec<f32>, f64)> {
+        Backend::reset(e);
+        if mode > 0 {
+            println!("{}", e.set_fold(mode)?);
+        } else {
+            e.set_fold(0)?;
+        }
+        let t0 = std::time::Instant::now();
+        e.forward(&toks, 2, false)?;
+        Ok((e.all_logits.clone(), t0.elapsed().as_secs_f64()))
+    };
+    e.fold_cap = Some(Vec::new());
+    let (la, ta) = run(&mut e, 0)?;
+    let caps = e.fold_cap.take().unwrap_or_default();
+    let (lc, tc) = run(&mut e, 2)?;
+    let (lb, tb) = run(&mut e, 1)?;
+    // per layer, on the captured inputs of the unfolded run (the last 8 positions)
+    let per = e.fold_layer_check(&caps)?;
+    let worst = |k: usize| per.iter().enumerate().fold((0usize, 0f64), |b, (l, r)| if r[k] > b.1 { (l, r[k]) } else { b });
+    let (fv, fo, cv, co) = (worst(0), worst(1), worst(2), worst(3));
+    println!("FOLDCHECK per layer ({} layers, last 8 positions, f64 references): fold V' = W_v' x + b_v' vs H (W_v x + b_v) worst {:.2e} (layer {}) | fold W_o' (H att) vs W_o att worst {:.2e} (layer {}) -> {}", per.len(), fv.1, fv.0, fo.1, fo.0, if fv.1.max(fo.1) <= 1e-6 { "PASS (<= 1e-6)" } else { "FAIL (> 1e-6)" });
+    println!("  control (the vault's matrices, same f32 matvec, no H): V worst {:.2e} (layer {}) | O worst {:.2e} (layer {})", cv.1, cv.0, co.1, co.0);
+    let cmp = |x: &[f32], y: &[f32]| -> (f64, f64, f64, usize) {
+        let (mut worst, mut sum, mut maxabs, mut top) = (0f64, 0f64, 0f64, 0usize);
+        let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+        for t in 0..nt {
+            let (a, b) = (&x[t * vocab..(t + 1) * vocab], &y[t * vocab..(t + 1) * vocab]);
+            let (mut d2, mut n2) = (0f64, 0f64);
+            for (p, q) in a.iter().zip(b) {
+                let d = (*p as f64) - (*q as f64);
+                d2 += d * d;
+                n2 += (*p as f64) * (*p as f64);
+                maxabs = maxabs.max(d.abs());
+            }
+            let r = (d2 / n2.max(1e-30)).sqrt();
+            worst = worst.max(r);
+            sum += r;
+            top += (am(a) == am(b)) as usize;
+        }
+        (worst, sum / nt as f64, maxabs, top)
+    };
+    let show = |what: &str, r: (f64, f64, f64, usize)| format!("{what}: rel ||a - b|| / ||a|| max {:.2e} mean {:.2e}, max |diff| {:.2e}, top-1 {}/{nt}", r.0, r.1, r.2, r.3);
+    let (ac, cb, ab) = (cmp(&la, &lc), cmp(&lc, &lb), cmp(&la, &lb));
+    println!("FOLDCHECK {nt} positions, f32 KV, KEEL off (unfolded {ta:.1} s, control {tc:.1} s, folded {tb:.1} s)");
+    println!("  {}  (matvec arithmetic alone: the noise floor)", show("vault matrices vs control", ac));
+    println!("  {} -> {}", show("control vs H folded (the fold alone)", cb), if cb.0 <= 1e-6 { "PASS (<= 1e-6)" } else { "FAIL (> 1e-6)" });
+    println!("  {}", show("vault matrices vs H folded (end to end)", ab));
+    Ok(())
+}
+
+/// `cube determinism <vault>`: the rebuild against the rows the engine itself wrote. The original cache = a CPU-engine
+/// prefill of P prompt tokens + D tokens decoded one at a time (decode-written rows); the ledger = those P + D tokens.
+/// Per mode: two rebuilds must hash-match; then the rebuilt rows are compared with the original's (raw, and as KEEL
+/// codes under the same frozen means), and K teacher-forced probe tokens are run from both caches (KL, top-1).
+fn determinism_cmd(a: &[String]) -> Result<()> {
+    use cube_engine::Backend;
+    let vdir = a.get(2).context(USAGE)?;
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let flag = |k: &str| a.iter().any(|x| x == k);
+    let num = |k: &str, d: usize| -> Result<usize> { Ok(opt(k).map_or(Ok(d), |x| x.parse())?) };
+    let (np, nd, nk) = (num("--prompt", 4096)?, num("--decode", 256)?, num("--probe", 512)?);
+    let threads = num("--threads", 0)?;
+    let io_threads = num("--io-threads", 4)?;
+    // the original on the device forward (default) or on the CPU engine (--cpu)
+    let on_lm = !flag("--cpu");
+    let expert_mb = num("--expert-mb", if on_lm { 0 } else { 6000 })?;
+    let modes: Vec<String> = match opt("--modes").as_deref() {
+        Some("none") => Vec::new(),
+        x => x.unwrap_or(if on_lm { "lm,fast" } else { "fast,precise" }).split(',').map(|m| m.trim().to_string()).collect(),
+    };
+    let specs: Vec<String> = opt("--keel").unwrap_or_else(|| "8,3,post".into()).split(';').map(|x| x.trim().to_string()).collect();
+    let cfgs: Vec<cube_engine::keel::KeelCfg> = specs.iter().map(|x| cube_engine::keel::KeelCfg::parse(x).map_err(|e| anyhow::anyhow!("--keel {x}: {e}"))).collect::<Result<_>>()?;
+    if threads > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
+    }
+    let v = Vault::open(vdir)?;
+    let text_toks: Vec<u32> = {
+        let f = opt("--text").context("--text file needed (prompt and probe tokens)")?;
+        let tk = cube_core::template::Tok::from_vault(&v)?;
+        let one = tk.encode(&std::fs::read_to_string(&f).with_context(|| format!("cannot read {f}"))?)?;
+        anyhow::ensure!(one.len() > 16, "{f}: too few tokens");
+        one.iter().copied().cycle().take(np + nk).collect()
+    };
+    let n = np + nd;
+    let ctx = num("--ctx", n + nk + 64)?;
+    let o = cube_engine::Options { ctx, kv16: flag("--kv16"), resident_mb: 0.0, expert_cache_mb: expert_mb as f64, threads, batch: np.max(nk), ..Default::default() };
+    let mut e = cube_engine::Engine::open(v, o)?;
+    let m = e.m.clone();
+    let (nl, kvd, vocab) = (m.layers, m.kv_heads * m.head_dim, m.vocab);
+    let full: Vec<usize> = (0..nl).filter(|&l| !e.is_sliding_layer(l)).collect();
+    print!("{}", cube_gpu::rebuild_kernel_check(&e.vault, 0, 16)?);
+    if on_lm {
+        // --slots-mb 0 (default): no slot cap - the expert slots fill what is left of --vram-mb (the engine's VRAM budget).
+        // With a standalone rebuild mode (fast / precise) in the same process, its own VRAM and pinned buffers come on
+        // top of the device forward's: the slots then default to the old 1500 MB cap (17 Dec 2026: 190 slots + the fast
+        // rebuild ran out of pinned memory, CUDA_ERROR_OUT_OF_MEMORY on a 408 MB host allocation)
+        let standalone = modes.iter().any(|m| m == "fast" || m == "precise");
+        let slots_mb = num("--slots-mb", if standalone { 1500 } else { 0 })?;
+        if standalone && opt("--slots-mb").is_none() {
+            println!("expert slots capped at 1500 MB: the standalone rebuild ({}) shares this process", modes.iter().filter(|m| *m != "lm").cloned().collect::<Vec<_>>().join(", "));
+        }
+        println!("{}", cube_gpu::attach_lm(&mut e, slots_mb, num("--host-mb", 4000)?, num("--lm-io", 8)?, num("--lm-chunk", 4096)?, num("--vram-mb", 5400)?, flag("--direct"))?);
+    }
+    let path = if on_lm { "the device forward (GPU, rebuild kernels)" } else { "the CPU engine" };
+    let am = |x: &[f32]| x.iter().enumerate().fold(0usize, |b, (i, &y)| if y > x[b] { i } else { b });
+
+    // ---- the original: prefill + decode on the CPU engine
+    let t0 = Instant::now();
+    e.forward(&text_toks[..np], 1, false)?;
+    let tp = t0.elapsed().as_secs_f64();
+    if let Some(st) = e.lm_stats() {
+        println!("original prefill on the device: {st}");
+    }
+    if let Some(sc) = e.lm_selfcheck() {
+        print!("{sc}");
+    }
+    let mut ledger: Vec<u32> = text_toks[..np].to_vec();
+    let t1 = Instant::now();
+    for _ in 0..nd {
+        let nx = am(&e.logits) as u32;
+        ledger.push(nx);
+        e.forward(&[nx], 1, false)?;
+    }
+    let tdec = t1.elapsed().as_secs_f64();
+    if let Some(st) = e.lm_stats() {
+        println!("original decode on the device: {st}");
+    }
+    let orig_last = e.logits.clone();
+    let rows_of = |e: &cube_engine::Engine, l: usize| -> (usize, Vec<f32>, Vec<f32>) {
+        let lo = n.saturating_sub(e.kv_capacity(l).min(n));
+        let (mut k, mut vv) = (vec![0f32; (n - lo) * kvd], vec![0f32; (n - lo) * kvd]);
+        e.kv_rows(l, lo, n, &mut k, &mut vv);
+        (lo, k, vv)
+    };
+    let orig_rows: Vec<(usize, Vec<f32>, Vec<f32>)> = (0..nl).map(|l| rows_of(&e, l)).collect();
+    // KEEL: rows a "compress after the prompt" would code, [sinks, n - window); means frozen from the original's rows
+    let keel_orig: Vec<Vec<(Vec<f32>, Vec<f32>, (Vec<u8>, Vec<u8>))>> = cfgs
+        .iter()
+        .map(|c| {
+            let hi = n.saturating_sub(c.window).max(c.sinks);
+            full.iter()
+                .map(|&l| {
+                    let mu = e.keel_means(l, c.sinks, hi);
+                    let codes = e.keel_code_rows(l, c.sinks, hi, c, &mu);
+                    (mu.0, mu.1, codes)
+                })
+                .collect()
+        })
+        .collect();
+    let probe: Vec<u32> = text_toks[np..np + nk].to_vec();
+    let t2 = Instant::now();
+    e.forward(&probe, 2, false)?;
+    let orig_probe = e.all_logits[..nk * vocab].to_vec();
+    let tprobe = t2.elapsed().as_secs_f64();
+    println!(
+        "HARNESS ledger {np} prompt + {nd} decoded = {n} tokens | probe {nk} teacher-forced tokens | original on {path}: prefill {tp:.1} s, decode {tdec:.1} s ({:.3} s/token), probe {tprobe:.1} s",
+        tdec / nd.max(1) as f64
+    );
+    println!("TARGETS bit-identical rebuilds | KEEL adjacent-level code flips <= 0.5% | probe KL <= 1e-4 | probe top-1 >= 99.5%");
+    let pf = |ok: bool| if ok { "PASS" } else { "FAIL" };
+    let softmax64 = |x: &[f32]| -> Vec<f64> {
+        let mx = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let ex: Vec<f64> = x.iter().map(|&a| (a as f64 - mx).exp()).collect();
+        let z: f64 = ex.iter().sum();
+        ex.into_iter().map(|a| a / z).collect()
+    };
+    let kl = |p: &[f32], q: &[f32]| -> f64 {
+        let (a, b) = (softmax64(p), softmax64(q));
+        a.iter().zip(&b).map(|(&x, &y)| if x > 0.0 { x * (x / y.max(1e-300)).ln() } else { 0.0 }).sum::<f64>().max(0.0)
+    };
+    // rows, KEEL codes and the probe of the cache now in `e` against the original (the probe moves the position)
+    let compare = |e: &mut cube_engine::Engine, tag: &str| -> Result<()> {
+        // ---- rows against the original: prompt rows (prefill-written) and decoded rows (decode-written)
+        let (mut acc_p, mut acc_d) = ([0f64; 4], [0f64; 4]); // K err, K ref, V err, V ref
+        let mut worst = (0usize, 0f64);
+        for l in 0..nl {
+            let (lo, ok_, ov) = &orig_rows[l];
+            let (lo2, gk, gv) = rows_of(&e, l);
+            anyhow::ensure!(*lo == lo2, "row ranges");
+            let mut lay = [0f64; 2];
+            for p in *lo..n {
+                let acc = if p < np { &mut acc_p } else { &mut acc_d };
+                for d in 0..kvd {
+                    let i = (p - lo) * kvd + d;
+                    let (ek, ev) = ((gk[i] - ok_[i]) as f64, (gv[i] - ov[i]) as f64);
+                    acc[0] += ek * ek;
+                    acc[1] += (ok_[i] as f64).powi(2);
+                    acc[2] += ev * ev;
+                    acc[3] += (ov[i] as f64).powi(2);
+                    lay[0] += ev * ev;
+                    lay[1] += (ov[i] as f64).powi(2);
+                }
+            }
+            let rl = (lay[0] / lay[1].max(1e-30)).sqrt();
+            if rl > worst.1 {
+                worst = (l, rl);
+            }
+        }
+        let rel = |a: &[f64; 4], i: usize| (a[i] / a[i + 1].max(1e-30)).sqrt();
+        println!(
+            "ROWS {tag} vs original, all layers: prompt rows K {:.2e} V {:.2e} | decoded rows K {:.2e} V {:.2e} | worst layer V: {} ({:.2e})",
+            rel(&acc_p, 0),
+            rel(&acc_p, 2),
+            rel(&acc_d, 0),
+            rel(&acc_d, 2),
+            worst.0,
+            worst.1
+        );
+        // ---- KEEL codes under the original's frozen means
+        for (ci, c) in cfgs.iter().enumerate() {
+            let hi = n.saturating_sub(c.window).max(c.sinks);
+            // [same, adjacent, further] for K and V, prompt / decoded rows
+            let mut cnt = [[[0u64; 3]; 2]; 2];
+            for (fi, &l) in full.iter().enumerate() {
+                let (mk, mv, (ok_, ov)) = &keel_orig[ci][fi];
+                let (gk, gv) = e.keel_code_rows(l, c.sinks, hi, c, &(mk.clone(), mv.clone()));
+                for (w, (g, o0)) in [(&gk, ok_), (&gv, ov)].into_iter().enumerate() {
+                    for (i, (&x, &y)) in g.iter().zip(o0.iter()).enumerate() {
+                        let seg = usize::from(c.sinks + i / kvd >= np);
+                        let dlt = (x as i32 - y as i32).unsigned_abs();
+                        cnt[seg][w][dlt.min(2) as usize] += 1;
+                    }
+                }
+            }
+            for (seg, name) in [(0usize, "prompt rows"), (1, "decoded rows")] {
+                let tot: Vec<u64> = (0..2).map(|w| cnt[seg][w].iter().sum::<u64>().max(1)).collect();
+                if cnt[seg][0].iter().sum::<u64>() == 0 {
+                    continue;
+                }
+                let pct = |w: usize, j: usize| 100.0 * cnt[seg][w][j] as f64 / tot[w] as f64;
+                let adj = pct(0, 1).max(pct(1, 1));
+                println!(
+                    "KEEL {} {tag} codes vs original, {name}: K adjacent {:.3}% further {:.4}% | V adjacent {:.3}% further {:.4}% -> adjacent <= 0.5%: {}",
+                    specs[ci],
+                    pct(0, 1),
+                    pct(0, 2),
+                    pct(1, 1),
+                    pct(1, 2),
+                    pf(adj <= 0.5)
+                );
+            }
+        }
+        // ---- probe: the same teacher-forced tokens from the rebuilt cache
+        let kl_last = kl(&orig_last, &e.logits);
+        let top_last = am(&orig_last) == am(&e.logits);
+        e.forward(&probe, 2, false)?;
+        let mut kls: Vec<f64> = Vec::with_capacity(nk);
+        let mut agree = 0usize;
+        for i in 0..nk {
+            let (po, pr) = (&orig_probe[i * vocab..(i + 1) * vocab], &e.all_logits[i * vocab..(i + 1) * vocab]);
+            kls.push(kl(po, pr));
+            agree += usize::from(am(po) == am(pr));
+        }
+        let mean = kls.iter().sum::<f64>() / nk as f64;
+        let mut srt = kls.clone();
+        srt.sort_by(|a, b| a.total_cmp(b));
+        let q = |f: f64| srt[((nk - 1) as f64 * f).round() as usize];
+        let top1 = 100.0 * agree as f64 / nk as f64;
+        println!(
+            "PROBE {tag}: KL mean {mean:.2e} (p50 {:.1e} p90 {:.1e} p99 {:.1e} max {:.1e}) -> <= 1e-4: {} | top-1 {agree}/{nk} = {top1:.2}% -> >= 99.5%: {} | last ledger token: KL {kl_last:.1e}, top-1 {}",
+            q(0.5),
+            q(0.9),
+            q(0.99),
+            q(1.0),
+            pf(mean <= 1e-4),
+            pf(top1 >= 99.5),
+            if top_last { "same" } else { "different" }
+        );
+            Ok(())
+    };
+    // ---- the CPU engine's own floor: the same tokens through other schedules of the same engine
+    if !flag("--no-floor") {
+        // A: the decoded tokens again, as one batch after the prompt (prompt rows untouched)
+        Backend::set_pos(&mut e, np)?;
+        let tf = Instant::now();
+        e.forward(&ledger[np..], 1, false)?;
+        println!("FLOOR A = {path}, the {nd} decoded tokens re-run as one batch over the original prompt rows ({:.1} s):", tf.elapsed().as_secs_f64());
+        compare(&mut e, "floorA")?;
+        // B: the whole ledger again, in 512-token pieces from position 0 (the engine's usual prefill schedule)
+        Backend::reset(&mut e);
+        let tf = Instant::now();
+        let mut i = 0;
+        while i < n {
+            let k = (n - i).min(512);
+            e.forward(&ledger[i..i + k], u8::from(i + k == n), false)?;
+            i += k;
+        }
+        println!("FLOOR B = {path}, the whole {n}-token ledger re-run in 512-token pieces ({:.1} s):", tf.elapsed().as_secs_f64());
+        compare(&mut e, "floorB")?;
+    }
+    for mode in &modes {
+        if mode == "lm" {
+            // the ledger rebuilt by the device forward in one call (4,096-row passes), twice
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                Backend::reset(&mut e);
+                let tr = Instant::now();
+                e.forward(&ledger, 1, false)?;
+                runs.push((tr.elapsed().as_secs_f64(), e.logits.clone(), kv_digest(&e, n)));
+            }
+            let ldiff = runs[0].1.iter().zip(&runs[1].1).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let kv_same = runs[0].2.iter().zip(&runs[1].2).filter(|(x, y)| x == y).count();
+            println!(
+                "DETERMINISM lm: {} (logits {ldiff} differing, K/V hash {kv_same}/{nl} layers; rebuild {:.1} s and {:.1} s)",
+                pf(ldiff == 0 && kv_same == nl),
+                runs[0].0,
+                runs[1].0
+            );
+            if let Some(st) = e.lm_stats() {
+                println!("  device: {st}");
+            }
+            compare(&mut e, "lm")?;
+            continue;
+        }
+        let precise = mode == "precise";
+        let tag = if precise { "precise" } else { "fast" };
+        let ro = cube_gpu::RebuildOpts { prof: false, io_threads, precise, routes: true };
+        // ---- determinism: two rebuilds, hashed
+        Backend::reset(&mut e);
+        let r1 = cube_gpu::rebuild(&mut e, &ledger, &ro)?;
+        let (l1, h1) = (e.logits.clone(), kv_digest(&e, n));
+        Backend::reset(&mut e);
+        let r2 = cube_gpu::rebuild(&mut e, &ledger, &ro)?;
+        let (l2, h2) = (e.logits.clone(), kv_digest(&e, n));
+        let ldiff = l1.iter().zip(&l2).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let kv_same = h1.iter().zip(&h2).filter(|(x, y)| x == y).count();
+        let rt_same = r1.routes.iter().zip(&r2.routes).filter(|(x, y)| x == y).count();
+        let det = ldiff == 0 && kv_same == nl && rt_same == nl;
+        println!(
+            "DETERMINISM {tag}: {} (logits {} differing, K/V hash {kv_same}/{nl} layers, experts {rt_same}/{nl} layers; rebuild {:.1} s)",
+            pf(det),
+            ldiff,
+            r2.ms_total / 1e3
+        );
+        compare(&mut e, tag)?;
+    }
+    Ok(())
+}
+
+/// `cube memory-check <vault>`: a chat that outgrows a small context folds its oldest batch into the conversation memory,
+/// with the summary prompt read from the KV cache, and the reply still completes.
+fn memory_check(a: &[String]) -> Result<()> {
+    use serde_json::json;
+    let vdir = a.get(2).context("cube memory-check <vault>")?;
+    let p = cube_core::paths::Paths::discover();
+    p.ensure_dirs();
+    let mut cfg = cube_core::paths::Config(cube_core::paths::defaults());
+    cfg.set("vault", json!(vdir));
+    for (k, v) in [("ctx", json!(4096)), ("max_new", json!(32)), ("memory_batch", json!(1200)), ("memory_tokens", json!(256)), ("greedy", json!(true)), ("draft", json!("none")), ("max_continues", json!(0)), ("kv_ledger", json!(false)), ("think", json!(false))] {
+        cfg.set(k, v);
+    }
+    let mut s = cube_core::session::Session::open(&p, &cfg)?;
+    let tools = cube_core::tools::Tools::load(&p, "python");
+    let mut hist: Vec<serde_json::Value> = Vec::new();
+    for i in 0..56 {
+        hist.push(json!({"role": "user", "content": format!("message {i}: the quick brown fox jumps over the lazy dog, then counts sheep number {i} twice")}));
+        if hist.len() < 111 {
+            hist.push(json!({"role": "assistant", "content": format!("reply {i}: noted, sheep {i} counted and the fox is still jumping over the dog")}));
+        }
+    }
+    let mut events = Vec::new();
+    // turn 1: the history minus the last exchange fits; turn 2 does not
+    let cut = hist.len() / 2;
+    let (n1, st1) = s.reply(&p, &hist[..cut], "", &tools, &[], 0, &mut |e| if let cube_core::session::Event::Act(j) = &e { if j["ev"] == "memory" { println!("(turn 1 summarised already)") } }, &|| false)?;
+    println!("turn 1: {st1}");
+    let mut h2 = hist[..cut].to_vec();
+    h2.extend(n1);
+    h2.extend_from_slice(&hist[cut + 1..]);
+    let (_, st2) = s.reply(&p, &h2, "", &tools, &[], 0, &mut |e| if let cube_core::session::Event::Tool(t) | cube_core::session::Event::Thinking(t) = &e { events.push(t.clone()) } else if let cube_core::session::Event::Act(j) = &e { if j["ev"] == "memory" { events.push(format!("MEMORY dropped {} : {} words", j["dropped"], j["text"].as_str().unwrap_or("").split_whitespace().count())) } }, &|| false)?;
+    for e in &events {
+        print!("{e}{}", if e.ends_with('\n') { "" } else { "\n" });
+    }
+    println!("turn 2: {st2}");
+    let ok = events.iter().any(|e| e.starts_with("MEMORY dropped")) && s.memory.is_some();
+    println!("memory: {}", if ok { "PASS" } else { "FAIL" });
+    Ok(())
+}
+
+/// `cube ledger-check <vault> [--keel SPEC] [--kv16] [--n N]`: the conversation ledger restores the cache exactly.
+/// Continuous run vs save -> reset -> load, then the same next tokens: logits must be bit-identical.
+fn ledger_check(a: &[String]) -> Result<()> {
+    use cube_engine::Backend;
+    let vdir = a.get(2).context("cube ledger-check <vault> [--keel SPEC] [--kv16] [--n N]")?;
+    let flag = |k: &str| a.iter().any(|x| x == k);
+    let val = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let n: usize = val("--n").and_then(|x| x.parse().ok()).unwrap_or(300);
+    let keel = val("--keel");
+    let mk = || -> Result<cube_engine::Engine> {
+        let xmb: f64 = val("--expert-mb").and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        let o = cube_engine::model::Options { ctx: 2048, kv16: flag("--kv16"), expert_cache_mb: xmb, ..Default::default() };
+        let mut e = cube_engine::Engine::open(Vault::open(vdir)?, o)?;
+        // the device expert tier's host stand-in (gpt-oss): the warm-up fills it as it would the VRAM tier
+        if let Some(n) = val("--dev-experts-cpu").and_then(|x| x.parse::<usize>().ok()) {
+            let d = cube_engine::model::HostExperts::new(&e.m, n)?;
+            e.attach_expert_device(Box::new(d));
+        }
+        if let Some(sp) = &keel {
+            let r = e.keel(&["SET", sp]).unwrap_or_default();
+            anyhow::ensure!(r.starts_with("OK"), "keel: {r}");
+            e.ledger_keep_codes();
+        }
+        Ok(e)
+    };
+    let vocab = Vault::open(vdir)?.meta().vocab as u32;
+    let mut seed = 12345u64;
+    let mut toks: Vec<u32> = (0..n + 40).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 33) as u32) % vocab }).collect();
+    let feed = |e: &mut cube_engine::Engine, t: &[u32]| -> Result<()> {
+        for c in t.chunks(64) {
+            Backend::forward(e, c, 1, false)?;
+        }
+        Ok(())
+    };
+    let run_tail = |e: &mut cube_engine::Engine, t: &[u32]| -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::new();
+        for &x in t {
+            Backend::forward(e, &[x], 1, false)?;
+            out.push(Backend::logits(e).to_vec());
+        }
+        Ok(out)
+    };
+    let dir = std::env::temp_dir().join(format!("cube_ledger_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // A: one continuous run
+    let mut ea = mk()?;
+    feed(&mut ea, &toks[..n])?;
+    let la = run_tail(&mut ea, &toks[n..n + 40])?;
+    // B: same prefix, save, reset, load, same tail
+    let mut eb = mk()?;
+    feed(&mut eb, &toks[..n])?;
+    let rep = Backend::save_ledger(&mut eb, &dir, &toks[..n])?;
+    Backend::reset(&mut eb);
+    if flag("--corrupt") {
+        // negative control: flip one byte near the end of the batch file (a coded row, or the last exact row)
+        let f = dir.join("b0000.ckl");
+        let mut b = std::fs::read(&f)?;
+        let i = b.len() - 100;
+        b[i] ^= 0x5a;
+        std::fs::write(&f, b)?;
+    }
+    let saved_freq = eb.expert_freq();
+    let mut eb2 = mk()?;
+    let r = Backend::load_ledger(&mut eb2, &dir, &toks[..n + 1], 0)?;
+    // experts: the caches filled from the frequencies saved with the ledger (the prompt never passed through them)
+    let warm = Backend::ledger_warm(&mut eb2, &dir);
+    // the background RAM fill: all of it before the placement check and the tail (so the tail compares like for like)
+    eb2.warm_wait();
+    let placed = eb2.expert_placement();
+    let t0 = eb2.expert_tiers();
+    let lb = run_tail(&mut eb2, &toks[n..n + 40])?;
+    let warm_tiers = eb2.expert_tiers().zip(t0).map(|(a, b)| (a.0 - b.0, a.1 - b.1, a.2 - b.2));
+    // the same restore without the warm-up: where the tail's experts come from then
+    let cold_tiers = if warm.is_some() {
+        let mut e3 = mk()?;
+        Backend::load_ledger(&mut e3, &dir, &toks[..n + 1], 0)?;
+        let t0 = e3.expert_tiers();
+        run_tail(&mut e3, &toks[n..n + 40])?;
+        e3.expert_tiers().zip(t0).map(|(a, b)| (a.0 - b.0, a.1 - b.1, a.2 - b.2))
+    } else {
+        None
+    };
+    let same = la.iter().zip(&lb).filter(|(x, y)| x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits())).count();
+    println!("{rep}");
+    println!("restored {r} of {n} positions; next-token logits bit-identical for {same}/40 tokens: {}", if r == n && same == 40 { "PASS" } else { "FAIL" });
+    match (warm, saved_freq) {
+        (Some(Ok(w)), Some(_)) => {
+            let num = |tag: &str| w.split(tag).next().and_then(|x| x.rsplit(' ').next()).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+            let (into_dev, into_ram) = (num(" into VRAM"), num(" into RAM"));
+            println!("{w}: {}", if into_ram + into_dev > 0 { "PASS" } else { "FAIL (nothing warmed)" });
+            if let Some(ws) = eb2.warm_status() {
+                println!("{ws}");
+            }
+            if let Some((nd, nr, both, below)) = placed {
+                println!("placement: {nd} in VRAM, {nr} in RAM, {both} in both, {below} VRAM experts ranked below a RAM expert: {}", if both == 0 && below == 0 { "PASS" } else { "FAIL" });
+            }
+            if let (Some(wt), Some(ct)) = (warm_tiers, cold_tiers) {
+                // information only: a tiny model's caches fill within a token either way
+                println!("tail experts after the restore (RAM / device / disk): warmed {} / {} / {}, not warmed {} / {} / {}", wt.0, wt.1, wt.2, ct.0, ct.1, ct.2);
+            }
+        }
+        (Some(Err(e)), _) => println!("experts not warmed ({e:#}): FAIL"),
+        (None, Some(_)) => println!("experts not warmed (no frequencies in the ledger): FAIL"),
+        _ => {}
+    }
+    // C: a prompt that diverges at m: KEEL off restores to m exactly (engines without rings)
+    let m = n * 2 / 3;
+    toks[m] = (toks[m] + 1) % vocab;
+    let mut ec = mk()?;
+    let rc = Backend::load_ledger(&mut ec, &dir, &toks[..n + 1], 0)?;
+    feed(&mut ec, &toks[rc..n])?;
+    let lc = run_tail(&mut ec, &toks[n..n + 8])?;
+    let mut ed = mk()?;
+    feed(&mut ed, &toks[..n])?;
+    let ld = run_tail(&mut ed, &toks[n..n + 8])?;
+    let same2 = lc.iter().zip(&ld).filter(|(x, y)| x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits())).count();
+    if keel.is_some() || ec.wants_ring_marks() {
+        // KEEL codes rows past its hot window and sliding rings keep only their last rows: only a marked position
+        // restores exactly, and there is none before m
+        println!("diverging prompt: restored {rc} (expect 0: no restore point before position {m}): {}", if rc == 0 { "PASS" } else { "FAIL" });
+    } else {
+        println!("diverging prompt: restored {rc} (expect {m}); logits bit-identical to a fresh run for {same2}/8 tokens: {}", if rc == m && same2 == 8 { "PASS" } else { "FAIL" });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// serve `REBUILD`: the GPU layer-major rebuild -> "<ms total> <position> <precise|fast>"
+fn rebuild_hook(e: &mut cube_engine::Engine, toks: &[u32], precise: bool) -> Result<String> {
+    let r = cube_gpu::rebuild(e, toks, &cube_gpu::RebuildOpts { prof: false, io_threads: 4, precise, routes: false })?;
+    if let Some(w) = cube_core::session::warm_after_rebuild(e, &r) {
+        eprintln!("{w}");
+    }
+    Ok(format!("{:.0} {} {}", r.ms_total, e.pos, if precise { "precise" } else { "fast" }))
+}
+
 fn serve(a: &[String]) -> Result<()> {
+    cube_engine::model::REBUILD_HOOK.set(rebuild_hook).ok();
     let vdir = a.get(2).context(USAGE)?;
     let (o, threads, log) = engine_opts(a, 3, &mut Vec::new())?;
     let t0 = Instant::now();
@@ -865,7 +1423,15 @@ fn serve(a: &[String]) -> Result<()> {
         if let Some(p) = &pt {
             e.attach_patches(p.clone());
         }
-        if let Some(d) = attach_dev_experts(a, &mut e)? {
+        if a.iter().any(|x| x == "--gpu-lm") {
+            // gpt-oss: every forward on the rebuild's row-independent kernels, the cache on the GPU
+            eprintln!("{}", cube_gpu::attach_lm(&mut e, 0, 4000, 8, 4096, 5400, false)?);
+        } else if a.iter().any(|x| x == "--kv-dev") {
+            // before the expert tiers: they take the VRAM that is left
+            eprintln!("{}", cube_gpu::attach_kv_dev(&mut e)?);
+        }
+        if e.lm_attached() {
+        } else if let Some(d) = attach_dev_experts(a, &mut e)? {
             eprintln!("expert tier: {d}");
         }
         if let Some(d) = attach_offload(a, &mut e)? {
@@ -878,7 +1444,7 @@ fn serve(a: &[String]) -> Result<()> {
             }
             e.attach_prefix(Box::new(g));
         }
-        let rm = if e.has_ring() { Some(e.opt.kv_margin) } else { None };
+        let rm = if e.has_ring() && !e.lm_attached() { Some(e.opt.kv_margin) } else { None };
         (Box::new(e), rm)
     };
     let logf = match &log { Some(p) => Some(std::fs::OpenOptions::new().create(true).append(true).open(p)?), None => None };
@@ -986,6 +1552,7 @@ fn chat(a: &[String]) -> Result<()> {
     cfg.set("vault", serde_json::json!(cube_core::paths::canon(std::path::Path::new(vault)).to_string_lossy().into_owned()));
     let mut prompt: Option<String> = None;
     let mut count = false; // --count: print the prompt's token count (system, tools, history) and exit before generating
+    let mut conv: Option<String> = None; // --conv ID: keep the KV cache in data/kv_ledger/ID and restore it next time
     let mut use_file: Option<Option<std::path::PathBuf>> = None;
     let mut i = 3;
     while i < a.len() {
@@ -995,8 +1562,16 @@ fn chat(a: &[String]) -> Result<()> {
             "--tools" => { cfg.set("enabled_plugins", serde_json::json!(v.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>())); i += 1; }
             "--think" => cfg.set("think", serde_json::json!(true)),
             "--no-think" => cfg.set("think", serde_json::json!(false)),
-            "--greedy" => cfg.set("greedy", serde_json::json!(true)),
+            // --greedy [on|off|auto] (bare: on)
+            "--greedy" => match v.as_str() {
+                "auto" => { cfg.set("greedy", serde_json::json!("auto")); i += 1; }
+                "on" | "off" => { cfg.set("greedy", serde_json::json!(v == "on")); i += 1; }
+                _ => cfg.set("greedy", serde_json::json!(true)),
+            },
             "--max-new" => { cfg.set("max_new", serde_json::json!(v.parse::<i64>()?)); i += 1; }
+            "--continues" => { cfg.set("max_continues", serde_json::json!(v.parse::<i64>()?)); i += 1; }
+            "--conv" => { conv = Some(v); i += 1; }
+            "--fast-reload" => { cfg.set("fast_reload", serde_json::json!(v)); i += 1; }
             "--ctx" => { cfg.set("ctx", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--seed" => { cfg.set("seed", serde_json::json!(v.parse::<u64>()?)); i += 1; }
             "--mode" => { cfg.set("mode", serde_json::json!(v)); i += 1; }
@@ -1010,6 +1585,8 @@ fn chat(a: &[String]) -> Result<()> {
             "--kv-cache-mb" => { cfg.set("kv_cache_mb", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--tool-rounds" => { cfg.set("max_tool_rounds", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--gpu-hold" => { cfg.set("gpu_hold", serde_json::json!(v)); i += 1; }
+            "--keel" => { cfg.set("keel", serde_json::json!(v)); i += 1; }
+            "--kv-dev" => { cfg.set("kv_dev", serde_json::json!(v)); i += 1; }
             "--route-probe" => cfg.set("route_probe", serde_json::json!(true)),
             "--expert-read-threads" => { cfg.set("expert_read_threads", serde_json::json!(v.parse::<i64>()?)); i += 1; }
             "--no-overlap" => cfg.set("no_expert_overlap", serde_json::json!(true)),
@@ -1065,6 +1642,7 @@ fn chat(a: &[String]) -> Result<()> {
             }
         };
         use std::io::Write;
+        s.spec.ledger = conv.as_deref().and_then(|c| cube_core::session::ledger_dir(&p, &cfg, c));
         let (new, stats) = s.reply(&p, &history, &cfg.str("system"), &tools, &enabled, cfg.i64("max_tool_rounds").max(0) as usize, &mut |e| { on(e); let _ = std::io::stdout().flush(); }, &|| false)?;
         println!("\n[{stats}]");
         history.extend(new);
@@ -1321,7 +1899,7 @@ fn chat_bench(a: &[String]) -> Result<()> {
     let t0 = Instant::now();
     let mut s = Session::open(&p, &cfg)?;
     println!("CHAT-BENCH {} mode={} open_s={:.1}\n  {}", s.name, cfg.str("mode"), t0.elapsed().as_secs_f64(), s.how);
-    let tools = Tools { list: Vec::new(), artifacts: std::sync::Arc::new(cube_core::tools::artifact::Artifacts::new(p.artifacts())) };
+    let tools = Tools { list: Vec::new(), extra: Default::default(), artifacts: std::sync::Arc::new(cube_core::tools::artifact::Artifacts::new(p.artifacts())) };
     let mut per_round = Vec::new();
     for r in 1..=rounds {
         let mut sp = Vec::new();
@@ -1426,6 +2004,358 @@ fn draftcheck(a: &[String]) -> Result<()> {
 }
 
 /// `cube kvcheck <vault>`: save_kv / load_kv round trip on the engine's own path.
+/// `cube rebuild <vault>`: layer-major prefill of whole prompts on the GPU (gpt-oss), timed per length, with an optional
+/// check against the CPU engine's own prefill (cached in a reference file, so later runs reuse it).
+fn rebuild_cmd(a: &[String]) -> Result<()> {
+    use cube_engine::Backend;
+    let vdir = a.get(2).context(USAGE)?;
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let flag = |k: &str| a.iter().any(|x| x == k);
+    let lens: Vec<usize> = match opt("--tokens") {
+        Some(x) if x == "none" => Vec::new(),
+        Some(x) => x.split(',').map(|x| x.trim().parse()).collect::<std::result::Result<_, _>>()?,
+        None => vec![4096, 32768],
+    };
+    let check: usize = opt("--check").map_or(Ok(0), |x| x.parse())?;
+    let threads: usize = opt("--threads").map_or(Ok(0), |x| x.parse())?;
+    let io_threads: usize = opt("--io-threads").map_or(Ok(4), |x| x.parse())?;
+    let modes: Vec<bool> = opt("--modes")
+        .unwrap_or_else(|| if flag("--precise") { "precise".into() } else { "fast".into() })
+        .split(',')
+        .map(|m| match m.trim() {
+            "fast" => Ok(false),
+            "precise" => Ok(true),
+            x => Err(anyhow::anyhow!("--modes: fast or precise, not {x}")),
+        })
+        .collect::<Result<_>>()?;
+    let prof = !flag("--no-prof");
+    if threads > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
+    }
+    let v = Vault::open(vdir)?;
+    let maxlen = lens.iter().copied().chain([check]).max().unwrap_or(0);
+    let ctx: usize = opt("--ctx").map_or(Ok(maxlen + 64), |x| x.parse())?;
+    // no RAM tiers: the page cache keeps what it can of the experts for the rebuild's reads
+    let o = cube_engine::Options { ctx, kv16: flag("--kv16"), resident_mb: 0.0, expert_cache_mb: 0.0, threads, batch: check.max(1), ..Default::default() };
+    // prompt tokens: the text file repeated, or a fixed pseudo-random sequence
+    let toks: Vec<u32> = match opt("--text") {
+        Some(f) => {
+            let tk = cube_core::template::Tok::from_vault(&v)?;
+            let text = std::fs::read_to_string(&f).with_context(|| format!("cannot read {f}"))?;
+            let one = tk.encode(&text)?;
+            anyhow::ensure!(!one.is_empty(), "{f}: no tokens");
+            one.iter().copied().cycle().take(maxlen).collect()
+        }
+        None => {
+            let vs = v.meta().vocab as u64;
+            let mut x = 0x2545F4914F6CDD1Du64;
+            (0..maxlen)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % vs.min(199_998)) as u32
+                })
+                .collect()
+        }
+    };
+    let t0 = Instant::now();
+    let mut e = cube_engine::Engine::open(v, o)?;
+    if flag("--kv-dev") {
+        println!("{}", cube_gpu::attach_kv_dev(&mut e)?);
+    }
+    println!("engine open {:.1}s; GPU kernels:", t0.elapsed().as_secs_f64());
+    let t1 = Instant::now();
+    print!("{}", cube_gpu::rebuild_kernel_check(&e.vault, 0, 16)?);
+    println!("(first GPU use incl. NVRTC compile {:.1}s)", t1.elapsed().as_secs_f64());
+    let ro = |precise: bool, routes: bool| cube_gpu::RebuildOpts { prof, io_threads, precise, routes };
+    if check > 0 {
+        let toks_c = &toks[..check];
+        let m = e.m.clone();
+        let kvd = m.kv_heads * m.head_dim;
+        let full: Vec<usize> = (0..m.layers).filter(|&l| !e.is_sliding_layer(l)).collect();
+        let slid: Vec<usize> = (0..m.layers).filter(|&l| e.is_sliding_layer(l)).collect();
+        let pick: Vec<usize> = [full.first(), full.last(), slid.first(), slid.last()].into_iter().flatten().copied().collect();
+        let lo_of = |e: &cube_engine::Engine, l: usize| check.saturating_sub(e.kv_capacity(l).min(check));
+        // ---- the reference: CPU engine prefill, or its saved copy
+        let rfile = opt("--ref").unwrap_or_else(|| format!("data/logs/rebuild_ref_{check}.bin"));
+        let thash = toks_c.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+        let want = format!("RBREF1 {check} {thash:016x} {} {} {} {}", m.vocab, m.layers, kvd, o_kv16_tag(&e));
+        let cached = std::fs::read(&rfile).ok().and_then(|b| RefData::parse(&b, &want));
+        let rd = match cached {
+            Some(r) => {
+                println!("reference: {rfile} (CPU prefill of these {check} tokens, saved earlier)");
+                r
+            }
+            None => {
+                e.route_log = Some(vec![Vec::new(); m.layers]);
+                let tc = Instant::now();
+                e.forward(toks_c, 1, false)?;
+                let cpu_s = tc.elapsed().as_secs_f64();
+                let routes = e.route_log.take().unwrap_or_default();
+                let mut kv = Vec::new();
+                for &l in &pick {
+                    let lo = lo_of(&e, l);
+                    let (mut kk, mut vv) = (vec![0f32; (check - lo) * kvd], vec![0f32; (check - lo) * kvd]);
+                    for p in lo..check {
+                        e.kv_row(l, p, &mut kk[(p - lo) * kvd..(p - lo + 1) * kvd], &mut vv[(p - lo) * kvd..(p - lo + 1) * kvd]);
+                    }
+                    kv.push((l, lo, kk, vv));
+                }
+                let r = RefData { cpu_s, logits: e.logits.clone(), kv, routes };
+                if let Err(err) = std::fs::write(&rfile, r.bytes(&want)) {
+                    println!("(reference not saved to {rfile}: {err})");
+                } else {
+                    println!("reference: CPU prefill of {check} tokens in {cpu_s:.1}s, saved to {rfile}");
+                }
+                r
+            }
+        };
+        let kk_ = m.moe.as_ref().map_or(4, |mo| mo.top_k);
+        for &precise in &modes {
+            Backend::reset(&mut e);
+            let r = cube_gpu::rebuild(&mut e, toks_c, &ro(precise, true))?;
+            let tag = if precise { "precise" } else { "fast" };
+            let lg = &e.logits;
+            let am = |x: &[f32]| x.iter().enumerate().fold(0usize, |b, (i, &y)| if y > x[b] { i } else { b });
+            let (mut num, mut den, mut mx) = (0f64, 0f64, 0f32);
+            for (x, y) in lg.iter().zip(&rd.logits) {
+                num += ((x - y) as f64).powi(2);
+                den += (*y as f64).powi(2);
+                mx = mx.max((x - y).abs());
+            }
+            let top = |x: &[f32]| {
+                let mut i: Vec<usize> = (0..x.len()).collect();
+                i.sort_by(|&a, &b| x[b].total_cmp(&x[a]));
+                i.truncate(10);
+                i
+            };
+            let (ta, tb) = (top(lg), top(&rd.logits));
+            let overlap = ta.iter().filter(|x| tb.contains(x)).count();
+            println!(
+                "CHECK {tag} {check} tokens: CPU prefill {:.1}s vs rebuild {:.2}s | logits rel L2 {:.2e}, max |d| {mx:.3}, argmax {} vs {} ({}), top-10 overlap {overlap}/10",
+                rd.cpu_s,
+                r.ms_total / 1e3,
+                (num / den.max(1e-30)).sqrt(),
+                am(lg),
+                am(&rd.logits),
+                if am(lg) == am(&rd.logits) { "same" } else { "DIFFERENT" }
+            );
+            // routes: tokens whose expert set differs from the CPU's, per layer, and each token's first such layer
+            let mut first_flip = vec![usize::MAX; check];
+            let mut per_layer = Vec::new();
+            if rd.routes.len() == m.layers && r.routes.len() == m.layers {
+                for l in 0..m.layers {
+                    let (c, g) = (&rd.routes[l], &r.routes[l]);
+                    let mut n = 0;
+                    for t in 0..check.min(c.len() / kk_).min(g.len() / kk_) {
+                        let mut a: Vec<i32> = c[t * kk_..(t + 1) * kk_].iter().map(|&x| x as i32).collect();
+                        let mut b: Vec<i32> = g[t * kk_..(t + 1) * kk_].to_vec();
+                        a.sort_unstable();
+                        b.sort_unstable();
+                        if a != b {
+                            n += 1;
+                            first_flip[t] = first_flip[t].min(l);
+                        }
+                    }
+                    per_layer.push(n);
+                }
+                println!(
+                    "CHECK {tag} routes: tokens with a different expert set than the CPU, per layer: {} | tokens flipped in some layer: {} of {check}",
+                    per_layer.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "),
+                    first_flip.iter().filter(|&&x| x != usize::MAX).count()
+                );
+            }
+            // K/V: overall, per-row spread, and split by tokens never flipped before this layer
+            let (mut rk, mut rv) = (vec![0f32; kvd], vec![0f32; kvd]);
+            for (l, lo, kk, vv) in &rd.kv {
+                let rows = check - lo;
+                let mut errs: [Vec<f64>; 2] = [Vec::with_capacity(rows), Vec::with_capacity(rows)];
+                let mut acc = [[0f64; 4]; 2]; // [K|V][clean err, clean ref, flipped err, flipped ref]
+                for p in *lo..check {
+                    e.kv_row(*l, p, &mut rk, &mut rv);
+                    let clean = first_flip[p] >= *l;
+                    for (w, (got, refr)) in [(&rk, kk), (&rv, vv)].into_iter().enumerate() {
+                        let (mut se, mut sr) = (0f64, 0f64);
+                        for d in 0..kvd {
+                            let x = refr[(p - lo) * kvd + d] as f64;
+                            se += (got[d] as f64 - x).powi(2);
+                            sr += x * x;
+                        }
+                        errs[w].push((se / sr.max(1e-30)).sqrt());
+                        let o = if clean { 0 } else { 2 };
+                        acc[w][o] += se;
+                        acc[w][o + 1] += sr;
+                    }
+                }
+                let q = |v: &mut Vec<f64>, f: f64| {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    v[((v.len() - 1) as f64 * f).round() as usize]
+                };
+                let nflip = (*lo..check).filter(|&p| first_flip[p] < *l).count();
+                for (w, name) in [(0usize, "K"), (1, "V")] {
+                    let all = ((acc[w][0] + acc[w][2]) / (acc[w][1] + acc[w][3]).max(1e-30)).sqrt();
+                    let clean = (acc[w][0] / acc[w][1].max(1e-30)).sqrt();
+                    let flip = if nflip > 0 { format!("{:.2e}", (acc[w][2] / acc[w][3].max(1e-30)).sqrt()) } else { "-".into() };
+                    let ev = &mut errs[w];
+                    let (p50, p90, p99, pmax) = (q(ev, 0.5), q(ev, 0.9), q(ev, 0.99), q(ev, 1.0));
+                    let over = ev.iter().filter(|&&x| x > 0.05).count();
+                    println!(
+                        "CHECK {tag} layer {l} ({}, rows {lo}..{check}) {name}: rel L2 {all:.2e} | per row p50 {p50:.1e} p90 {p90:.1e} p99 {p99:.1e} max {pmax:.1e}, rows > 5%: {over} | tokens routed like the CPU so far: {clean:.2e} ({} rows), others: {flip} ({nflip} rows)",
+                        if e.is_sliding_layer(*l) { "sliding" } else { "full" },
+                        rows - nflip
+                    );
+                }
+            }
+            print!("{}", r.text());
+        }
+        Backend::reset(&mut e);
+    }
+    let repeat = flag("--repeat");
+    for &precise in &modes {
+        for &n in &lens {
+            if repeat {
+                // determinism: two rebuilds of the same tokens, compared bit for bit (logits, every token's experts,
+                // every cached K/V row)
+                let tag = if precise { "precise" } else { "fast" };
+                let mut runs = Vec::new();
+                for _ in 0..2 {
+                    let r = cube_gpu::rebuild(&mut e, &toks[..n], &ro(precise, true))?;
+                    print!("{}", r.text());
+                    let lg = e.logits.clone();
+                    let kv = kv_digest(&e, n);
+                    runs.push((lg, r.routes, kv));
+                    Backend::reset(&mut e);
+                }
+                let (a0, b0) = (&runs[0], &runs[1]);
+                let ldiff = a0.0.iter().zip(&b0.0).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let rsame = a0.1.iter().zip(&b0.1).filter(|(x, y)| x == y).count();
+                let ksame = a0.2.iter().zip(&b0.2).filter(|(x, y)| x == y).count();
+                println!(
+                    "DETERMINISM {tag} T={n}: logits {} | expert choices identical in {rsame}/{} layers | K/V rows identical in {ksame}/{} layers",
+                    if ldiff == 0 { "bit-identical".to_string() } else { format!("{ldiff} of {} values differ", a0.0.len()) },
+                    a0.1.len(),
+                    a0.2.len()
+                );
+                continue;
+            }
+            let r = cube_gpu::rebuild(&mut e, &toks[..n], &ro(precise, false))?;
+            let lg = &e.logits;
+            let am = lg.iter().enumerate().fold(0usize, |b, (i, &y)| if y > lg[b] { i } else { b });
+            print!("{}", r.text());
+            println!("  next-token argmax after the rebuild: {am}; engine position {}", e.pos);
+            Backend::reset(&mut e);
+        }
+    }
+    Ok(())
+}
+
+/// FNV-1a over the bits of every cached K/V row of each layer (the rows a ring layer still holds), per layer
+fn kv_digest(e: &cube_engine::Engine, n: usize) -> Vec<u64> {
+    let m = &e.m;
+    let kvd = m.kv_heads * m.head_dim;
+    (0..m.layers)
+        .map(|l| {
+            let lo = n.saturating_sub(e.kv_capacity(l).min(n));
+            let (mut k, mut v) = (vec![0f32; (n - lo) * kvd], vec![0f32; (n - lo) * kvd]);
+            e.kv_rows(l, lo, n, &mut k, &mut v);
+            let mut h = 0xcbf29ce484222325u64;
+            for r in 0..n - lo {
+                for x in k[r * kvd..(r + 1) * kvd].iter().chain(v[r * kvd..(r + 1) * kvd].iter()) {
+                    h = (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
+            }
+            h
+        })
+        .collect()
+}
+
+fn o_kv16_tag(e: &cube_engine::Engine) -> &'static str {
+    if e.opt.kv16 {
+        "kv16"
+    } else {
+        "kv32"
+    }
+}
+
+/// The CPU reference of `cube rebuild --check`: logits of the last token, K/V rows of a few layers, every token's experts.
+struct RefData {
+    cpu_s: f64,
+    logits: Vec<f32>,
+    /// (layer, first row, K rows, V rows)
+    kv: Vec<(usize, usize, Vec<f32>, Vec<f32>)>,
+    routes: Vec<Vec<u16>>,
+}
+impl RefData {
+    fn bytes(&self, tag: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        let u = |b: &mut Vec<u8>, x: u64| b.extend_from_slice(&x.to_le_bytes());
+        let fs = |b: &mut Vec<u8>, v: &[f32]| {
+            u(b, v.len() as u64);
+            for x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        u(&mut b, tag.len() as u64);
+        b.extend_from_slice(tag.as_bytes());
+        b.extend_from_slice(&self.cpu_s.to_le_bytes());
+        fs(&mut b, &self.logits);
+        u(&mut b, self.kv.len() as u64);
+        for (l, lo, k, v) in &self.kv {
+            u(&mut b, *l as u64);
+            u(&mut b, *lo as u64);
+            fs(&mut b, k);
+            fs(&mut b, v);
+        }
+        u(&mut b, self.routes.len() as u64);
+        for r in &self.routes {
+            u(&mut b, r.len() as u64);
+            for x in r {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        b
+    }
+    fn parse(b: &[u8], tag: &str) -> Option<RefData> {
+        let mut i = 0usize;
+        let u = |i: &mut usize| -> Option<u64> {
+            let x = u64::from_le_bytes(b.get(*i..*i + 8)?.try_into().ok()?);
+            *i += 8;
+            Some(x)
+        };
+        let fs = |i: &mut usize| -> Option<Vec<f32>> {
+            let n = u(i)? as usize;
+            let s = b.get(*i..*i + 4 * n)?;
+            *i += 4 * n;
+            Some(s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        };
+        let n = u(&mut i)? as usize;
+        if b.get(i..i + n)? != tag.as_bytes() {
+            return None;
+        }
+        i += n;
+        let cpu_s = f64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?);
+        i += 8;
+        let logits = fs(&mut i)?;
+        let mut kv = Vec::new();
+        for _ in 0..u(&mut i)? {
+            let l = u(&mut i)? as usize;
+            let lo = u(&mut i)? as usize;
+            let k = fs(&mut i)?;
+            let v = fs(&mut i)?;
+            kv.push((l, lo, k, v));
+        }
+        let mut routes = Vec::new();
+        for _ in 0..u(&mut i)? {
+            let n = u(&mut i)? as usize;
+            let s = b.get(i..i + 2 * n)?;
+            i += 2 * n;
+            routes.push(s.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
+        }
+        Some(RefData { cpu_s, logits, kv, routes })
+    }
+}
+
 fn kvcheck(a: &[String]) -> Result<()> {
     use cube_engine::Backend;
     let vdir = a.get(2).context(USAGE)?;

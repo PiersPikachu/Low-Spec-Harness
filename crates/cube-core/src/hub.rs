@@ -290,43 +290,257 @@ fn wanted(path: &str) -> bool {
     name.ends_with(".json") || name.ends_with(".safetensors") || name.ends_with(".jinja") || name.starts_with("tokenizer") || name.ends_with(".model") || name.ends_with(".txt")
 }
 
-/// Download the files a vault needs (resumable: a partial file continues where it stopped).
+/// A download folder's record of its files (`.cube_download.json`): for each file the hub id it was fetched as,
+/// complete and checked (`done`), or still being fetched (`partial`). A local file whose id is not recorded - an older
+/// revision of the repo, or a folder filled some other way - is never resumed: it is checked by hash when its size
+/// matches, else fetched again from the start.
+const DL_STATE: &str = ".cube_download.json";
+
+/// what a hub file must hash to: LFS files by sha256 of the content, others by their git blob id (sha1 of
+/// "blob <len>\0" + content)
+#[derive(Clone)]
+enum HubId {
+    Sha256(String),
+    GitBlob(String),
+}
+
+impl HubId {
+    fn key(&self) -> String {
+        match self {
+            HubId::Sha256(h) => format!("sha256:{h}"),
+            HubId::GitBlob(h) => format!("git:{h}"),
+        }
+    }
+}
+
+enum Hasher {
+    Sha256(ring::digest::Context),
+    Sha1(sha1_smol::Sha1),
+}
+
+impl Hasher {
+    fn new(id: &HubId, size: u64) -> Hasher {
+        match id {
+            HubId::Sha256(_) => Hasher::Sha256(ring::digest::Context::new(&ring::digest::SHA256)),
+            HubId::GitBlob(_) => {
+                let mut h = sha1_smol::Sha1::new();
+                h.update(format!("blob {size}\0").as_bytes());
+                Hasher::Sha1(h)
+            }
+        }
+    }
+    fn update(&mut self, b: &[u8]) {
+        match self {
+            Hasher::Sha256(c) => c.update(b),
+            Hasher::Sha1(h) => h.update(b),
+        }
+    }
+    /// true when the content hashed so far is the hub's file
+    fn matches(self, id: &HubId) -> bool {
+        match (self, id) {
+            (Hasher::Sha256(c), HubId::Sha256(want)) => c.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>() == *want,
+            (Hasher::Sha1(h), HubId::GitBlob(want)) => h.digest().to_string() == *want,
+            _ => false,
+        }
+    }
+}
+
+/// hash the first `n` bytes of a local file into `h`
+fn hash_prefix(path: &Path, n: u64, h: &mut Hasher, stop: &dyn Fn() -> bool) -> Result<()> {
+    let mut f = std::fs::File::open(path)?.take(n);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if stop() {
+            bail!("stopped");
+        }
+        let k = f.read(&mut buf)?;
+        if k == 0 {
+            return Ok(());
+        }
+        h.update(&buf[..k]);
+    }
+}
+
+fn load_state(dst: &Path) -> J {
+    std::fs::read_to_string(dst.join(DL_STATE)).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(|j: &J| j.is_object()).unwrap_or_else(|| json!({"done": {}, "partial": {}}))
+}
+
+fn save_state(dst: &Path, st: &J) -> Result<()> {
+    let tmp = dst.join(format!("{DL_STATE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(st)?)?;
+    std::fs::rename(&tmp, dst.join(DL_STATE))?;
+    Ok(())
+}
+
+fn set_state(st: &mut J, table: &str, path: &str, key: Option<&str>) {
+    if !st[table].is_object() {
+        st[table] = json!({});
+    }
+    let m = st[table].as_object_mut().unwrap();
+    match key {
+        Some(k) => {
+            m.insert(path.to_string(), json!(k));
+        }
+        None => {
+            m.remove(path);
+        }
+    }
+}
+
+/// files at least this big are fetched over several connections (the hub's speed per connection is often far below the
+/// line's: measured 8 x 20 MB ranges 18.6 MB/s vs 8.2 MB/s for one, 2026-12-12)
+const SEG_MIN: u64 = 64 << 20;
+
+/// parallel connections per large file: `CUBE_DL_CONN` (1-32), default 8
+fn dl_conns() -> u64 {
+    std::env::var("CUBE_DL_CONN").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| (1..=32).contains(&n)).unwrap_or(8)
+}
+
+/// Fetch bytes [a, b) of `url` into `out` (already `b` or more bytes long), from `a + prog` on, retrying a dropped
+/// connection from where it stopped. `prog` counts the bytes of [a, b) written so far.
+fn fetch_range(url: &str, out: &Path, a: u64, b: u64, prog: &std::sync::atomic::AtomicU64, abort: &std::sync::atomic::AtomicBool) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fails = 0u32;
+    while a + prog.load(SeqCst) < b {
+        let r: Result<()> = (|| {
+            let from = a + prog.load(SeqCst);
+            let mut req = agent().get(url).set("User-Agent", "cube-harness-rs/0.1").set("Range", &format!("bytes={from}-{}", b - 1));
+            if let Some(t) = token() {
+                req = req.set("Authorization", &format!("Bearer {t}"));
+            }
+            let resp = req.call().map_err(|e| anyhow!("{e}"))?;
+            anyhow::ensure!(resp.status() == 206, "the server ignored the range request (HTTP {})", resp.status());
+            let mut f = std::fs::OpenOptions::new().write(true).open(out)?;
+            f.seek(SeekFrom::Start(from))?;
+            let mut rd = resp.into_reader();
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                if abort.load(SeqCst) {
+                    bail!("stopped");
+                }
+                let room = b - a - prog.load(SeqCst);
+                if room == 0 {
+                    break;
+                }
+                let n = rd.read(&mut buf[..room.min(1 << 20) as usize])?;
+                if n == 0 {
+                    break;
+                }
+                f.write_all(&buf[..n])?;
+                prog.fetch_add(n as u64, SeqCst);
+            }
+            f.flush()?;
+            Ok(())
+        })();
+        if abort.load(SeqCst) {
+            bail!("stopped");
+        }
+        if let Err(e) = r {
+            if e.to_string().contains("ignored the range") {
+                return Err(e);
+            }
+            fails += 1;
+            anyhow::ensure!(fails <= 8, "bytes {a}-{b}: {e} (gave up after 8 tries)");
+            std::thread::sleep(Duration::from_secs(2 * fails as u64));
+        }
+    }
+    Ok(())
+}
+
+/// Download the files a vault needs. Resumable, but only onto a partial file of the same hub revision of that file;
+/// every file is checked against the hub's sha256 (LFS) or git blob id before it counts as downloaded. Large files come
+/// over `dl_conns()` connections at once; their progress per range is kept in the folder's record, so a stopped or
+/// failed download continues every range where it stopped.
 pub fn download(repo: &str, dst: &Path, log: &mut dyn FnMut(String), stop: &dyn Fn() -> bool) -> Result<()> {
     let tree = get_json(&format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=1"))?;
-    let files: Vec<(String, u64)> = tree
+    let files: Vec<(String, u64, HubId)> = tree
         .as_array()
         .context("file list")?
         .iter()
         .filter(|f| f["type"] == "file")
-        .map(|f| (f["path"].as_str().unwrap_or("").to_string(), f["lfs"]["size"].as_u64().or_else(|| f["size"].as_u64()).unwrap_or(0)))
-        .filter(|(p, _)| wanted(p))
+        .filter_map(|f| {
+            let path = f["path"].as_str().unwrap_or("").to_string();
+            let size = f["lfs"]["size"].as_u64().or_else(|| f["size"].as_u64()).unwrap_or(0);
+            let id = match (f["lfs"]["oid"].as_str(), f["oid"].as_str()) {
+                (Some(h), _) => HubId::Sha256(h.to_ascii_lowercase()),
+                (None, Some(h)) => HubId::GitBlob(h.to_ascii_lowercase()),
+                _ => return None,
+            };
+            Some((path, size, id))
+        })
+        .filter(|(p, _, _)| wanted(p))
         .collect();
     let total: u64 = files.iter().map(|f| f.1).sum();
     log(format!("{} files, {:.2} GB", files.len(), total as f64 / 1e9));
     std::fs::create_dir_all(dst)?;
+    let mut st = load_state(dst);
+    // until every file is in, the folder is marked incomplete (compress refuses it)
+    st["complete"] = json!(false);
+    save_state(dst, &st)?;
     let mut done_all = 0u64;
     let t0 = Instant::now();
-    for (path, size) in files {
+    for (path, size, id) in files {
+        let key = id.key();
         let out = dst.join(&path);
         if let Some(d) = out.parent() {
             std::fs::create_dir_all(d)?;
         }
         let have = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-        if size > 0 && have == size {
+        if have == size && st["done"][&path].as_str() == Some(key.as_str()) {
             done_all += size;
             continue;
         }
+        // a parallel download of this revision in progress is preallocated to full size: continue it, don't hash it
+        let ranged = st["partial"][&path].as_str() == Some(key.as_str()) && st["segments"][&path].is_array();
+        if have == size && have > 0 && !ranged {
+            // complete size but not recorded as this revision: keep it only if it hashes to the hub's file
+            log(format!("  {path}: checking the local copy against the hub ({})", if matches!(id, HubId::Sha256(_)) { "sha256" } else { "git blob id" }));
+            let mut h = Hasher::new(&id, size);
+            hash_prefix(&out, size, &mut h, stop)?;
+            if h.matches(&id) {
+                set_state(&mut st, "done", &path, Some(&key));
+                set_state(&mut st, "partial", &path, None);
+                save_state(dst, &st)?;
+                done_all += size;
+                continue;
+            }
+            log(format!("  {path}: differs from the hub's current file (another revision): fetching it again"));
+        }
+        let resume_ok = have > 0 && have < size && st["partial"][&path].as_str() == Some(key.as_str());
+        if have > 0 && !resume_ok && have != size {
+            log(format!("  {path}: the local {have} bytes are not a partial download of the hub's current file: fetching it again"));
+        }
         let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
+        if size >= SEG_MIN && dl_conns() > 1 {
+            match download_parallel(&url, &path, &out, size, &id, &key, have, dst, &mut st, done_all, total, t0, log, stop) {
+                Ok(()) => {
+                    done_all += size;
+                    continue;
+                }
+                Err(e) if e.to_string().contains("ignored the range") => log(format!("  {path}: {e}; fetching it over one connection")),
+                Err(e) => return Err(e),
+            }
+        }
+        let have = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        let resume = have > 0 && have < size && st["partial"][&path].as_str() == Some(key.as_str()) && st["segments"][&path].is_null();
+        set_state(&mut st, "done", &path, None);
+        set_state(&mut st, "partial", &path, Some(&key));
+        set_state(&mut st, "segments", &path, None);
+        save_state(dst, &st)?;
         let mut req = agent().get(&url).set("User-Agent", "cube-harness-rs/0.1");
         if let Some(t) = token() {
             req = req.set("Authorization", &format!("Bearer {t}"));
         }
-        let resume = have > 0 && have < size;
         if resume {
             req = req.set("Range", &format!("bytes={have}-"));
         }
         let resp = req.call().map_err(|e| anyhow!("download {path}: {e}"))?;
-        let partial = resp.status() == 206;
+        let partial = resume && resp.status() == 206;
+        let mut h = Hasher::new(&id, size);
+        if partial {
+            hash_prefix(&out, have, &mut h, stop)?;
+        }
         let mut f = std::fs::OpenOptions::new().create(true).write(true).append(partial).truncate(!partial).open(&out)?;
         let mut rd = resp.into_reader();
         let mut buf = vec![0u8; 1 << 20];
@@ -341,6 +555,7 @@ pub fn download(repo: &str, dst: &Path, log: &mut dyn FnMut(String), stop: &dyn 
                 break;
             }
             f.write_all(&buf[..n])?;
+            h.update(&buf[..n]);
             got += n as u64;
             if last.elapsed().as_secs_f64() > 2.0 {
                 last = Instant::now();
@@ -348,10 +563,133 @@ pub fn download(repo: &str, dst: &Path, log: &mut dyn FnMut(String), stop: &dyn 
                 log(format!("  {path}: {:.0}/{:.0} MB  (total {:.1}/{:.1} GB, {:.0} MB/s)", got as f64 / 1e6, size as f64 / 1e6, all as f64 / 1e9, total as f64 / 1e9, all as f64 / 1e6 / t0.elapsed().as_secs_f64()));
             }
         }
+        f.flush()?;
+        drop(f);
         anyhow::ensure!(size == 0 || got == size, "{path}: got {got} bytes, expected {size}");
+        if !h.matches(&id) {
+            // never resume onto it: the next run fetches it from the start
+            set_state(&mut st, "partial", &path, None);
+            save_state(dst, &st)?;
+            bail!("{path}: the downloaded file does not match the hub's {} - run the download again", if matches!(id, HubId::Sha256(_)) { "sha256" } else { "git blob id" });
+        }
+        set_state(&mut st, "partial", &path, None);
+        set_state(&mut st, "done", &path, Some(&key));
+        save_state(dst, &st)?;
         done_all += size.max(got);
     }
-    log(format!("downloaded {:.2} GB in {:.0} s", total as f64 / 1e9, t0.elapsed().as_secs_f64()));
+    st["complete"] = json!(true);
+    save_state(dst, &st)?;
+    log(format!("downloaded and checked {:.2} GB in {:.0} s", total as f64 / 1e9, t0.elapsed().as_secs_f64()));
+    Ok(())
+}
+
+/// One large file over several ranges at once (see `download`). `have` = its local length now.
+#[allow(clippy::too_many_arguments)]
+fn download_parallel(
+    url: &str,
+    path: &str,
+    out: &Path,
+    size: u64,
+    id: &HubId,
+    key: &str,
+    have: u64,
+    dst: &Path,
+    st: &mut J,
+    done_all: u64,
+    total: u64,
+    t0: Instant,
+    log: &mut dyn FnMut(String),
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let same = st["partial"][path].as_str() == Some(key);
+    let split = |a: u64, b: u64| -> Vec<[u64; 3]> {
+        let n = dl_conns().min((b - a).div_ceil(8 << 20)).max(1);
+        (0..n).map(|i| [a + (b - a) * i / n, a + (b - a) * (i + 1) / n, 0]).collect()
+    };
+    // ranges [start, end, written]: this revision's own record, or a single-connection prefix of it, or fresh
+    let rec: Option<Vec<[u64; 3]>> = st["segments"][path].as_array().map(|a| a.iter().filter_map(|s| Some([s[0].as_u64()?, s[1].as_u64()?, s[2].as_u64()?])).collect());
+    let segs: Vec<[u64; 3]> = match rec {
+        Some(r) if same && have == size && !r.is_empty() && r.iter().all(|s| s[0] <= s[1] && s[2] <= s[1] - s[0]) && r.last().unwrap()[1] == size => r,
+        _ if same && st["segments"][path].is_null() && have > 0 && have < size => {
+            let mut v = vec![[0, have, have]];
+            v.extend(split(have, size));
+            v
+        }
+        _ => {
+            if have > 0 {
+                std::fs::OpenOptions::new().write(true).truncate(true).open(out)?;
+            }
+            split(0, size)
+        }
+    };
+    {
+        let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(out)?;
+        if f.metadata()?.len() != size {
+            f.set_len(size)?;
+        }
+    }
+    let save = |st: &mut J, segs: &[[u64; 3]]| -> Result<()> {
+        set_state(st, "done", path, None);
+        set_state(st, "partial", path, Some(key));
+        if !st["segments"].is_object() {
+            st["segments"] = json!({});
+        }
+        st["segments"][path] = json!(segs);
+        save_state(dst, st)
+    };
+    save(st, &segs)?;
+    let prog: Vec<AtomicU64> = segs.iter().map(|s| AtomicU64::new(s[2])).collect();
+    let abort = AtomicBool::new(false);
+    let open = segs.iter().filter(|s| s[2] < s[1] - s[0]).count();
+    log(format!("  {path}: {} of {:.0} MB to fetch over {open} connections", segs.iter().map(|s| s[1] - s[0] - s[2]).sum::<u64>() / 1_000_000, size as f64 / 1e6));
+    let snapshot = |prog: &[AtomicU64]| -> Vec<[u64; 3]> { segs.iter().zip(prog).map(|(s, p)| [s[0], s[1], p.load(SeqCst)]).collect() };
+    let errs: Vec<anyhow::Error> = std::thread::scope(|sc| {
+        let hs: Vec<_> = segs.iter().zip(&prog).filter(|(s, p)| p.load(SeqCst) < s[1] - s[0]).map(|(s, p)| { let abort = &abort; sc.spawn(move || fetch_range(url, out, s[0], s[1], p, abort)) }).collect();
+        let (mut last_log, mut last_save) = (Instant::now(), Instant::now());
+        let t_file = Instant::now();
+        let start_bytes: u64 = segs.iter().map(|s| s[2]).sum();
+        while hs.iter().any(|h| !h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(250));
+            if stop() {
+                abort.store(true, SeqCst);
+            }
+            let got: u64 = prog.iter().map(|p| p.load(SeqCst)).sum();
+            if last_log.elapsed().as_secs_f64() > 2.0 {
+                last_log = Instant::now();
+                let all = done_all + got;
+                let rate = (got - start_bytes) as f64 / 1e6 / t_file.elapsed().as_secs_f64().max(1e-3);
+                log(format!("  {path}: {:.0}/{:.0} MB  (total {:.1}/{:.1} GB, {rate:.0} MB/s over {open} connections)", got as f64 / 1e6, size as f64 / 1e6, all as f64 / 1e9, total as f64 / 1e9));
+            }
+            if last_save.elapsed().as_secs_f64() > 5.0 {
+                last_save = Instant::now();
+                let _ = save(st, &snapshot(&prog));
+            }
+        }
+        hs.into_iter().filter_map(|h| match h.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(anyhow!("a download thread panicked")),
+        }).collect()
+    });
+    save(st, &snapshot(&prog))?;
+    if let Some(e) = errs.into_iter().next() {
+        return Err(e.context(format!("{path}: download stopped; run it again to continue every range where it stopped")));
+    }
+    log(format!("  {path}: checking it against the hub ({})", if matches!(id, HubId::Sha256(_)) { "sha256" } else { "git blob id" }));
+    let mut h = Hasher::new(id, size);
+    hash_prefix(out, size, &mut h, stop)?;
+    if !h.matches(id) {
+        set_state(st, "partial", path, None);
+        set_state(st, "segments", path, None);
+        save_state(dst, st)?;
+        bail!("{path}: the downloaded file does not match the hub's sha256 - run the download again (it starts this file over)");
+    }
+    set_state(st, "partial", path, None);
+    set_state(st, "segments", path, None);
+    set_state(st, "done", path, Some(key));
+    save_state(dst, st)?;
+    log(format!("  {path}: done ({:.0} s for the file)", t0.elapsed().as_secs_f64()));
     Ok(())
 }
 
@@ -456,7 +794,14 @@ pub fn local_checkpoints(p: &Paths, c: &Config) -> Vec<Local> {
 
 /// pack -> check -> tune a checkpoint folder into `dst_dir`; returns the vault path
 pub fn compress_local(p: &Paths, c: &Config, src: &Path, dst_dir: &Path, repo: Option<&str>, tune_after: bool, log: &mut dyn FnMut(String), stop: &(dyn Fn() -> bool + Sync)) -> Result<PathBuf> {
-    let cfg: J = serde_json::from_slice(&std::fs::read(src.join("config.json")).context("config.json")?)?;
+    if let Ok(t) = std::fs::read_to_string(src.join(DL_STATE)) {
+        let st: J = serde_json::from_str(&t).unwrap_or(J::Null);
+        if st["complete"] == json!(false) {
+            let mid: Vec<&String> = st["partial"].as_object().map(|m| m.keys().collect()).unwrap_or_default();
+            bail!("the download into {} is not finished{} - download it again first (it continues where it stopped)", src.display(), if mid.is_empty() { String::new() } else { format!(" (stopped in {})", mid.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")) });
+        }
+    }
+    let cfg: J = serde_json::from_slice(&std::fs::read(src.join("config.json")).context("config.json")?).with_context(|| format!("{}: not valid JSON", src.join("config.json").display()))?;
     if let Some(n) = draft_note(&cfg) {
         bail!("{n}");
     }
@@ -643,7 +988,7 @@ pub fn tune(p: &Paths, base: &Config, vault: &Path, tokens: i64, log: &mut dyn F
         }
     }
     log(format!("{} configuration(s) to test: {}", cands.len(), cands.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("; ")));
-    let tools = crate::tools::Tools { list: Vec::new(), artifacts: std::sync::Arc::new(crate::tools::artifact::Artifacts::new(p.artifacts())) };
+    let tools = crate::tools::Tools { list: Vec::new(), extra: Default::default(), artifacts: std::sync::Arc::new(crate::tools::artifact::Artifacts::new(p.artifacts())) };
     // each candidate runs twice, in order then in reverse (A B C C B A): whatever drifts during tuning (the OS file
     // cache warming, other programs, heat) then weighs on every candidate alike, and the two runs measure the noise
     let mut runs: Vec<Vec<J>> = vec![Vec::new(); cands.len()];

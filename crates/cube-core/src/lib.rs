@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! The harness core: everything the app does that is not drawing — paths and settings, tokenizer and chat templates,
 //! reply parsing, tools, skills, conversations and the model session that runs the engine.
 
@@ -6,6 +7,8 @@ pub mod convs;
 pub mod gate;
 pub mod hub;
 pub mod hw;
+pub mod mcp;
+pub mod reader;
 pub mod optimizer;
 pub mod session;
 pub mod paths;
@@ -19,6 +22,7 @@ pub mod storage;
 pub mod template;
 pub mod tools;
 pub mod util;
+pub mod webhooks;
 
 /// True when a CUDA engine is available in this build (the GPU tier is not wired up yet).
 pub fn gpu_available() -> bool {

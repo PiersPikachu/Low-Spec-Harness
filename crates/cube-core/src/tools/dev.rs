@@ -2,8 +2,10 @@
 //!
 //! skills   written to skills/<name>.md with 'author: model' and always_on: false - usable as /name; the user decides in the
 //!          Skills tab whether one is always on (and can edit or delete it there)
-//! plugins  written to plugins/pending/<name>.py and NOT loaded: Python runs with the user's permissions, so a model-written
-//!          plugin only becomes a tool after the user reads it and approves it in the Plugins tab.
+//! plugins  Python runs with the user's permissions, so a model-written plugin follows the setting 'Model may run artifact
+//!          code' (artifact_run_by_model): off - saved to plugins/pending/<name>.py for the user to review in the Plugins
+//!          tab; ask - the user sees the code in an approval card and allows it or not; auto - installed at once. An
+//!          allowed plugin goes to plugins/<name>.py and is callable straight away, in the same reply.
 //! The model may only change or delete skills it wrote itself, and only pending plugins.
 
 use super::{Tool, BUILTIN};
@@ -12,16 +14,33 @@ use crate::skills;
 use regex::Regex;
 use serde_json::{json, Value as J};
 
-pub const DESCRIPTION: &str = "Call this tool by the name 'harness_dev' with an 'action'. Extend the harness: write reusable skills (instruction snippets the user can invoke as /name) and new tool plugins (Python). Plugins are saved for the user's review and are not usable until the user approves them in the Plugins tab. Actions: list | write_skill | delete_skill | write_plugin | read_plugin | discard_plugin. A plugin is a Python module with NAME (same as its name), DESCRIPTION (str), PARAMETERS (JSON schema dict) and def run(**args) -> str, using only the standard library.";
+pub const DESCRIPTION: &str = "Call this tool by the name 'harness_dev' with an 'action'. Extend the harness: write reusable skills (instruction snippets the user can invoke as /name) and new tool plugins (Python). A plugin you write is callable at once if the user's settings allow; the result says. Actions: list | write_skill | delete_skill | write_plugin | read_plugin | discard_plugin. A plugin is a Python module with NAME (same as its name), DESCRIPTION (str), PARAMETERS (JSON schema dict) and def run(**args) -> str, using only the standard library.";
 
 pub struct HarnessDev {
     p: Paths,
     python: String,
+    arts: std::sync::Arc<super::artifact::Artifacts>,
+    extra: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<dyn Tool>>>>,
 }
 
 impl HarnessDev {
-    pub fn new(p: Paths, python: String) -> Self {
-        HarnessDev { p, python }
+    pub fn new(p: Paths, python: String, arts: std::sync::Arc<super::artifact::Artifacts>, extra: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<dyn Tool>>>>) -> Self {
+        HarnessDev { p, python, arts, extra }
+    }
+
+    /// Install an allowed plugin: plugins/<name>.py, loaded now and callable in this very reply.
+    fn install(&self, n: &str, code: &str, how: &str) -> Result<String, String> {
+        let pl = self.p.plugins();
+        let f = pl.join(format!("{n}.py"));
+        std::fs::write(&f, format!("# written by the model on {} ({how})\n{code}", super::artifact::now())).map_err(|e| e.to_string())?;
+        let t = super::external::describe(&f, super::external::python_cmd(&self.python));
+        if let Some(b) = t.broken() {
+            let _ = std::fs::rename(&f, pl.join("pending").join(format!("{n}.py")));
+            return Ok(format!("error: plugin '{n}' does not load ({b}); it was moved to the review folder - fix it and write it again under a new name"));
+        }
+        let name = t.name();
+        self.extra.lock().unwrap().push(std::sync::Arc::new(t));
+        Ok(format!("plugin '{name}' installed ({how}) and enabled: call it now as the tool '{name}'."))
     }
 }
 
@@ -104,6 +123,7 @@ impl Tool for HarnessDev {
             "name": {"type": "string", "description": "skill or plugin name: lowercase letters, digits, '_' or '-'"},
             "description": {"type": "string", "description": "write_skill: one line saying when to use the skill"},
             "body": {"type": "string", "description": "write_skill: the skill's instructions (markdown)"},
+            "artifact": {"type": "string", "description": "write_skill: MCP-enabled artifact it starts"},
             "code": {"type": "string", "description": "write_plugin: the complete Python source of the plugin module"}
         }, "required": ["action"]})
     }
@@ -149,7 +169,8 @@ impl HarnessDev {
                 }
                 let Some(body) = s("body").filter(|b| !b.is_empty()) else { return Ok("error: give body (the skill's instructions)".into()) };
                 let desc: String = s("description").unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-                std::fs::write(&f, format!("---\nname: {n}\ndescription: {desc}\nalways_on: false\nauthor: model\nwritten: {}\n---\n{}\n", super::artifact::now(), body.trim())).map_err(|e| e.to_string())?;
+                let art = s("artifact").map(|a| super::artifact::slug(&a)).filter(|a| !a.is_empty());
+                std::fs::write(&f, format!("---\nname: {n}\ndescription: {desc}\nalways_on: false\nauthor: model\nwritten: {}\n{}---\n{}\n", super::artifact::now(), art.as_ref().map(|a| format!("artifact: {a}\n")).unwrap_or_default(), body.trim())).map_err(|e| e.to_string())?;
                 Ok(format!("skill /{n} saved (off by default; the user can use it as /{n} or switch it on in the Skills tab)"))
             }
             "delete_skill" => {
@@ -172,6 +193,23 @@ impl HarnessDev {
                 let Some(code) = s("code").filter(|c| !c.is_empty()) else { return Ok("error: give code (the full Python module)".into()) };
                 if let Some(e) = check_plugin(&self.python, &n, &code) {
                     return Ok(format!("error: plugin not saved - {e}"));
+                }
+                // the code-run setting decides: auto installs, ask shows the user the code, off saves it for review
+                let policy = self.arts.policy.lock().unwrap().model.clone();
+                let approver = self.arts.approver.lock().unwrap().clone();
+                match (policy.as_str(), approver) {
+                    ("auto", _) => return self.install(&n, &code, "allowed by the 'auto' setting"),
+                    ("ask", Some(ask)) => {
+                        let lines: Vec<&str> = code.lines().collect();
+                        let shown = lines.iter().take(60).copied().collect::<Vec<_>>().join("\n");
+                        let q = format!("Install the plugin '{n}' the model wrote? It is Python and runs with your permissions.\n\n{shown}{}", if lines.len() > 60 { format!("\n... ({} more lines)", lines.len() - 60) } else { String::new() });
+                        if ask(&q) {
+                            return self.install(&n, &code, "allowed by the user");
+                        }
+                        std::fs::write(pe.join(format!("{n}.py")), format!("# written by the model on {} - declined in chat; review before enabling\n{code}", super::artifact::now())).map_err(|e| e.to_string())?;
+                        return Ok(format!("the user declined plugin '{n}'. It was saved for review in the Plugins tab and is NOT active."));
+                    }
+                    _ => {}
                 }
                 std::fs::write(pe.join(format!("{n}.py")), format!("# written by the model on {} - review before enabling\n{code}", super::artifact::now())).map_err(|e| e.to_string())?;
                 Ok(format!("plugin '{n}' saved for review. It is NOT active: the user must open the Plugins tab and press 'Approve and enable'."))
