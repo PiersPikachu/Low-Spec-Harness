@@ -13,7 +13,10 @@ pub enum Cmd {
     Load(Config),
     /// drop the loaded model; the sender (if any) is told once its RAM and VRAM are free
     Unload(Option<std::sync::mpsc::Sender<()>>),
-    Reply { cfg: Config, history: Vec<J>, system: String, enabled: Vec<String>, max_rounds: usize },
+    /// `conv`: the conversation's id (its KV ledger folder)
+    /// `memory`: the summary of the messages before `history` (conversation memory)
+    /// `activate`: MCP-enabled artifacts whose servers start first (skills made for them were used)
+    Reply { cfg: Config, history: Vec<J>, system: String, enabled: Vec<String>, max_rounds: usize, conv: String, memory: Option<String>, activate: Vec<String> },
 }
 
 pub enum Msg {
@@ -29,7 +32,7 @@ pub enum Msg {
 
 /// What identifies a loaded engine: a change to any of these reloads the model.
 pub fn key(c: &Config) -> String {
-    ["vault", "ctx", "kv16", "resident_mb", "threads", "mode", "gpu_layers", "cpu_head", "patch", "draft", "k", "moe_prefetch", "prefill_batch", "gpu_offload", "gpu_hold"].iter().map(|k| c.get(k).to_string()).collect::<Vec<_>>().join("|")
+    ["vault", "ctx", "kv16", "resident_mb", "threads", "mode", "gpu_layers", "cpu_head", "patch", "draft", "k", "moe_prefetch", "prefill_batch", "gpu_offload", "gpu_hold", "keel", "kv_dev"].iter().map(|k| c.get(k).to_string()).collect::<Vec<_>>().join("|")
 }
 
 pub struct Worker {
@@ -93,7 +96,7 @@ impl Worker {
                             }
                             send(Msg::Unloaded);
                         }
-                        Cmd::Reply { cfg, history, system, enabled, max_rounds } => {
+                        Cmd::Reply { cfg, history, system, enabled, max_rounds, conv, memory, activate } => {
                             if let Err(e) = ensure(&cfg, &mut sess, &mut skey) {
                                 send(Msg::Error(format!("{e:#}")));
                                 continue;
@@ -103,6 +106,17 @@ impl Worker {
                             let tl = tools.lock().unwrap().clone();
                             let enabled = if s.chat_mode { enabled } else { Vec::new() };
                             let st = stop2.clone();
+                            s.spec.ledger = cube_core::session::ledger_dir(&p, &cfg, &conv);
+                            s.memory = memory;
+                            if let Some(h) = tl.artifacts.mcp_hook.lock().unwrap().clone() {
+                                for a in &activate {
+                                    let line = match h(a) {
+                                        Ok(t) => format!("[artifact {a}] running: {t}\n"),
+                                        Err(e) => format!("[artifact {a}] did not start: {e}\n"),
+                                    };
+                                    send(Msg::Ev(Event::Tool(line)));
+                                }
+                            }
                             let r = s.reply(&p, &history, &system, &tl, &enabled, max_rounds, &mut |e| send(Msg::Ev(e)), &|| st.load(Ordering::SeqCst));
                             match r {
                                 Ok((new, stats)) => send(Msg::Done(new, stats)),

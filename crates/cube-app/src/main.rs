@@ -1,8 +1,12 @@
-//! Cube Harness — the window (egui). Tabs: Messages, Artifacts, Models, Model folders, Config, Plugins, Skills.
+//! Cube Harness — the window (egui). A navigation rail (Chat, Library, Models, Capabilities, Settings), a chat list,
+//! the chat with folded tool-call logs, a right side panel (artifact, web reader, terminal) and a status bar.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod caps;
+mod chat;
 mod compressor_tab;
 mod optimizer_tab;
+mod shell;
 mod vault_move;
 mod tabs;
 mod worker;
@@ -10,7 +14,7 @@ mod worker;
 use cube_core::paths::{Config, Paths};
 use cube_core::session::Event;
 use cube_core::tools::Tools;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32};
 use serde_json::{json, Value as J};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -34,6 +38,8 @@ pub enum Tab {
     Skills,
     Compressor,
     Optimizer,
+    Mcp,
+    Webhooks,
 }
 
 /// Messages from background jobs (hub search, install, tune, folder measure/move) to the window.
@@ -47,6 +53,13 @@ pub enum Job {
     Status(String),
     /// SearXNG state for the Config tab
     Searx(cube_core::searxng::Status),
+    /// web reader: a page or search results
+    Web(Result<cube_core::reader::Page, String>),
+    /// terminal output / exit code
+    Term(String),
+    TermDone(i32),
+    /// a webhook delivery to run
+    Hook(cube_core::webhooks::Delivery),
 }
 
 /// One item of the activity tree shown while a reply runs.
@@ -74,6 +87,7 @@ pub struct Live {
     pub parts: Vec<(String, String)>,
     pub answer: String,
     pub think: String,
+    pub started: Option<std::time::Instant>,
 }
 
 pub struct App {
@@ -103,6 +117,9 @@ pub struct App {
     pub t: tabs::State,
     /// a run the model asked for, waiting for the user's answer ("ask" setting)
     pub approval: Arc<Mutex<Option<(String, Sender<bool>)>>>,
+    /// the shell: panels, palette, side panel, web reader, terminal, webhooks
+    pub ui: shell::UiState,
+    pub ctx: egui::Context,
 }
 
 impl App {
@@ -152,7 +169,10 @@ impl App {
             jrx,
             t: tabs::State::default(),
             approval: Arc::new(Mutex::new(None)),
+            ui: shell::UiState { show_sessions: true, ..Default::default() },
+            ctx: cc.egui_ctx.clone(),
         };
+        shell::webhooks_sync(&mut a);
         a.configure_tools();
         a.refresh_convs(true);
         tabs::init(&mut a);
@@ -165,6 +185,55 @@ impl App {
                 let arts = a.tools().artifacts.clone();
                 let pref = a.cfg.bool("artifact_sandbox");
                 a.t.art_job = Some((n.clone(), c.clone(), std::thread::spawn(move || arts.run_command(&n, &c, pref))));
+            }
+        }
+        // smoke tests and screenshots: open pages / panels at startup, e.g. CUBE_HARNESS_PAGE=settings:3 or chat,dock-web
+        if let Ok(pg) = std::env::var("CUBE_HARNESS_PAGE") {
+            for part in pg.split(',').map(str::trim) {
+                let (k, arg) = part.split_once(':').unwrap_or((part, ""));
+                match k {
+                    "chat" => a.tab = Tab::Messages,
+                    "library" => a.tab = Tab::Artifacts,
+                    "models" => a.tab = Tab::Models,
+                    "folders" => a.tab = Tab::Folders,
+                    "optimizer" => a.tab = Tab::Optimizer,
+                    "plugins" => a.tab = Tab::Plugins,
+                    "mcp" => a.tab = Tab::Mcp,
+                    "skills" => a.tab = Tab::Skills,
+                    "compressor" => a.tab = Tab::Compressor,
+                    "webhooks" => a.tab = Tab::Webhooks,
+                    "settings" => {
+                        a.tab = Tab::Config;
+                        a.ui.set_sec = arg.parse().unwrap_or(0);
+                    }
+                    "palette" => {
+                        a.ui.palette = true;
+                        a.ui.pal_q = arg.to_string();
+                    }
+                    "search" => a.ui.conv_q = arg.to_string(),
+                    "dock-art" | "dock-web" | "dock-term" => {
+                        a.ui.show_dock = true;
+                        a.ui.dock_tab = match k {
+                            "dock-web" => shell::Dock::Web,
+                            "dock-term" => shell::Dock::Terminal,
+                            _ => shell::Dock::Artifact,
+                        };
+                        if k == "dock-web" && !arg.is_empty() {
+                            shell::web_go(&mut a, arg.to_string());
+                        }
+                        if k == "dock-term" && !arg.is_empty() {
+                            a.ui.term.cmd = arg.to_string();
+                            shell::term_run(&mut a);
+                        }
+                    }
+                    "conv" => {
+                        if let Some(c) = a.convs.iter().find(|c| c["title"].as_str().map_or(false, |t| t.contains(arg))).cloned() {
+                            a.conv = Some(c);
+                        }
+                    }
+                    "nosessions" => a.ui.show_sessions = false,
+                    _ => {}
+                }
             }
         }
         // smoke tests: send one message at startup
@@ -220,7 +289,8 @@ impl App {
     pub fn refresh_convs(&mut self, select_first: bool) {
         self.convs = cube_core::convs::list(&self.p.conversations());
         if select_first {
-            if let Some(c) = self.convs.first() {
+            // the most recent chat, pinned or not (the list puts pinned chats first)
+            if let Some(c) = self.convs.iter().max_by(|a, b| a["updated"].as_f64().unwrap_or(0.0).partial_cmp(&b["updated"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)) {
                 self.conv = Some(c.clone());
             } else {
                 self.new_chat();
@@ -311,10 +381,28 @@ impl App {
             c["vault"] = json!(vault);
         }
         self.save_conv();
+        self.run_reply();
+    }
+
+    /// Reply to the conversation as it stands (after send, retry or a webhook).
+    pub fn run_reply(&mut self) {
+        if self.busy || self.conv.is_none() || !self.ensure_vault() {
+            return;
+        }
+        // messages already folded into the conversation memory stay out of the prompt; the memory goes with the reply
+        let upto = mem_upto(self.conv.as_ref().unwrap());
+        // skills made for MCP-enabled artifacts, used in the last message: their servers start before the reply
+        let activate: Vec<String> = {
+            let msgs = self.conv.as_ref().unwrap()["messages"].as_array().cloned().unwrap_or_default();
+            let used: Vec<String> = msgs.iter().rev().find(|m| m["role"] == "user").and_then(|m| m["meta"]["skills"].as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+            self.skills.iter().filter(|s| used.contains(&s.name)).filter_map(|s| s.artifact.clone()).collect()
+        };
+        let memory = self.conv.as_ref().unwrap()["memory"]["text"].as_str().map(str::to_string).filter(|_| upto > 0);
         let history: Vec<J> = self.conv.as_ref().unwrap()["messages"]
             .as_array()
             .unwrap()
             .iter()
+            .skip(upto)
             .map(|m| {
                 let mut m = m.clone();
                 if let Some(o) = m.as_object_mut() {
@@ -324,7 +412,8 @@ impl App {
             })
             .collect();
         self.begin();
-        self.live = Some(Live::default());
+        self.live = Some(Live { started: Some(std::time::Instant::now()), ..Default::default() });
+        self.ui.focus_input = true;
         let _ = self.worker.tx.send(Cmd::Reply {
             cfg: self.cfg.clone(),
             history,
@@ -335,6 +424,9 @@ impl App {
                 let n = self.cfg.i64("max_tool_rounds").max(0) as usize;
                 if self.cfg.enabled_plugins().iter().any(|x| x == "web") { n.max(12) } else { n }
             },
+            conv: self.conv.as_ref().and_then(|c| c["id"].as_str()).unwrap_or("").to_string(),
+            memory,
+            activate,
         });
     }
 
@@ -369,12 +461,28 @@ impl App {
             }
             Msg::Ev(e) => self.on_event(e),
             Msg::Done(new, stats) => {
+                // plugins the model wrote and the user allowed during the reply: keep them on and list them
+                let ex: Vec<String> = self.tools().extras().iter().map(|t| t.name()).collect();
+                if !ex.is_empty() {
+                    let mut en = self.cfg.enabled_plugins();
+                    for n in ex {
+                        if !en.contains(&n) {
+                            en.push(n);
+                        }
+                    }
+                    self.cfg.set("enabled_plugins", json!(en));
+                    self.save_cfg();
+                    self.reload_tools();
+                }
                 if let Some(c) = self.conv.as_mut() {
                     c["messages"].as_array_mut().unwrap().extend(new);
                 }
                 self.save_conv();
                 self.live = None;
                 self.status = format!("{}  |  last reply: {stats}", self.how);
+                if let Some(x) = shell::parse_stats(&stats) {
+                    self.ui.last = Some(x);
+                }
                 self.refresh_after_reply();
                 self.idle();
             }
@@ -412,11 +520,24 @@ impl App {
         let mut live_ev: Option<J> = None;
         let mut refresh_art = false;
         if let Event::Act(ev) = &e {
+            if ev["ev"] == "memory" {
+                // the oldest messages were summarised: they stay in the chat but leave the prompt from now on
+                if let Some(c) = self.conv.as_mut() {
+                    let upto = mem_upto(c) + ev["dropped"].as_u64().unwrap_or(0) as usize;
+                    let batches = c["memory"]["batches"].as_u64().unwrap_or(0) + 1;
+                    c["memory"] = json!({"text": ev["text"], "upto": upto, "batches": batches});
+                }
+                self.save_conv();
+            }
             if ev["ev"] == "call" && ev["name"] == "artifact" {
                 let n = cube_core::tools::artifact::slug(ev["args"]["name"].as_str().unwrap_or(""));
                 if !n.is_empty() {
                     let p = ev["args"]["path"].as_str().map(|p| p.replace('\\', "/").trim_matches('/').to_string()).filter(|p| !p.is_empty());
                     self.t.art_live_target = Some((n, p));
+                    if self.cfg.get("dock_auto").as_bool().unwrap_or(true) && self.tab == Tab::Messages {
+                        self.ui.show_dock = true;
+                        self.ui.dock_tab = shell::Dock::Artifact;
+                    }
                 }
             }
         }
@@ -586,6 +707,12 @@ fn seed_data(p: &Paths) {
     }
 }
 
+/// Messages of `c` already folded into its conversation memory.
+pub fn mem_upto(c: &J) -> usize {
+    let n = c["messages"].as_array().map_or(0, |m| m.len());
+    (c["memory"]["upto"].as_u64().unwrap_or(0) as usize).min(n)
+}
+
 fn style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::from_rgb(0x1e, 0x1f, 0x22);
@@ -597,6 +724,12 @@ fn style(ctx: &egui::Context) {
     let mut s = (*ctx.style()).clone();
     s.spacing.item_spacing = egui::vec2(8.0, 6.0);
     s.spacing.button_padding = egui::vec2(10.0, 4.0);
+    s.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    s.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    s.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    s.visuals.window_corner_radius = egui::CornerRadius::same(10);
+    s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     ctx.set_style(s);
 }
 
@@ -608,37 +741,17 @@ impl eframe::App for App {
         while let Ok(j) = self.jrx.try_recv() {
             tabs::on_job(self, j);
         }
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for (t, n) in [
-                    (Tab::Messages, "Messages"),
-                    (Tab::Artifacts, "Artifacts"),
-                    (Tab::Models, "Models"),
-                    (Tab::Folders, "Model folders"),
-                    (Tab::Config, "Config"),
-                    (Tab::Plugins, "Plugins"),
-                    (Tab::Skills, "Skills"),
-                    (Tab::Compressor, "Skill compressor"),
-                    (Tab::Optimizer, "Optimizer"),
-                ] {
-                    if ui.selectable_label(self.tab == t, RichText::new(format!("  {n}  ")).size(14.0)).clicked() {
-                        self.tab = t;
-                    }
-                }
-            });
-            ui.add_space(2.0);
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.spinner();
-                }
-                ui.add(egui::Label::new(RichText::new(&self.status).color(DIM)).truncate()).on_hover_text(&self.status);
-            });
-        });
+        shell::shortcuts(self, ctx);
+        shell::webhooks_pump(self);
+        shell::rail(self, ctx);
+        shell::status_bar(self, ctx);
+        shell::subnav(self, ctx);
+        if self.tab == Tab::Messages {
+            chat::sessions(self, ctx);
+            shell::dock(self, ctx);
+        }
         match self.tab {
-            Tab::Messages => tabs::messages(self, ctx),
+            Tab::Messages => chat::page(self, ctx),
             Tab::Artifacts => tabs::artifacts(self, ctx),
             Tab::Models => tabs::models(self, ctx),
             Tab::Folders => tabs::folders(self, ctx),
@@ -647,10 +760,15 @@ impl eframe::App for App {
             Tab::Skills => tabs::skills(self, ctx),
             Tab::Compressor => compressor_tab::compressor(self, ctx),
             Tab::Optimizer => optimizer_tab::optimizer(self, ctx),
+            Tab::Mcp => caps::mcp(self, ctx),
+            Tab::Webhooks => caps::webhooks(self, ctx),
         }
+        shell::palette(self, ctx);
         tabs::dialogs(self, ctx);
-        tabs::approval_dialog(self, ctx);
-        if self.busy || self.t.hub_busy || self.t.st_busy || self.t.opt.busy || self.t.opt.status_busy || self.t.vm.busy() || self.t.art_job.is_some() || self.approval.lock().unwrap().is_some() {
+        if self.tab != Tab::Messages {
+            tabs::approval_dialog(self, ctx);
+        }
+        if self.busy || self.t.hub_busy || self.t.st_busy || self.t.opt.busy || self.t.opt.status_busy || self.t.vm.busy() || self.t.art_job.is_some() || self.approval.lock().unwrap().is_some() || self.ui.web.busy || self.ui.term.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -664,7 +782,7 @@ fn instance_lock() -> bool {
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Cube Harness").with_inner_size([1240.0, 820.0]).with_min_inner_size([960.0, 620.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title("Cube Harness").with_inner_size([1360.0, 860.0]).with_min_inner_size([980.0, 620.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("Cube Harness", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

@@ -1,8 +1,8 @@
 //! The tabs of the window, their state, dialogs and background jobs.
 
-use crate::{App, Job, Tab, ACCENT, ASST, BAD, DIM, THINK, TOOL};
+use crate::{App, Job, Tab, ACCENT, ASST, BAD, DIM, TOOL};
 use cube_core::paths::{self, is_vault};
-use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
+use eframe::egui::{self, RichText, ScrollArea, TextEdit};
 use egui_extras::{Column, TableBuilder};
 use serde_json::{json, Value as J};
 use std::collections::HashMap;
@@ -167,209 +167,6 @@ fn open_path(p: &std::path::Path) {
     let _ = open::that_detached(p);
 }
 
-// ====================================================================== Messages
-const FIELDS_HINT: &str = "Ctrl+Enter sends.";
-
-pub fn messages(a: &mut App, ctx: &egui::Context) {
-    egui::SidePanel::left("convs").resizable(true).default_width(260.0).show(ctx, |ui| {
-        ui.add_space(6.0);
-        if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(RichText::new("+  New chat").color(ACCENT))).clicked() {
-            a.new_chat();
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Rename").clicked() {
-                if let Some(c) = &a.conv {
-                    a.t.prompt = Some(Prompt { title: "Rename chat".into(), fields: vec![("New title".into(), c["title"].as_str().unwrap_or("").into())], kind: PromptKind::RenameChat });
-                }
-            }
-            if ui.button("Delete").clicked() && !a.busy {
-                if let Some(c) = &a.conv {
-                    let (id, t) = (c["id"].as_str().unwrap_or("").to_string(), c["title"].as_str().unwrap_or("").to_string());
-                    a.ask("Delete chat", &format!("Delete '{t}' permanently?"), Confirm::DeleteChat(id));
-                }
-            }
-        });
-        ui.separator();
-        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            let cur = a.conv.as_ref().map(|c| c["id"].clone());
-            let mut pick = None;
-            for c in &a.convs {
-                let t: String = c["title"].as_str().unwrap_or("").chars().take(34).collect();
-                if ui.selectable_label(Some(&c["id"]) == cur.as_ref(), t).clicked() && !a.busy {
-                    pick = Some(c.clone());
-                }
-            }
-            if let Some(c) = pick {
-                a.conv = Some(c);
-            }
-        });
-    });
-    egui::CentralPanel::default().show(ctx, |ui| {
-        // the panel's width before anything is laid out: a row that overflows widens the Ui's max rect, and sizing
-        // later rows from available_width() then pushed Send / Stop / Force stop off the screen
-        let panel_w = ui.available_width();
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2((panel_w - 200.0).max(100.0), 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&a.model_label).size(15.0).strong()).truncate()).on_hover_text(&a.model_label);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!a.busy, egui::Button::new("Unload")).clicked() {
-                    a.unload_model();
-                }
-                if ui.add_enabled(!a.busy, egui::Button::new("Load model")).clicked() {
-                    a.load_model();
-                }
-            });
-        });
-        let bottom_h = 132.0;
-        let avail = ui.available_height() - bottom_h;
-        ScrollArea::vertical().id_salt("transcript").stick_to_bottom(true).auto_shrink([false; 2]).max_height(avail.max(100.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            transcript(a, ui);
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            let w = (panel_w - 110.0).max(200.0);
-            let r = ui.add_sized([w, 90.0], TextEdit::multiline(&mut a.input).hint_text("Message the model ... (start with /skill-name to insert a skill)"));
-            let send = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-            ui.vertical(|ui| {
-                if ui.add_enabled(!a.busy, egui::Button::new(RichText::new("Send").color(ACCENT)).min_size([96.0, 28.0].into())).clicked() || (send && !a.busy) {
-                    if send {
-                        // the Enter of Ctrl+Enter was typed into the box
-                        while a.input.ends_with('\n') {
-                            a.input.pop();
-                        }
-                    }
-                    a.send();
-                }
-                if ui.add_enabled(a.busy, egui::Button::new("Stop").min_size([96.0, 24.0].into())).clicked() {
-                    a.stop_runs();
-                    a.worker.request_stop();
-                    a.status = "stopping after the current step ...".into();
-                }
-                if ui.add_enabled(a.busy, egui::Button::new("Force stop").min_size([96.0, 24.0].into())).clicked() {
-                    a.forced = true;
-                    a.stop_runs();
-                    a.worker.force_stop();
-                    a.status = "force stop: the engine aborts at the next token".into();
-                }
-            });
-        });
-        let tools: Vec<String> = {
-            let t = a.tools();
-            a.cfg.enabled_plugins().into_iter().filter(|n| t.get(n).is_some()).collect()
-        };
-        let sk: Vec<String> = a.skills.iter().map(|s| format!("/{}", s.name)).collect();
-        ui.label(RichText::new(format!("{FIELDS_HINT}   Skills: {}   Tools on: {}", if sk.is_empty() { "none".into() } else { sk.join(" ") }, if tools.is_empty() { "none".into() } else { tools.join(", ") })).color(DIM).small());
-    });
-}
-
-fn think_preview(ui: &mut egui::Ui, id: egui::Id, text: &str) {
-    let words = text.split_whitespace().count();
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let headtxt: String = flat.chars().take(110).collect();
-    let ell = if flat.chars().count() > 110 { "…" } else { "" };
-    egui::CollapsingHeader::new(RichText::new(format!("Thought for {words} words — {headtxt}{ell}")).color(Color32::from_rgb(0xa7, 0xad, 0xb8)).small())
-        .id_salt(id)
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.label(RichText::new(text.trim()).italics().color(THINK));
-        });
-}
-
-fn transcript(a: &mut App, ui: &mut egui::Ui) {
-    let name = a.conv.as_ref().and_then(|c| c["vault"].as_str().map(str::to_string)).filter(|s| !s.is_empty()).unwrap_or_else(|| a.cfg.str("vault"));
-    let name = std::path::Path::new(&name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
-    let msgs: Vec<J> = a.conv.as_ref().and_then(|c| c["messages"].as_array().cloned()).unwrap_or_default();
-    for (i, m) in msgs.iter().enumerate() {
-        let meta = &m["meta"];
-        match m["role"].as_str().unwrap_or("") {
-            "user" => {
-                ui.add_space(8.0);
-                ui.label(RichText::new("You").color(ACCENT).strong());
-                ui.label(meta["typed"].as_str().or(m["content"].as_str()).unwrap_or(""));
-                if let Some(s) = meta["skills"].as_array().filter(|s| !s.is_empty()) {
-                    ui.label(RichText::new(format!("skills: {}", s.iter().filter_map(|x| x.as_str()).map(|x| format!("/{x}")).collect::<Vec<_>>().join(", "))).color(DIM).italics().small());
-                }
-            }
-            "assistant" => {
-                ui.add_space(8.0);
-                ui.label(RichText::new(&name).color(ASST).strong());
-                if let Some(t) = m["thinking"].as_str().filter(|t| !t.is_empty()) {
-                    think_preview(ui, egui::Id::new(("think", a.conv.as_ref().map(|c| c["id"].to_string()), i)), t);
-                }
-                for tc in m["tool_calls"].as_array().cloned().unwrap_or_default() {
-                    let f = if tc["function"].is_object() { tc["function"].clone() } else { tc.clone() };
-                    let s: String = serde_json::to_string(&f["arguments"]).unwrap_or_default().chars().take(160).collect();
-                    ui.label(RichText::new(format!("-> {}({s})", f["name"].as_str().unwrap_or(""))).color(TOOL).monospace());
-                }
-                if let Some(c) = m["content"].as_str().filter(|c| !c.is_empty()) {
-                    ui.label(c);
-                }
-                if let Some(s) = meta["stats"].as_str() {
-                    ui.label(RichText::new(s).color(DIM).italics().small());
-                }
-            }
-            "tool" => {
-                let full = m["content"].as_str().unwrap_or("");
-                let short: String = full.chars().take(600).collect();
-                let r = ui.label(RichText::new(format!("[{}] {short}{}", meta["tool"].as_str().unwrap_or("tool"), if full.chars().count() > 600 { " …" } else { "" })).color(TOOL).monospace());
-                if full.chars().count() > 600 && r.clicked() {
-                    a.t.view = Some(("tool result".into(), full.to_string()));
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(l) = &a.live {
-        ui.add_space(8.0);
-        ui.label(RichText::new(if l.model.is_empty() { &name } else { &l.model }).color(ASST).strong());
-        // activity: rounds, thinking, tool calls (click an item for its full text)
-        let mut open_detail = None;
-        egui::Frame::new().fill(Color32::from_rgb(0x31, 0x33, 0x38)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if l.rounds.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("reading the prompt ...").color(DIM));
-                });
-            }
-            for (ri, r) in l.rounds.iter().enumerate() {
-                egui::CollapsingHeader::new(format!("Round {}   {}", r.n, r.status)).id_salt(("round", ri)).default_open(true).show(ui, |ui| {
-                    for it in &r.items {
-                        ui.horizontal(|ui| {
-                            if ui.link(RichText::new(&it.label).monospace()).clicked() && !it.detail.is_empty() {
-                                open_detail = Some((it.label.clone(), it.detail.clone()));
-                            }
-                            ui.label(RichText::new(&it.status).color(DIM).small());
-                        });
-                    }
-                });
-            }
-        });
-        if let Some(d) = open_detail {
-            a.t.view = Some(d);
-        }
-        for (k, t) in &l.parts {
-            match k.as_str() {
-                "think" => {
-                    ui.label(RichText::new(t).italics().color(THINK));
-                }
-                "answer" => {
-                    ui.label(t.as_str());
-                }
-                "tool" => {
-                    ui.label(RichText::new(t.trim_end()).color(TOOL).monospace());
-                }
-                "head" => {
-                    ui.label(RichText::new(if l.model.is_empty() { &name } else { &l.model }).color(ASST).strong());
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 // ====================================================================== Artifacts
 pub fn artifacts_refresh(a: &mut App) {
     let arts = a.tools().artifacts.clone();
@@ -444,6 +241,11 @@ pub fn art_show(a: &mut App, name: &str, keep_file: bool) {
     }
 }
 
+/// Show one file of the open artifact (the side panel's file chips).
+pub fn art_show_file(a: &mut App, rel: &str) {
+    art_load(a, rel);
+}
+
 fn art_load(a: &mut App, rel: &str) {
     if a.t.art_typed.is_some() {
         art_autosave(a);
@@ -497,6 +299,44 @@ pub fn artifacts_live(a: &mut App, ev: &J) {
     a.t.art_live = true;
 }
 
+/// Library search: name, title, type, then file names and (small text files) contents.
+fn lib_match(root: &std::path::Path, n: &str, t: &str, ty: &str, q: &str) -> bool {
+    if n.to_lowercase().contains(q) || t.to_lowercase().contains(q) || ty.to_lowercase().contains(q) {
+        return true;
+    }
+    let d = root.join(n);
+    let mut stack = vec![d.clone()];
+    let mut seen = 0;
+    while let Some(x) = stack.pop() {
+        for e in std::fs::read_dir(&x).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with('.') || name == "history" {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            seen += 1;
+            if seen > 200 {
+                return false;
+            }
+            if name.contains(q) {
+                return true;
+            }
+            if e.metadata().map_or(false, |m| m.len() < 256 * 1024) {
+                if let Ok(txt) = std::fs::read_to_string(&p) {
+                    if txt.to_lowercase().contains(q) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn artifacts(a: &mut App, ctx: &egui::Context) {
     if let Some(t) = a.t.art_typed {
         if a.t.art_auto && t.elapsed().as_secs_f64() > 1.5 {
@@ -521,10 +361,16 @@ pub fn artifacts(a: &mut App, ctx: &egui::Context) {
                 }
             }
         });
+        ui.add(TextEdit::singleline(&mut a.ui.lib_q).hint_text("🔍 Search artifacts (name, title, files)").desired_width(f32::INFINITY));
         ui.separator();
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             let mut pick = None;
+            let q = a.ui.lib_q.trim().to_lowercase();
+            let root = a.tools().artifacts.root.clone();
             for (n, t, ty) in &a.t.art_names {
+                if !q.is_empty() && !lib_match(&root, n, t, ty, &q) {
+                    continue;
+                }
                 if ui.selectable_label(a.t.art_name.as_deref() == Some(n), format!("{}  [{ty}]", if t.is_empty() { n } else { t })).clicked() {
                     pick = Some(n.clone());
                 }
@@ -990,9 +836,9 @@ pub fn models(a: &mut App, ctx: &egui::Context) {
                 ui.label(RichText::new(format!("{}  →  {}", x.repo.rsplit('/').next().unwrap_or(""), x.verdict)).strong());
                 for (q, ans, st) in &x.tree {
                     let (icon, col) = match st.as_str() {
-                        "ok" => ("✓", ASST),
+                        "ok" => ("✔", ASST),
                         "warn" => ("!", TOOL),
-                        _ => ("✗", BAD),
+                        _ => ("✖", BAD),
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{icon} {q}:")).color(col));
@@ -1483,7 +1329,7 @@ pub fn folders(a: &mut App, ctx: &egui::Context) {
 }
 
 // ====================================================================== Config
-const FIELDS: [(&str, &str, &str); 30] = [
+const FIELDS: [(&str, &str, &str); 40] = [
     ("vault", "Model vault", "vault"),
     ("mode", "Execution mode (auto, cpu, gpu, split)", "mode"),
     ("gpu_layers", "GPU layers in split mode (0 = as many as fit)", "int"),
@@ -1493,11 +1339,19 @@ const FIELDS: [(&str, &str, &str); 30] = [
     ("temp", "Temperature", "float"),
     ("top_p", "Top-p", "float"),
     ("top_k", "Top-k (0 = off)", "int"),
-    ("greedy", "Greedy (deterministic)", "bool"),
+    ("greedy", "Greedy decoding (auto = sampled while the model reasons, otherwise what the model's generation_config says; on = always deterministic)", "tristate"),
     ("seed", "Seed (blank = random)", "str"),
     ("think", "Let the model think first (Qwen3 / Hermes)", "bool"),
     ("kv16", "KV cache in fp16 (half the memory, ~2e-4 rounding)", "bool"),
+    ("keel", "KEEL KV codec (auto = off: fp16 attention on the GPU is as fast and exact; or LK,LV[,S,W][,post], e.g. 8,3,post)", "keel"),
+    ("kv_dev", "Decode attention on the GPU (auto = with CUDA when the fp16 KV cache takes at most a third of the VRAM, always with KEEL; on; off)", "str"),
     ("max_tool_rounds", "Max tool calls per reply", "int"),
+    ("max_continues", "Auto-continue a reply cut at the token limit (times; 0 = off)", "int"),
+    ("kv_ledger", "Keep each chat's KV cache on disk (ledger, 32K-token batches) so it reloads instead of being read again", "bool"),
+    ("ledger_mb", "Disk space for chat ledgers, MB (oldest chats go first; 0 = no limit)", "int"),
+    ("memory_batch", "Conversation memory: tokens summarised at a time when a chat outgrows the context (0 = off: oldest messages are only archived)", "int"),
+    ("memory_tokens", "Conversation memory: longest summary, tokens", "int"),
+    ("fast_reload", "Read long prompts from scratch with the GPU layer-major rebuild (gpt-oss; auto or off)", "str"),
     ("resident_mb", "RAM for pinned weights, MB (0 = automatic)", "int"),
     ("threads", "Compute threads (0 = all but 2)", "int"),
     ("python", "Python for .py plugins (blank = find it)", "str"),
@@ -1505,7 +1359,7 @@ const FIELDS: [(&str, &str, &str); 30] = [
     ("k", "Draft tokens per round (k)", "int"),
     ("tree_w", "Draft tree: candidates per node (1 = chain)", "int"),
     ("tree_budget", "Draft tree: nodes per pass (0 = chain + side leaves, max 128; at most the prompt batch)", "int"),
-    ("tree_verify", "Draft tree when sampling: match (same output as without a draft) or rrs", "str"),
+    ("tree_verify", "Draft tree when sampling (match = same output as without a draft, or rrs)", "str"),
     ("prefill_batch", "Prompt tokens per weight pass (0 = auto: 64 when the model streams, 512 with GPU products)", "int"),
     ("gpu_offload", "Streamed dense model: matrix products on the GPU (auto, on, off)", "str"),
     ("gpu_hold", "GPU products: layers kept resident in VRAM (auto = fill free VRAM, keep 400 MB spare; off; or a count)", "str"),
@@ -1514,6 +1368,21 @@ const FIELDS: [(&str, &str, &str); 30] = [
     ("patch", "Weight patch file (.wpat rank-1 patches, blank = none)", "str"),
     ("artifact_run_by_model", "Model may run artifact code (off, ask, auto)", "runmode"),
     ("artifact_sandbox", "Run artifact code in the WSL sandbox (cube-sandbox)", "bool"),
+    ("enter_sends", "Enter sends the message (Shift+Enter: new line); off = Ctrl+Enter sends", "bool"),
+    ("dock_auto", "Open the side panel when the model writes an artifact", "bool"),
+];
+
+/// Settings sections: (title, one-line help, keys). "" keys = a special panel.
+const CFG_SECTIONS: [(&str, &str, &[&str]); 9] = [
+    ("Model", "Which model runs and where", &["vault", "mode", "gpu_layers", "ctx", "patch"]),
+    ("Generation", "How replies are sampled", &["max_new", "max_continues", "temp", "top_p", "top_k", "greedy", "seed", "think", "max_file_growth"]),
+    ("System prompt", "Instructions sent with every chat", &[]),
+    ("Memory & KV cache", "RAM, VRAM, the KV cache format, chat ledgers and the conversation memory", &["kv16", "keel", "kv_dev", "resident_mb", "kv_cache_mb", "kv_ledger", "ledger_mb", "memory_batch", "memory_tokens", "fast_reload"]),
+    ("Speed", "Threads, batching, GPU products, prefetch, drafts", &["threads", "prefill_batch", "gpu_offload", "gpu_hold", "moe_prefetch", "draft", "k", "tree_w", "tree_budget", "tree_verify"]),
+    ("Tools & artifacts", "What the model may call and run", &["max_tool_rounds", "python", "artifact_run_by_model", "artifact_sandbox"]),
+    ("Interface", "The window", &["enter_sends", "dock_auto"]),
+    ("Web search", "Your own SearXNG for the web plugin", &[]),
+    ("Machine & plan", "Hardware and the loaded model's execution plan", &[]),
 ];
 
 pub fn config_fill(a: &mut App) {
@@ -1522,6 +1391,8 @@ pub fn config_fill(a: &mut App) {
             a.t.cf_bool.insert(k.into(), a.cfg.bool(k));
         } else {
             let v = match a.cfg.get(k) {
+                J::Bool(b) if kind == "tristate" => if *b { "on".into() } else { "off".into() },
+                J::Null if kind == "tristate" => "off".into(),
                 J::Null => String::new(),
                 J::String(s) => s.clone(),
                 v => v.to_string(),
@@ -1538,6 +1409,20 @@ fn config_save(a: &mut App) -> bool {
         let v = a.t.cf.get(k).cloned().unwrap_or_default();
         let val = match kind {
             "bool" => json!(a.t.cf_bool.get(k).copied().unwrap_or(false)),
+            "tristate" => match v.trim() {
+                "on" => json!(true),
+                "off" => json!(false),
+                _ => json!("auto"),
+            },
+            "keel" => {
+                let t = v.trim();
+                let ok = t.is_empty() || ["auto", "off", "none"].contains(&t.to_ascii_lowercase().as_str()) || cube_engine::keel::KeelCfg::parse(t).is_ok();
+                if !ok {
+                    a.status = format!("Bad value for '{label}': {v} (auto, off, or LK,LV[,S,W][,post] with levels 2,3,4,6,8,12,16,32)");
+                    return false;
+                }
+                json!(if t.is_empty() { "off" } else { t })
+            }
             "int" => match v.trim().parse::<i64>() {
                 Ok(x) => json!(x),
                 Err(_) => {
@@ -1656,63 +1541,122 @@ fn searxng_job(a: &mut App, install: bool) {
     });
 }
 
-pub fn config(a: &mut App, ctx: &egui::Context) {
-    egui::SidePanel::left("cfgleft").resizable(true).default_width(560.0).show(ctx, |ui| {
-        ScrollArea::vertical().show(ui, |ui| {
-            head(ui, "Settings");
-            let vaults: Vec<String> = paths::find_vaults(&a.p, &a.cfg).into_iter().map(|x| x.0).collect();
-            egui::Grid::new("cfg").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                for (k, label, kind) in FIELDS {
-                    ui.label(label);
-                    match kind {
-                        "bool" => {
-                            let b = a.t.cf_bool.entry(k.into()).or_default();
-                            ui.checkbox(b, "");
-                        }
-                        "mode" => {
-                            let v = a.t.cf.entry(k.into()).or_default();
-                            if v.is_empty() {
-                                *v = "auto".into();
-                            }
-                            egui::ComboBox::from_id_salt("cfgmode").width(120.0).selected_text(v.clone()).show_ui(ui, |ui| {
-                                for n in ["auto", "cpu", "gpu", "split"] {
-                                    ui.selectable_value(v, n.to_string(), n);
-                                }
-                            });
-                        }
-                        "runmode" => {
-                            let v = a.t.cf.entry(k.into()).or_default();
-                            if !["off", "ask", "auto"].contains(&v.as_str()) {
-                                *v = "off".into();
-                            }
-                            egui::ComboBox::from_id_salt("cfgrun").width(120.0).selected_text(v.clone()).show_ui(ui, |ui| {
-                                for (n, h) in [("off", "only you, from the Artifacts tab"), ("ask", "the model asks you each time"), ("auto", "the model runs code by itself")] {
-                                    ui.selectable_value(v, n.to_string(), n).on_hover_text(h);
-                                }
-                            });
-                        }
-                        "vault" => {
-                            let v = a.t.cf.entry(k.into()).or_default();
-                            egui::ComboBox::from_id_salt("cfgvault").width(300.0).selected_text(v.clone()).show_ui(ui, |ui| {
-                                for n in &vaults {
-                                    ui.selectable_value(v, n.clone(), n);
-                                }
-                            });
-                        }
-                        _ => {
-                            let v = a.t.cf.entry(k.into()).or_default();
-                            ui.add(TextEdit::singleline(v).desired_width(if kind == "str" { 300.0 } else { 120.0 }));
-                        }
-                    }
-                    ui.end_row();
+fn field_ui(a: &mut App, ui: &mut egui::Ui, k: &str, label: &str, kind: &str, vaults: &[String]) {
+    // label first, the hint part (after " (" or " - ") smaller underneath
+    let (main, hint) = match label.find(" (").or_else(|| label.find(" - ")).or_else(|| label.find(": ")) {
+        Some(i) => (&label[..i], label[i..].trim_start_matches([' ', '-', ':']).trim()),
+        None => (label, ""),
+    };
+    ui.vertical(|ui| {
+        ui.label(RichText::new(main).strong());
+        if !hint.is_empty() {
+            ui.label(RichText::new(hint.trim_start_matches('(').trim_end_matches(')')).color(DIM).small());
+        }
+    });
+    match kind {
+        "bool" => {
+            let b = a.t.cf_bool.entry(k.into()).or_default();
+            ui.checkbox(b, "");
+        }
+        "mode" => {
+            let v = a.t.cf.entry(k.into()).or_default();
+            if v.is_empty() {
+                *v = "auto".into();
+            }
+            egui::ComboBox::from_id_salt("cfgmode").width(140.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                for n in ["auto", "cpu", "gpu", "split"] {
+                    ui.selectable_value(v, n.to_string(), n);
                 }
-                ui.label("System prompt");
-                ui.add(TextEdit::multiline(&mut a.t.cf_sys).desired_rows(6).desired_width(340.0));
-                ui.end_row();
             });
+        }
+        "tristate" => {
+            let v = a.t.cf.entry(k.into()).or_default();
+            if !["auto", "on", "off"].contains(&v.as_str()) {
+                *v = "auto".into();
+            }
+            egui::ComboBox::from_id_salt(("cfgtri", k)).width(140.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                for n in ["auto", "on", "off"] {
+                    ui.selectable_value(v, n.to_string(), n);
+                }
+            });
+        }
+        "keel" => {
+            let v = a.t.cf.entry(k.into()).or_default();
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(v).desired_width(140.0));
+                egui::ComboBox::from_id_salt("cfgkeel").width(110.0).selected_text("presets").show_ui(ui, |ui| {
+                    for (n, h) in [("auto", "off for now: fp16 attention on the GPU is as fast and exact"), ("off", "full-precision KV cache"), ("16,4", "16 key / 4 value levels"), ("8,4", "gpt-oss"), ("8,3,post", "gpt-oss, post-RoPE key coding")] {
+                        ui.selectable_value(v, n.to_string(), n).on_hover_text(h);
+                    }
+                });
+            });
+        }
+        "runmode" => {
+            let v = a.t.cf.entry(k.into()).or_default();
+            if !["off", "ask", "auto"].contains(&v.as_str()) {
+                *v = "off".into();
+            }
+            egui::ComboBox::from_id_salt("cfgrun").width(140.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                for (n, h) in [("off", "only you, from the Library"), ("ask", "the model asks you each time"), ("auto", "the model runs code by itself")] {
+                    ui.selectable_value(v, n.to_string(), n).on_hover_text(h);
+                }
+            });
+        }
+        "vault" => {
+            let v = a.t.cf.entry(k.into()).or_default();
+            egui::ComboBox::from_id_salt("cfgvault").width(320.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                for n in vaults {
+                    ui.selectable_value(v, n.clone(), n);
+                }
+            });
+        }
+        _ => {
+            let v = a.t.cf.entry(k.into()).or_default();
+            ui.add(TextEdit::singleline(v).desired_width(if kind == "str" { 320.0 } else { 140.0 }));
+        }
+    }
+}
+
+fn cfg_fields(a: &mut App, ui: &mut egui::Ui, keys: &[&str], q: &str, vaults: &[String], id: &str) -> usize {
+    let mut n = 0;
+    egui::Grid::new(id).num_columns(2).spacing([24.0, 12.0]).min_col_width(260.0).show(ui, |ui| {
+        for k in keys {
+            let Some(&(k, label, kind)) = FIELDS.iter().find(|f| f.0 == *k) else { continue };
+            if !q.is_empty() && !label.to_lowercase().contains(q) && !k.contains(q) {
+                continue;
+            }
+            n += 1;
+            field_ui(a, ui, k, label, kind, vaults);
+            ui.end_row();
+        }
+    });
+    n
+}
+
+pub fn config(a: &mut App, ctx: &egui::Context) {
+    egui::SidePanel::left("cfgnav").resizable(false).exact_width(220.0).show(ctx, |ui| {
+        ui.add_space(8.0);
+        head(ui, "Settings");
+        ui.add(TextEdit::singleline(&mut a.ui.set_q).hint_text("🔍 Search settings").desired_width(f32::INFINITY));
+        ui.add_space(6.0);
+        for (i, (t, h, _)) in CFG_SECTIONS.iter().enumerate() {
+            if ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.add(egui::SelectableLabel::new(a.ui.set_sec == i && a.ui.set_q.is_empty(), RichText::new(*t).size(14.5)))).inner.on_hover_text(*h).clicked() {
+                a.ui.set_sec = i;
+                a.ui.set_q.clear();
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Saved to data\\harness_config.json").color(DIM).small());
+        });
+    });
+    egui::CentralPanel::default().show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("cfgbar").show_inside(ui, |ui| {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Save").color(ACCENT)).clicked() {
                     config_save(a);
+                    crate::shell::webhooks_sync(a);
                 }
                 if ui.button("Save and reload model").clicked() && config_save(a) {
                     a.unload_model();
@@ -1722,7 +1666,7 @@ pub fn config(a: &mut App, ctx: &egui::Context) {
                     a.cfg = paths::Config::load(&a.p);
                     config_fill(a);
                 }
-                if ui.button("Model defaults").clicked() {
+                if ui.button("Model defaults").on_hover_text("Fill in recommended values for the selected model").clicked() {
                     let name = a.t.cf.get("vault").cloned().unwrap_or_default();
                     match paths::resolve_vault(&a.p, &a.cfg, &name).and_then(|v| cube_core::settings::recommended(&v)) {
                         Ok((rec, notes)) => {
@@ -1739,7 +1683,7 @@ pub fn config(a: &mut App, ctx: &egui::Context) {
                                 }
                             }
                             a.t.cf_plan = format!(
-                                "{}\n\nApplied to the fields on the left: {}\nPress Save (or Save and reload model) to keep them.",
+                                "{}\n\nApplied to the fields: {}\nPress Save (or Save and reload model) to keep them.",
                                 notes.join("\n"),
                                 rec.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
                             );
@@ -1748,24 +1692,57 @@ pub fn config(a: &mut App, ctx: &egui::Context) {
                         Err(e) => a.status = format!("Model defaults: {e}"),
                     }
                 }
+                ui.label(RichText::new("Changes take effect when saved; model-shape settings reload the model.").color(DIM).small());
             });
-            ui.separator();
-            searxng_panel(a, ui);
         });
-    });
-    egui::CentralPanel::default().show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            head(ui, "Hardware and execution plan");
-            if ui.button("Show machine").clicked() {
-                a.t.cf_plan = machine_text(a);
-            }
-        });
+        let vaults: Vec<String> = paths::find_vaults(&a.p, &a.cfg).into_iter().map(|x| x.0).collect();
+        let q = a.ui.set_q.trim().to_lowercase();
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            if !a.banner.is_empty() {
-                ui.label(RichText::new(format!("{}\n{}", a.banner, a.how)).monospace());
-                ui.separator();
+            ui.add_space(6.0);
+            if !q.is_empty() {
+                let mut total = 0;
+                for (i, (t, _, keys)) in CFG_SECTIONS.iter().enumerate() {
+                    let any = keys.iter().any(|k| FIELDS.iter().any(|f| f.0 == *k && (f.1.to_lowercase().contains(&q) || f.0.contains(&q))));
+                    if any {
+                        ui.label(RichText::new(*t).size(16.0).strong().color(ACCENT));
+                        total += cfg_fields(a, ui, keys, &q, &vaults, &format!("cfgq{i}"));
+                        ui.add_space(10.0);
+                    }
+                }
+                if "system prompt".contains(&q) || q.contains("prompt") {
+                    ui.label(RichText::new("System prompt").size(16.0).strong().color(ACCENT));
+                    ui.add(TextEdit::multiline(&mut a.t.cf_sys).desired_rows(8).desired_width(f32::INFINITY));
+                    total += 1;
+                }
+                if total == 0 {
+                    ui.label(RichText::new("No setting matches.").color(DIM));
+                }
+                return;
             }
-            ui.label(RichText::new(&a.t.cf_plan).monospace());
+            let (t, h, keys) = CFG_SECTIONS[a.ui.set_sec.min(CFG_SECTIONS.len() - 1)];
+            ui.label(RichText::new(t).size(20.0).strong());
+            ui.label(RichText::new(h).color(DIM));
+            ui.add_space(10.0);
+            match t {
+                "System prompt" => {
+                    ui.label(RichText::new("Always-on skills are added after it.").color(DIM).small());
+                    ui.add(TextEdit::multiline(&mut a.t.cf_sys).desired_rows(18).desired_width(f32::INFINITY));
+                }
+                "Web search" => searxng_panel(a, ui),
+                "Machine & plan" => {
+                    if ui.button("Show machine").clicked() {
+                        a.t.cf_plan = machine_text(a);
+                    }
+                    if !a.banner.is_empty() {
+                        ui.label(RichText::new(format!("{}\n{}", a.banner, a.how)).monospace());
+                        ui.separator();
+                    }
+                    ui.label(RichText::new(&a.t.cf_plan).monospace());
+                }
+                _ => {
+                    cfg_fields(a, ui, keys, "", &vaults, "cfgsec");
+                }
+            }
         });
     });
 }
@@ -2041,11 +2018,29 @@ pub fn skills(a: &mut App, ctx: &egui::Context) {
             a.t.sk_on = false;
             a.t.sk_body.clear();
         }
+        ui.horizontal(|ui| {
+            if ui.button("Import skill folder …").on_hover_text("A folder with a SKILL.md (Agent Skills format: Claude, Hermes, DeepSeek Harness skills)").clicked() {
+                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                    match cube_core::skills::import_folder(&d, &a.p.skills()) {
+                        Ok(n) => {
+                            a.skills = cube_core::skills::load(&a.p.skills());
+                            a.status = format!("skill /{n} imported");
+                        }
+                        Err(e) => a.status = format!("import failed: {e}"),
+                    }
+                }
+            }
+            if ui.button("Open folder").clicked() {
+                open_path(&a.p.skills());
+            }
+        });
+        ui.label(RichText::new("Folder skills (name/SKILL.md) load as-is; the 'skill' tool lets the model read them on demand.").color(DIM).small());
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             let mut pick = None;
             for s in &a.skills {
                 let lab = format!(
-                    "{}/{}{}{}",
+                    "{}{}/{}{}{}",
+                    if s.folder.is_some() { "📁 " } else { "" },
                     if s.always_on { "* " } else { "" },
                     s.name,
                     if s.author == "model" { "   [by model]" } else { "" },
@@ -2066,6 +2061,23 @@ pub fn skills(a: &mut App, ctx: &egui::Context) {
         });
     });
     egui::CentralPanel::default().show(ctx, |ui| {
+        if let Some(sk) = a.t.sk_old.as_ref().and_then(|n| a.skills.iter().find(|s| &s.name == n)).cloned() {
+            if let Some(d) = &sk.folder {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("📁 {}", d.display())).color(DIM).small());
+                    if ui.small_button("Open").clicked() {
+                        open_path(d);
+                    }
+                });
+                let files = cube_core::skills::files(&sk);
+                if files.len() > 1 {
+                    ui.label(RichText::new(format!("files: {}", files.join(", "))).color(DIM).small());
+                }
+            }
+            for w in cube_core::skills::validate(&sk) {
+                ui.label(RichText::new(format!("⚠ {w}")).color(TOOL).small());
+            }
+        }
         egui::Grid::new("sk").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Name (use as /name)");
             ui.add(TextEdit::singleline(&mut a.t.sk_name).desired_width(260.0));
@@ -2119,6 +2131,36 @@ pub fn skills(a: &mut App, ctx: &egui::Context) {
 pub fn on_job(a: &mut App, j: Job) {
     match j {
         Job::Opt(x) => crate::optimizer_tab::on_job(a, x),
+        Job::Web(r) => {
+            a.ui.web.busy = false;
+            match r {
+                Ok(pg) => {
+                    a.ui.web.input = if pg.url.starts_with("search:") { pg.url.trim_start_matches("search: ").to_string() } else { pg.url.clone() };
+                    a.ui.web.page = Some(pg);
+                    a.ui.web.err.clear();
+                }
+                Err(e) => a.ui.web.err = e,
+            }
+        }
+        Job::Term(t) => {
+            a.ui.term.log.push_str(&t);
+            if a.ui.term.log.len() > 400_000 {
+                let cut = a.ui.term.log.len() - 300_000;
+                let cut = (cut..a.ui.term.log.len()).find(|&i| a.ui.term.log.is_char_boundary(i)).unwrap_or(0);
+                a.ui.term.log.drain(..cut);
+            }
+        }
+        Job::TermDone(code) => {
+            a.ui.term.busy = false;
+            if code != 0 {
+                a.ui.term.log.push_str(&format!("[exit code {code}]\n"));
+            }
+        }
+        Job::Hook(d) => {
+            a.ui.wh_log.push(format!("delivery on '{}' queued", d.route));
+            a.status = format!("webhook '{}' received", d.route);
+            a.ui.wh_queue.push_back(d);
+        }
         Job::Log(Tab::Models, s) => hub_log(a, &s),
         Job::Log(Tab::Config, s) => {
             a.t.sx_log.push_str(s.trim_end());
@@ -2161,6 +2203,9 @@ fn do_confirm(a: &mut App, c: Confirm) {
         Confirm::VaultMove => crate::vault_move::confirmed(a),
         Confirm::DeleteChat(id) => {
             cube_core::convs::delete(&a.p.conversations(), &id);
+            if let Some(d) = cube_core::session::ledger_dir(&a.p, &paths::Config(cube_core::paths::defaults()), &id) {
+                let _ = std::fs::remove_dir_all(d);
+            }
             a.conv = None;
             a.refresh_convs(true);
         }
