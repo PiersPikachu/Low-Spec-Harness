@@ -7,6 +7,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// The whole gpt-oss forward on a device with row-independent kernels (cube-gpu `GpuLm`): a row's arithmetic does not
+/// depend on how the tokens are batched, so prefill, decode and a ledger rebuild write the same bits.
+pub trait LmDevice: Send {
+    /// rows `emb` (n x hidden: the embedding) at positions pos..pos+n; returns the final hidden states (before the final
+    /// norm) of the last row, or of every row when `all`
+    fn forward(&mut self, emb: &[f32], pos: usize, n: usize, all: bool) -> Result<Vec<f32>>;
+    /// K and V of layer l at positions [lo, hi), as f32 (kv_heads x head_dim per row)
+    fn kv_rows(&self, l: usize, lo: usize, hi: usize, k: &mut [f32], v: &mut [f32]) -> Result<()>;
+    /// fp16 rows written straight into the device cache (a rebuild handing its rows over)
+    fn put_rows16(&mut self, l: usize, p0: usize, k: &[u16], v: &[u16]) -> Result<()>;
+    fn describe(&self) -> String;
+    /// totals since the last call
+    fn stats(&mut self) -> String;
+    /// logits of `n` final-normed rows `xn` (n x hidden) into `out` (n x vocab) when the device holds the output layer
+    fn logits(&mut self, _xn: &[f32], _n: usize, _out: &mut [f32]) -> Result<bool> {
+        Ok(false)
+    }
+    /// device self-check (diagnostics), as text
+    fn selfcheck(&mut self) -> String {
+        String::new()
+    }
+}
+
 pub trait Backend: Send {
     /// Run `tok` at the current position. `logits`: 0 none, 1 last token, 2 every token.
     fn forward(&mut self, tok: &[u32], logits: u8, dump: bool) -> Result<()>;
@@ -79,6 +102,94 @@ pub trait Backend: Send {
     fn route_probe(&self) -> Option<String> {
         None
     }
+    /// KEEL KV-codec measurement (keel.rs): the serve `KEEL ...` command. None: this engine has no KEEL hook.
+    fn keel(&mut self, _cmd: &[&str]) -> Option<String> {
+        None
+    }
+    /// Decode attention on a KV device (`KvDevice`): the serve `KVDEV ...` command. None: this engine has none.
+    fn kvdev(&mut self, _cmd: &[&str]) -> Option<String> {
+        None
+    }
+    /// Replace the cache with a GPU layer-major rebuild of `toks` from position 0 (serve `REBUILD`). None: unsupported.
+    fn rebuild(&mut self, _toks: &[u32], _precise: bool) -> Option<Result<String>> {
+        None
+    }
+    /// Conversation ledger (model/ledger.rs): None = this backend cannot keep its cache in one.
+    fn ledger_tag(&self) -> Option<String> {
+        None
+    }
+    /// KEEL keeps its codes from now on, so the ledger stores coded rows compressed
+    fn ledger_keep_codes(&mut self) {}
+    /// remember the sliding rings now (cache position = tokens.len()) as a restore point
+    fn ledger_mark(&mut self, _tokens: &[u32]) {}
+    /// write positions [0, tokens.len()) to the ledger folder
+    fn save_ledger(&mut self, _dir: &std::path::Path, _tokens: &[u32]) -> Result<String> {
+        anyhow::bail!("this backend has no ledger")
+    }
+    /// restore the longest prefix of `prompt` the ledger holds if it is longer than `at_least`; the position restored
+    /// (0: nothing, the cache untouched)
+    fn load_ledger(&mut self, _dir: &std::path::Path, _prompt: &[u32], _at_least: usize) -> Result<usize> {
+        Ok(0)
+    }
+    /// sliding rings: the session marks restore points at the end of each prompt
+    fn wants_ring_marks(&self) -> bool {
+        false
+    }
+    /// after a restore: fill the expert caches from the use frequencies the ledger saved (None: nothing saved / no experts)
+    fn ledger_warm(&mut self, _dir: &std::path::Path) -> Option<Result<String>> {
+        None
+    }
+    /// the background RAM fill after a warm-up: how far it got (None: none)
+    fn warm_status(&self) -> Option<String> {
+        None
+    }
+}
+
+/// KEEL's coded range of one layer, as the engine's `Keel` has it: positions [sinks, done) are coded with `lk` / `lv`
+/// Lloyd-Max levels (keel.rs), [0, sinks) and [done, pos] are exact.
+#[derive(Clone, Copy, Debug)]
+pub struct KeelView {
+    pub sinks: usize,
+    pub done: usize,
+    pub lk: usize,
+    pub lv: usize,
+    /// keys coded after RoPE (KeelCfg::post)
+    pub post: bool,
+}
+
+/// The full-attention layers' KV on another device, for decode attention there. The engine keeps its own cache as
+/// before and mirrors every row it writes: exact rows (post-RoPE keys, as the CPU cache has them) with `put`, and the
+/// KEEL codes of the rows that leave the hot window with `put_coded` / `set_mu` (no dequantized rows cross the bus).
+pub trait KvDevice: Send {
+    /// V rows arrive in the Hadamard domain (H folded into W_v / W_o): no inverse transform at decode
+    fn set_fold(&mut self, _on: bool) {}
+    /// exact row of layer `l` at position `p` (`k` post-RoPE)
+    fn put(&mut self, l: usize, p: usize, k: &[f32], v: &[f32]) -> Result<()>;
+    /// KEEL codes of row `p` of layer `l`: one level index per value (nkv x hd), one fp16-rounded scale per head
+    #[allow(clippy::too_many_arguments)]
+    fn put_coded(&mut self, l: usize, p: usize, lk: usize, lv: usize, post: bool, kc: &[u8], ks: &[f32], vc: &[u8], vs: &[f32]) -> Result<()>;
+    /// layer `l`'s frozen KEEL means (pre-RoPE keys, values; nkv x hd each)
+    fn set_mu(&mut self, l: usize, mk: &[f32], mv: &[f32]) -> Result<()>;
+    /// exact fp16 rows of layer `l` at positions p0.. (`kvd` values per row; a rebuilt prompt): by default row by row
+    fn put_rows16(&mut self, l: usize, p0: usize, kvd: usize, k: &[u16], v: &[u16]) -> Result<()> {
+        let (mut kf, mut vf) = (vec![0f32; kvd], vec![0f32; kvd]);
+        for i in 0..k.len() / kvd {
+            for d in 0..kvd {
+                kf[d] = crate::kernels::f16_to_f32(k[i * kvd + d]);
+                vf[d] = crate::kernels::f16_to_f32(v[i * kvd + d]);
+            }
+            self.put(l, p0 + i, &kf, &vf)?;
+        }
+        Ok(())
+    }
+    /// rows from `p` on are no longer valid (the position moved back)
+    fn truncate(&mut self, p: usize);
+    fn reset(&mut self);
+    /// Attention of `n` consecutive tokens at positions p0.. (rotated queries `q`, n x heads x hd) over layer `l`:
+    /// exact rows everywhere, or with `keel` its coded range from the codes. Ok(false): not here (the caller computes).
+    #[allow(clippy::too_many_arguments)]
+    fn attn(&mut self, l: usize, q: &[f32], p0: usize, n: usize, keel: Option<KeelView>, sinks: Option<&[f32]>, scale: f32, out: &mut [f32]) -> Result<bool>;
+    fn describe(&self) -> String;
 }
 
 /// The output layer computed on another device: `out` (n x vocab) = lm_head(xn), `xn` already final-normed (n x hidden).

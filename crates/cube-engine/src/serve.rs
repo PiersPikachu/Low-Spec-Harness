@@ -16,6 +16,9 @@
 //! <- RAM                       -> B <pinned bytes> <expert cache budget bytes> <expert slots> <KV bytes held (graph)>
 //! <- HOT                       -> H <experts in the NVMe expert file> <misses read from it> <copies not matching the vault>
 //! <- MOESTATS                  -> M hits misses read_ms slots 0 0 0 0 0 0 0 0 0
+//! <- KEEL SET|OFF|MARK|REWIND|AGE|STATS  -> OK ... | K ... | ERR ...   (KV-codec measurement, see keel.rs)
+//! <- KVDEV OFF|F16|KEEL|PREFILL ON|PREFILL OFF|STATS -> OK ... | V ... | ERR ...   (decode attention on the KV device:
+//!    `serve --kv-dev`; F16 = every row exact, KEEL = coded rows from their packed codes + exact sinks and hot window)
 //! <- QUIT
 //! ```
 
@@ -156,6 +159,26 @@ impl Server {
                         writeln!(out, "OK {p}")?
                     }
                 }
+                "KEEL" => match self.e.keel(&w[1..]) {
+                    Some(s) => writeln!(out, "{s}")?,
+                    None => writeln!(out, "ERR keel unsupported by this engine")?,
+                },
+                "REBUILD" => {
+                    // REBUILD fast|precise <n>, then the n tokens on the next line: the cache rebuilt from position 0 on the GPU
+                    let precise = w.get(1) == Some(&"precise");
+                    let n: usize = w.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let Some(tl) = next(&mut pending) else { break };
+                    let pt = parse_toks(&tl, n);
+                    match self.e.rebuild(&pt, precise) {
+                        None => writeln!(out, "ERR REBUILD unsupported here (gpt-oss with a cube-gpu binary only)")?,
+                        Some(Err(er)) => writeln!(out, "ERR {er}")?,
+                        Some(Ok(s)) => writeln!(out, "RB {s}")?,
+                    }
+                }
+                "KVDEV" => match self.e.kvdev(&w[1..]) {
+                    Some(s) => writeln!(out, "{s}")?,
+                    None => writeln!(out, "ERR no KV device on this engine")?,
+                },
                 "TIERS" => {
                     // expert tiers since load: RAM hits, device (VRAM) hits, disk reads, RAM slots, device slots
                     let (r, d, m, rc, dc) = self.e.expert_tiers().unwrap_or((0, 0, 0, 0, 0));
@@ -303,7 +326,7 @@ impl Server {
         let mut new_tok = 0usize;
         let reason;
         let mut tms: Vec<f64> = Vec::new();
-        let (mut sw, mut sr, mut sb) = (0f64, 0f64, 0f64);
+        let (mut sw, mut sr, mut sb, mut sa) = (0f64, 0f64, 0f64, 0f64);
         let stop_seen = |pending: &mut Vec<String>| -> bool {
             loop {
                 match rx.try_recv() {
@@ -343,6 +366,7 @@ impl Server {
             sw += t.wait_ms;
             sr += t.read_ms;
             sb += t.bytes_read as f64;
+            sa += t.attn_ms;
         }
         let nd = tms.len();
         if nd > 0 {
@@ -350,7 +374,7 @@ impl Server {
             let stall = if dec > 0.0 { 100.0 * sw / dec } else { 0.0 };
             writeln!(
                 out,
-                "S tok_s={:.3} ms_tok={:.0} p50_ms={:.0} stall_pct={:.0} read_MBps={:.0} prefill_ms={:.0} streamed_MB_tok={:.0} resident_MB={:.0}",
+                "S tok_s={:.3} ms_tok={:.0} p50_ms={:.0} stall_pct={:.0} read_MBps={:.0} prefill_ms={:.0} streamed_MB_tok={:.0} resident_MB={:.0} attn_ms_tok={:.2}",
                 1000.0 * nd as f64 / dec,
                 dec / nd as f64,
                 pct(&tms, 0.5),
@@ -358,7 +382,8 @@ impl Server {
                 if sr > 0.0 { sb / 1e3 / sr } else { 0.0 },
                 prefill_ms,
                 sb / 1e6 / nd as f64,
-                self.e.pinned_bytes() as f64 / 1e6
+                self.e.pinned_bytes() as f64 / 1e6,
+                sa / nd as f64
             )?;
         } else {
             writeln!(out, "S tok_s=0 ms_tok=0 stall_pct=0 read_MBps=0 prefill_ms={prefill_ms:.0}")?;

@@ -68,8 +68,11 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 53] = [
     "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32", "mvb_tile", "tile64r32", "tile64r64", "tile32r64", "tile16r64",
+    "kv_keel64_v2", "kv_keel64_v4", "kv_f16_64", "kv_reduce64", "kv_prefill64", "kv_keelp64_v2", "kv_keelp64_v4",
+    "hgemm", "fa_prefill", "rms_h", "qkv_rope", "router_topk", "moe_count", "moe_place", "mx_dequant", "unpack_huff_n", "unpack_rans_n", "fa_prefill_x", "act_split",
+    "hgemm_mx", "hgemv", "hgemv_mx", "fa_part", "fa_merge_k", "head16", "kv_keelb64_v2", "kv_keelb64_v4", "cp_i32",
 ];
 
 /// tokens per product at which the matrix offload decodes a huffman4 matrix once into bf16 and multiplies all tokens
@@ -1071,6 +1074,10 @@ pub fn attach_moe_tiers(e: &mut cube_engine::Engine, head: bool, reserve: u64, b
 /// minus `reserve` (experts are stored as in the vault, [gate, up, down] like Qwen3-MoE, and computed there).
 pub fn attach_qwen4_tiers(e: &mut cube_engine::Qwen4Engine, head: bool, reserve: u64, budget: Option<u64>) -> Result<String> {
     let g = gpu().context("no CUDA device")?;
+    // MLX affine vaults (MLXA blobs): the VRAM kernels decode huff4 / rans4 only, so everything stays on the CPU
+    if e.vault.meta().tensors.iter().any(|t| t.store == "mlxa") {
+        return Ok(format!("MLX affine vault: no VRAM tiers yet on {} (CPU kernels, RAM expert cache)", g.name));
+    }
     let mut parts = Vec::new();
     if head {
         let free = vram().map_or(0u64, |v| v.0 as u64);
@@ -1532,3 +1539,12 @@ pub fn kernel_bench(v: &Vault, layer: usize, n: usize) -> Result<String> {
     writeln!(out, "  copy to VRAM: pageable {pg:.1} GB/s, page-locked {lk:.1} GB/s{}", if reg { "" } else { " (lock failed)" })?;
     Ok(out)
 }
+
+mod kvdev;
+pub use kvdev::{attach_kv_dev, GpuKv};
+mod rebuild;
+pub use rebuild::{rebuild, rebuild_kernel_check, RebuildOpts, RebuildReport};
+mod lm;
+pub use lm::{attach_lm, GpuLm};
+mod pcie;
+pub use pcie::pcie_test;

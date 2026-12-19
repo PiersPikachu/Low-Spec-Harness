@@ -2,6 +2,7 @@
 
 pub mod abuf;
 pub mod backend;
+pub mod keel;
 pub mod kernels;
 pub mod model;
 pub mod graph;

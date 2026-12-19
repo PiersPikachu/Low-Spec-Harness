@@ -106,6 +106,10 @@ pub struct Qwen4Engine {
     pub head: Option<Box<dyn crate::backend::HeadDevice>>,
     /// measurement only (`Options::route_probe`): how well each layer's experts could be guessed before its router runs
     probe: Option<RouteProbe>,
+    /// KEEL KV-codec measurement on the QSA layers' K/V (keel.rs); the indexer keys stay exact
+    pub keel: Option<crate::keel::Keel>,
+    /// per layer, the rotated query of the last token of the last forward (KEEL SCORE)
+    last_q: Vec<Vec<f32>>,
 }
 
 /// Measurement only: nothing is read ahead from these guesses. For each decode token and MoE layer l >= 1, three
@@ -188,13 +192,14 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// Qwen4 RMSNorm: x / sqrt(mean(x^2) + eps) * (1 + w), per group of `w.len()` values when `x` is longer
-fn rms1p(x: &mut [f32], w: &[f32], eps: f32) {
+/// Qwen4 RMSNorm: x / sqrt(mean(x^2) + eps) * (one + w), per group of `w.len()` values when `x` is longer.
+/// `one` is 1 for weights stored as `w` (bf16 release) and 0 for weights stored folded as `1 + w` (mlx-lm).
+fn rms1p(x: &mut [f32], w: &[f32], eps: f32, one: f32) {
     for g in x.chunks_mut(w.len()) {
         let ss: f32 = g.iter().map(|v| v * v).sum::<f32>() / g.len() as f32;
         let inv = 1.0 / (ss + eps).sqrt();
         for (v, wi) in g.iter_mut().zip(w) {
-            *v = *v * inv * (1.0 + wi);
+            *v = *v * inv * (one + wi);
         }
     }
 }
@@ -212,6 +217,29 @@ fn rope(x: &mut [f32], pos: usize, inv: &[f32]) {
 }
 
 impl Qwen4Engine {
+    /// KEEL: code the QSA rows that leave the hot window before `n` new tokens run.
+    fn keel_age(&mut self, n: usize) {
+        let Some(kl) = self.keel.as_mut() else { return };
+        let upto = (self.pos + n).saturating_sub(kl.cfg.window).min(self.pos);
+        let (nkv, hd) = (self.m.kv_heads, self.m.head_dim);
+        let rope = Q4Rope { inv: &self.inv };
+        for (l, st) in self.st.iter_mut().enumerate() {
+            if let St::Qsa { k, v, .. } = st {
+                let mut rows = Q4Rows { k, v, kvd: nkv * hd };
+                kl.age(l, upto, nkv, hd, &mut rows, &rope);
+            }
+        }
+    }
+
+    /// the constant `rms1p` adds to a stored norm weight: 1 for `w`, 0 for weights stored folded as `1 + w`
+    fn norm_one(&self) -> f32 {
+        if self.q.norm_folded {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
     pub fn open(vault: Vault, opt: Options) -> Result<Qwen4Engine> {
         let m = vault.meta().clone();
         let q = m.qwen4.clone().context("not a Qwen4-MoE vault")?;
@@ -333,7 +361,10 @@ impl Qwen4Engine {
         let embed = Embed::open(&vault, &m)?;
         let mixer = vault.read_stream_checked(q.mixer_stream)?;
         let probe = opt.route_probe.then(|| RouteProbe { top_k: mo.top_k, prev: vec![None; m.layers], ..Default::default() });
+        let keel = crate::keel::KeelCfg::from_env().map(|c| crate::keel::Keel::new(c, m.layers));
         let mut e = Qwen4Engine {
+            keel,
+            last_q: vec![Vec::new(); m.layers],
             mixer,
             abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             logits: vec![0.0; m.vocab],
@@ -476,6 +507,16 @@ impl Qwen4Engine {
             Ok(all)
         })?;
         self.timing.bytes_read += blocks.iter().map(|b| b.len() as u64).sum::<u64>();
+        if blocks.first().map_or(false, |b| cube_vault::mlxa::is_mlxa(b)) {
+            // MLX affine table blocks (as released): dequantize the row
+            let parsed: Vec<cube_vault::mlxa::MlxA> = blocks.iter().map(|b| cube_vault::mlxa::MlxA::parse(b)).collect::<Result<_>>()?;
+            for (i, (&id, w)) in ids.iter().zip(&want).enumerate() {
+                let m = &parsed[uniq.binary_search(w).unwrap()];
+                ensure!(m.cols == p.dim, "n-gram block of {} columns, table dim {}", m.cols, p.dim);
+                m.row((id % p.shard_rows) % p.block_rows, &mut out[i * p.dim..(i + 1) * p.dim]);
+            }
+            return Ok(());
+        }
         let parsed: Vec<Huff4> = blocks.iter().map(|b| Huff4::parse(b)).collect::<Result<_>>()?;
         let mut bits = vec![0u16; p.dim];
         for (i, (&id, w)) in ids.iter().zip(&want).enumerate() {
@@ -491,13 +532,14 @@ impl Qwen4Engine {
     /// x (n x hc*hid) -> (mixed n x hid, inject n x hc); `inject` None for the final mixer
     fn gated_residual(&self, mats: &[Mat], hc: &Hc, hyper: &[f32], n: usize, want_inject: bool) -> (Vec<f32>, Vec<f32>) {
         let (h, c, eps) = (self.m.hidden, self.q.hc, self.m.rms_eps as f32);
+        let one = self.norm_one();
         // hc_norm has c*h weights: stream g is normed on its own with w[g*h..(g+1)*h]
         let mut nrm = hyper[..n * c * h].to_vec();
         let w = self.res(hc.norm);
         for t in 0..n {
             for g in 0..c {
                 let s = &mut nrm[(t * c + g) * h..(t * c + g + 1) * h];
-                rms1p(s, &w[g * h..(g + 1) * h], eps);
+                rms1p(s, &w[g * h..(g + 1) * h], eps, one);
             }
         }
         let r = mats[hc.down].rows();
@@ -633,6 +675,7 @@ impl Qwen4Engine {
         mats[iqk].mv(x, &mut iq, n);
         let (wqn, wkn, wiq, wik) = (self.res(qn).to_vec(), self.res(kn).to_vec(), self.res(iqn).to_vec(), self.res(ikn).to_vec());
         let eps = self.m.rms_eps as f32;
+        let one = self.norm_one();
         let inv = self.inv.clone();
         let St::Qsa { k: kc, v: vc, ik, gk } = &mut self.st[l] else { unreachable!() };
         let mut att = vec![0f32; n * nh * hd];
@@ -640,7 +683,7 @@ impl Qwen4Engine {
             let p = pos0 + t;
             for h in 0..nkv {
                 let kh = &mut kk[t * kvd + h * hd..t * kvd + (h + 1) * hd];
-                rms1p(kh, &wkn, eps);
+                rms1p(kh, &wkn, eps, one);
                 rope(kh, p, &inv);
             }
             kc[p * kvd..(p + 1) * kvd].copy_from_slice(&kk[t * kvd..(t + 1) * kvd]);
@@ -657,7 +700,7 @@ impl Qwen4Engine {
                     }
                 }
                 m.iter_mut().for_each(|x| *x /= rr as f32);
-                rms1p(&mut m, &wik, eps);
+                rms1p(&mut m, &wik, eps, one);
                 rope(&mut m, g * rr, &inv);
                 gk[g * di..(g + 1) * di].copy_from_slice(&m);
             }
@@ -670,7 +713,7 @@ impl Qwen4Engine {
                 let mut qi: Vec<f32> = it[..ni * di].to_vec();
                 for h in 0..ni {
                     let s = &mut qi[h * di..(h + 1) * di];
-                    rms1p(s, &wiq, eps);
+                    rms1p(s, &wiq, eps, one);
                     rope(s, p, &inv);
                 }
                 let sc: Vec<f32> = (0..complete)
@@ -695,7 +738,7 @@ impl Qwen4Engine {
             let vcr: &[f32] = vc;
             qt.par_chunks_mut(2 * hd).zip(at.par_chunks_mut(hd)).enumerate().for_each(|(h, (qh, oh))| {
                 let (qv, gate) = qh.split_at_mut(hd);
-                rms1p(qv, &wqn, eps);
+                rms1p(qv, &wqn, eps, one);
                 rope(qv, p, &inv);
                 let kvh = h / (nh / nkv);
                 let s: Vec<f32> = sel.iter().map(|&j| kernels::dot8_scalar(qv, &kcr[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd]) * scale).collect();
@@ -714,6 +757,11 @@ impl Qwen4Engine {
                 }
             });
         }
+        if self.keel.is_some() && n > 0 {
+            // the last token's rotated queries (gate halves dropped), for KEEL SCORE
+            let qt = &qg[(n - 1) * nh * 2 * hd..n * nh * 2 * hd];
+            self.last_q[l] = (0..nh).flat_map(|h| qt[h * 2 * hd..h * 2 * hd + hd].to_vec()).collect();
+        }
         let mut y = vec![0f32; n * hid];
         mats[o].mv(&att, &mut y, n);
         y
@@ -723,6 +771,7 @@ impl Qwen4Engine {
         let pi = self.lx[l].ple.as_ref().unwrap();
         let p = pi.p.clone();
         let (h, c, eps, n) = (self.m.hidden, self.q.hc, self.m.rms_eps as f32, tok.len());
+        let one = self.norm_one();
         let (key, value, conv, ncv, nk, nq) = (pi.key, pi.value, pi.conv, pi.norm_conv, pi.norm_key, pi.norm_query);
         let si = self.q.ple.iter().position(|x| x.layer == l).unwrap();
         let ng = p.ngram;
@@ -764,8 +813,8 @@ impl Qwen4Engine {
             let mut qn = hyper[t * c * h..(t + 1) * c * h].to_vec();
             let kt = &mut keyv[t * c * h..(t + 1) * c * h];
             for g in 0..c {
-                rms1p(&mut kt[g * h..(g + 1) * h], &wk[g * h..(g + 1) * h], eps);
-                rms1p(&mut qn[g * h..(g + 1) * h], &wq[g * h..(g + 1) * h], eps);
+                rms1p(&mut kt[g * h..(g + 1) * h], &wk[g * h..(g + 1) * h], eps, one);
+                rms1p(&mut qn[g * h..(g + 1) * h], &wq[g * h..(g + 1) * h], eps, one);
             }
             let mut gv = vec![0f32; c * h];
             for g in 0..c {
@@ -778,7 +827,7 @@ impl Qwen4Engine {
             }
             let mut gvn = gv.clone();
             for g in 0..c {
-                rms1p(&mut gvn[g * h..(g + 1) * h], &wc[g * h..(g + 1) * h], eps);
+                rms1p(&mut gvn[g * h..(g + 1) * h], &wc[g * h..(g + 1) * h], eps, one);
             }
             let st = &mut self.ple_st[si];
             st.hist.push(gvn);
@@ -917,6 +966,7 @@ impl Qwen4Engine {
         ensure!(n > 0, "nothing to run");
         let (h, c, nl) = (self.m.hidden, self.q.hc, self.m.layers);
         ensure!(self.pos + n <= self.opt.ctx, "context full ({} + {n} > {})", self.pos, self.opt.ctx);
+        self.keel_age(n);
         self.timing = Timing::default();
         let pos0 = self.pos;
         if let Some(p) = self.probe.as_mut() {
@@ -1048,6 +1098,11 @@ impl Qwen4Engine {
         }
         let toks = self.toks[..p].to_vec();
         self.snaps.retain(|s| s.pos <= p);
+        let from_pos = self.snaps.last().map_or(0, |s| s.pos);
+        if let Some(k) = self.keel.as_mut() {
+            // rows from the snapshot on are recomputed exact: let them be coded again when they age
+            k.truncate(from_pos);
+        }
         let from = match self.snaps.last().cloned() {
             Some(s) => {
                 for (st, sv) in self.st.iter_mut().zip(&s.lin) {
@@ -1093,6 +1148,68 @@ impl crate::backend::Backend for Qwen4Engine {
     fn reset(&mut self) {
         self.snaps.clear();
         self.fresh_state();
+        if let Some(k) = self.keel.as_mut() {
+            k.reset();
+        }
+    }
+    fn keel(&mut self, cmd: &[&str]) -> Option<String> {
+        if cmd.first() == Some(&"AGE") {
+            // code every row that is out of the hot window now (as the next forward would)
+            let Some(k) = self.keel.as_ref() else { return Some("ERR keel off".into()) };
+            let before = k.rows_coded;
+            let t0 = std::time::Instant::now();
+            self.keel_age(0);
+            let k = self.keel.as_ref().unwrap();
+            return Some(format!("OK age {} rows in {:.2} s | {}", k.rows_coded - before, t0.elapsed().as_secs_f64(), k.stats()));
+        }
+        if cmd.first() == Some(&"SCORE") {
+            // per QSA layer: sd of the attention-logit error over every head and coded row since KEEL MARK (all rows,
+            // whether the sparse selection would pick them or not), for the last token's query; and relative to sd(score)
+            let Some(kl) = self.keel.as_ref() else { return Some("ERR keel off".into()) };
+            let (nh, nkv, hd) = (self.m.heads, self.m.kv_heads, self.m.head_dim);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut parts = Vec::new();
+            for (l, st) in self.st.iter().enumerate() {
+                if let St::Qsa { k, v, .. } = st {
+                    if self.last_q[l].len() != nh * hd {
+                        continue;
+                    }
+                    let rows = Q4RowsRef { k, v, kvd: nkv * hd };
+                    let (se, ss, n) = kl.score_error(l, &self.last_q[l], nh, nkv, hd, scale, &rows);
+                    if n > 0 {
+                        parts.push(format!("{l}:{:.5}:{:.5}", (se / n as f64).sqrt(), (se / ss.max(1e-30)).sqrt()));
+                    }
+                }
+            }
+            return Some(format!("OK score {}", parts.join(" ")));
+        }
+        if cmd.first() == Some(&"CENSUS") {
+            // offset census of the exact keys of every full-attention (QSA) layer over [4, pos): KEEL must be off
+            let Some(path) = cmd.get(1) else { return Some("ERR keel CENSUS path".into()) };
+            if self.keel.as_ref().map_or(false, |k| k.rows_coded > 0) {
+                return Some("ERR keel CENSUS needs exact rows: KEEL OFF and RESET first".into());
+            }
+            let (nkv, hd) = (self.m.kv_heads, self.m.head_dim);
+            let rope = Q4Rope { inv: &self.inv };
+            let mut rows: Vec<(usize, Q4Rows)> = Vec::new();
+            for (l, st) in self.st.iter_mut().enumerate() {
+                if let St::Qsa { k, v, .. } = st {
+                    rows.push((l, Q4Rows { k, v, kvd: nkv * hd }));
+                }
+            }
+            let layers: Vec<(usize, &dyn crate::keel::Rows)> = rows.iter().map(|(l, r)| (*l, r as &dyn crate::keel::Rows)).collect();
+            return Some(crate::keel::census_csv(path, cmd.get(2).copied().unwrap_or("model"), 4, self.pos, nkv, hd, self.inv.len(), layers, &rope));
+        }
+        let (layers, pos, kvd) = (self.m.layers, self.pos, self.m.kv_heads * self.m.head_dim);
+        let st = &mut self.st;
+        Some(crate::keel::command(&mut self.keel, layers, pos, cmd, &mut |rows| {
+            for (l, p, k, v) in rows {
+                if let St::Qsa { k: kc, v: vc, .. } = &mut st[l] {
+                    kc[p * kvd..(p + 1) * kvd].copy_from_slice(&k);
+                    vc[p * kvd..(p + 1) * kvd].copy_from_slice(&v);
+                }
+            }
+        }))
     }
     fn ctx(&self) -> usize {
         self.opt.ctx
@@ -1259,5 +1376,65 @@ impl Qwen4Engine {
         self.toks = tokens.to_vec();
         self.snaps.push(self.snapshot());
         Ok(())
+    }
+}
+
+/// KEEL row access to one QSA layer's K/V (ctx x nkv*hd, slot = position).
+struct Q4Rows<'a> {
+    k: &'a mut Vec<f32>,
+    v: &'a mut Vec<f32>,
+    kvd: usize,
+}
+
+impl crate::keel::Rows for Q4Rows<'_> {
+    fn get(&self, p: usize, k: &mut [f32], v: &mut [f32]) {
+        k.copy_from_slice(&self.k[p * self.kvd..(p + 1) * self.kvd]);
+        v.copy_from_slice(&self.v[p * self.kvd..(p + 1) * self.kvd]);
+    }
+    fn set(&mut self, p: usize, k: &[f32], v: &[f32]) {
+        self.k[p * self.kvd..(p + 1) * self.kvd].copy_from_slice(k);
+        self.v[p * self.kvd..(p + 1) * self.kvd].copy_from_slice(v);
+    }
+}
+
+/// read-only KEEL view of one QSA layer's rows (KEEL SCORE)
+struct Q4RowsRef<'a> {
+    k: &'a [f32],
+    v: &'a [f32],
+    kvd: usize,
+}
+
+impl crate::keel::Rows for Q4RowsRef<'_> {
+    fn get(&self, p: usize, k: &mut [f32], v: &mut [f32]) {
+        k.copy_from_slice(&self.k[p * self.kvd..(p + 1) * self.kvd]);
+        v.copy_from_slice(&self.v[p * self.kvd..(p + 1) * self.kvd]);
+    }
+    fn set(&mut self, _p: usize, _k: &[f32], _v: &[f32]) {
+        unreachable!("read-only rows")
+    }
+}
+
+/// KEEL view of the partial RoPE (`rope` above rotates the first 2 * inv.len() dims).
+struct Q4Rope<'a> {
+    inv: &'a [f32],
+}
+
+impl crate::keel::Rope for Q4Rope<'_> {
+    fn half(&self) -> usize {
+        self.inv.len()
+    }
+    fn apply(&self, p: usize, x: &mut [f32], inverse: bool) {
+        if !inverse {
+            rope(x, p, self.inv);
+            return;
+        }
+        let half = self.inv.len();
+        for i in 0..half {
+            let f = p as f32 * self.inv[i];
+            let (s, c) = f.sin_cos();
+            let (a, b) = (x[i], x[i + half]);
+            x[i] = a * c + b * s;
+            x[i + half] = b * c - a * s;
+        }
     }
 }

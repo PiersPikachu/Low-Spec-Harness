@@ -10,6 +10,7 @@
 use cube_vault::huff4::{Huff4, LMAX};
 use cube_vault::mxf::Mxf;
 use cube_vault::quant::Quant;
+use cube_vault::mlxa::MlxA;
 use cube_vault::rans4::Rans4;
 use cube_vault::Codec;
 use rayon::prelude::*;
@@ -320,12 +321,15 @@ pub enum Mat<'a> {
     Mxf(Mxf<'a>),
     /// size level (QNT1, lossy): grouped integer codes + f16 scales
     Quant(Quant<'a>),
+    /// MLX affine codes + bf16 scales / biases, exactly as released (MLXA)
+    Mlx(MlxA<'a>),
 }
 
 /// A sub-blob as a matrix: QNT1 / MXF4 / MXF2 are told by their magic, anything else is the vault's weight codec.
 pub fn mat_of(codec: Codec, b: &[u8]) -> anyhow::Result<Mat<'_>> {
     Ok(match b.get(0..4) {
         Some(m) if m == cube_vault::quant::MAGIC => Mat::Quant(Quant::parse(b)?),
+        Some(m) if m == cube_vault::mlxa::MAGIC => Mat::Mlx(MlxA::parse(b)?),
         Some(b"MXF4") | Some(b"MXF2") => Mat::Mxf(Mxf::parse(b)?),
         _ => match codec {
             Codec::Huff4 => Mat::Huff(Huff4::parse(b)?),
@@ -350,6 +354,7 @@ impl<'a> Mat<'a> {
             Mat::Rans(r) => r.rows,
             Mat::Mxf(m) => m.rows,
             Mat::Quant(q) => q.rows,
+            Mat::Mlx(m) => m.rows,
         }
     }
     pub fn cols(&self) -> usize {
@@ -358,10 +363,52 @@ impl<'a> Mat<'a> {
             Mat::Rans(r) => r.cols,
             Mat::Mxf(m) => m.cols,
             Mat::Quant(q) => q.cols,
+            Mat::Mlx(m) => m.cols,
         }
     }
 
     /// `Y[t][r] = sum_j W[r][j] * X[t][j]` for `n` vectors (`X` is `n x cols`, `Y` is `n x rows`).
+    /// The whole matrix as f32 rows (bf16 huffman4 / rans4 only: exact)
+    pub fn dense_f32(&self) -> Option<Vec<f32>> {
+        let (rows, cols) = (self.rows(), self.cols());
+        let mut out = vec![0f32; rows * cols];
+        match self {
+            Mat::Huff(h) => {
+                let l3 = build_lut3(h.lut());
+                let es = h.es();
+                let cap = (cols >> 2) + 16;
+                out.par_chunks_mut(cols).enumerate().for_each_init(
+                    || vec![0u8; 4 * cap],
+                    |eb, (r, w)| {
+                        dec4(&l3, es, h.row_offsets(r), cols, eb, cap);
+                        assemble_huff(eb, cap, h.sm_row(r), w);
+                    },
+                );
+            }
+            Mat::Rans(rr) => {
+                let tab = rans_tab(&rr.freq);
+                let cs = rr.chains();
+                let rb = rr.r;
+                out.par_chunks_mut(rb * cols).enumerate().for_each_init(
+                    || vec![0u8; rb * cols],
+                    |e, (b, w)| {
+                        let r0 = b * rb;
+                        let nr = (rows - r0).min(rb);
+                        rans_rows(&tab, cs, rr.block_offsets(b), cols, nr, e);
+                        for i in 0..nr {
+                            let sm = rr.sm_row(r0 + i);
+                            for j in 0..cols {
+                                w[i * cols + j] = bf16_to_f32_parts(e[i * cols + j], sm[j]);
+                            }
+                        }
+                    },
+                );
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
     pub fn mv(&self, x: &[f32], y: &mut [f32], n: usize) {
         let (rows, cols) = (self.rows(), self.cols());
         assert!(x.len() >= n * cols && y.len() >= n * rows);
@@ -423,6 +470,7 @@ impl<'a> Mat<'a> {
                     );
                 }
                 Mat::Mxf(m) => mxf_rows(m, x, out, n),
+                Mat::Mlx(m) => mlx_rows(m, x, out, n),
                 Mat::Quant(q) => {
                     // dequantize the row (value = code * scale, exactly what the vault stores) and take the same
                     // 8-lane dot product as the bf16 paths
@@ -441,6 +489,124 @@ impl<'a> Mat<'a> {
             scatter(&tmp, y, rows, n);
         }
     }
+}
+
+/// MLX affine rows. AVX2 + FMA + BMI2: `pdep` spreads 8 codes of any width into 8 bytes, then per 8 weights
+/// `w = s * q + z` and `acc += w * x` (two FMAs, one horizontal sum per row and vector).
+fn mlx_rows(m: &MlxA, x: &[f32], out: &mut [f32], n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m.gs % 8 == 0 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("bmi2") {
+            out.par_chunks_mut(n).enumerate().with_min_len(16).for_each_init(
+                || vec![0f32; 8 * n],
+                |acc, (r, o)| unsafe { mlx_row_avx2(m, r, x, n, acc, o) },
+            );
+            return;
+        }
+    }
+    mlx_rows_scalar(m, x, out, n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,bmi2")]
+unsafe fn mlx_row_avx2(m: &MlxA, r: usize, x: &[f32], n: usize, acc: &mut [f32], o: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (c, sc, bi) = (m.row_codes(r), m.row_scales(r), m.row_biases(r));
+    let (cols, gs, bits) = (m.cols, m.gs, m.bits as usize);
+    let mask: u64 = 0x0101_0101_0101_0101u64 * ((1u64 << bits) - 1);
+    let clen = c.len();
+    let cp = c.as_ptr();
+    // 8 codes = `bits` bytes at byte offset k*bits; an 8-byte unaligned load unless that would run past the row
+    let load = |k: usize| -> u64 {
+        let off = k * bits;
+        if off + 8 <= clen {
+            std::ptr::read_unaligned(cp.add(off) as *const u64)
+        } else {
+            let mut t = [0u8; 8];
+            t[..clen - off].copy_from_slice(&c[off..]);
+            u64::from_le_bytes(t)
+        }
+    };
+    let spread = |raw: u64| -> __m256 {
+        let b = if bits == 8 { raw } else { _pdep_u64(raw, mask) };
+        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(b as i64)))
+    };
+    if n == 1 {
+        let mut a = _mm256_setzero_ps();
+        let xp = x.as_ptr();
+        for g in 0..cols / gs {
+            let (s, z) = (_mm256_set1_ps(cube_vault::mlxa::bf16(sc, g)), _mm256_set1_ps(cube_vault::mlxa::bf16(bi, g)));
+            let k0 = g * gs / 8;
+            for k in k0..k0 + gs / 8 {
+                let w = _mm256_fmadd_ps(spread(load(k)), s, z);
+                a = _mm256_fmadd_ps(w, _mm256_loadu_ps(xp.add(8 * k)), a);
+            }
+        }
+        let h = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+        let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        o[0] = _mm_cvtss_f32(_mm_add_ss(h, _mm_shuffle_ps(h, h, 1)));
+        return;
+    }
+    for v in acc.iter_mut() {
+        *v = 0.0;
+    }
+    for g in 0..cols / gs {
+        let (s, z) = (_mm256_set1_ps(cube_vault::mlxa::bf16(sc, g)), _mm256_set1_ps(cube_vault::mlxa::bf16(bi, g)));
+        let k0 = g * gs / 8;
+        for k in k0..k0 + gs / 8 {
+            let w = _mm256_fmadd_ps(spread(load(k)), s, z);
+            for t in 0..n {
+                let ap = acc.as_mut_ptr().add(8 * t);
+                _mm256_storeu_ps(ap, _mm256_fmadd_ps(w, _mm256_loadu_ps(x.as_ptr().add(t * cols + 8 * k)), _mm256_loadu_ps(ap)));
+            }
+        }
+    }
+    for t in 0..n {
+        o[t] = acc[8 * t..8 * t + 8].iter().sum();
+    }
+}
+
+/// MLX affine rows, portable: per group g, `scale * sum(q * x) + bias * sum(x)`; sum(x) per group once per call.
+fn mlx_rows_scalar(m: &MlxA, x: &[f32], out: &mut [f32], n: usize) {
+    let (cols, gs, ng, bits) = (m.cols, m.gs, m.ng, m.bits);
+    let mut xs = vec![0f32; n * ng];
+    for t in 0..n {
+        for g in 0..ng {
+            let xb = &x[t * cols + g * gs..t * cols + (g + 1) * gs];
+            let mut l = [0f32; 8];
+            for k in (0..gs).step_by(8) {
+                for j in 0..8 {
+                    l[j] += xb[k + j];
+                }
+            }
+            xs[t * ng + g] = ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]));
+        }
+    }
+    out.par_chunks_mut(n).enumerate().with_min_len(16).for_each_init(
+        || vec![0f32; gs],
+        |q, (r, o)| {
+            let (c, sc, bi) = (m.row_codes(r), m.row_scales(r), m.row_biases(r));
+            for v in o.iter_mut() {
+                *v = 0.0;
+            }
+            let gb = gs * bits as usize / 8;
+            for g in 0..ng {
+                cube_vault::mlxa::unpack_group(bits, &c[g * gb..(g + 1) * gb], q);
+                let (s, z) = (cube_vault::mlxa::bf16(sc, g), cube_vault::mlxa::bf16(bi, g));
+                for t in 0..n {
+                    let xb = &x[t * cols + g * gs..t * cols + (g + 1) * gs];
+                    let mut l = [0f32; 8];
+                    for k in (0..gs).step_by(8) {
+                        for j in 0..8 {
+                            l[j] = q[k + j].mul_add(xb[k + j], l[j]);
+                        }
+                    }
+                    let d = ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]));
+                    o[t] += s.mul_add(d, z * xs[t * ng + g]);
+                }
+            }
+        },
+    );
 }
 
 /// 2 x FP4 value (exact integers 0, +-1, +-2, +-3, +-4, +-6, +-8, +-12); the scale carries the factor 0.5.

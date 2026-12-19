@@ -424,6 +424,19 @@ pub struct ExpertCache {
     pub hot_hits: u64,
     /// reads from the NVMe expert file whose bytes did not match the vault's hash (read from the vault instead)
     pub hot_bad: u64,
+    /// the vault reader `warm` uses: unbuffered where the engine reads its pinned streams that way (one pass over most
+    /// of the experts would only fill the OS file cache with a second copy)
+    warm_io: Option<Io>,
+    /// RAM's share of the last warm-up, still arriving (or finished: its report)
+    bg: Option<BgFill>,
+}
+
+impl Drop for ExpertCache {
+    fn drop(&mut self) {
+        if let Some(b) = &self.bg {
+            b.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// The misses of one `start_many` call, being read on a background thread.
@@ -492,6 +505,123 @@ fn read_items(io: &Io, items: &[(usize, StreamEntry)], threads: usize) -> Result
     Ok((out, t0.elapsed().as_secs_f64() * 1e3, merged))
 }
 
+/// Read `items` (rank order) on `threads` detached workers into a channel for `ExpertCache::take_bg`.
+fn spawn_bg_fill(io: Io, items: Vec<(usize, StreamEntry)>, threads: usize) -> BgFill {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let left: std::collections::HashSet<usize> = items.iter().map(|x| x.0).collect();
+    let total = items.len();
+    // bounded: a few reads ahead of what decoding has taken (each is one expert in RAM until taken)
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, AlignedBuf)>(4 * threads.max(1));
+    let items = Arc::new(items);
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..threads.max(1).min(total.max(1)) {
+        let (tx, io, items, next, stop) = (tx.clone(), io.clone(), items.clone(), next.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("warm-ram".into()).spawn(move || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= items.len() || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let (k, e) = items[i];
+            let Ok(b) = io.read(&e, 1) else { break };
+            if tx.send((k, b)).is_err() {
+                break;
+            }
+        });
+    }
+    BgFill { rx, stop, left, total, kept: 0, dropped: 0, bytes: 0, t0: Instant::now(), done_ms: None }
+}
+
+/// How `ExpertCache::warm` reads and uploads: env CUBE_WARM="threads=N,pool=0|1,upthread=0|1,bg=0|1" (for A/B runs;
+/// default 16 reading threads, reused buffers for the VRAM-bound reads, uploads on their own thread, RAM's share in the
+/// background).
+#[derive(Clone, Copy, Debug)]
+pub struct WarmCfg {
+    pub threads: usize,
+    pub pool: bool,
+    pub upthread: bool,
+    /// RAM's share is read in the background while decoding starts (rank order, the most used first); 0: before
+    pub bg: bool,
+}
+impl WarmCfg {
+    pub fn from_env() -> WarmCfg {
+        let mut c = WarmCfg { threads: 16, pool: true, upthread: true, bg: true };
+        if let Ok(v) = std::env::var("CUBE_WARM") {
+            for kv in v.split(',') {
+                let (k, x) = kv.split_once('=').unwrap_or((kv, ""));
+                match k.trim() {
+                    "threads" => c.threads = x.trim().parse::<usize>().unwrap_or(16).clamp(1, 64),
+                    "pool" => c.pool = x.trim() != "0",
+                    "upthread" => c.upthread = x.trim() != "0",
+                    "bg" => c.bg = x.trim() != "0",
+                    _ => {}
+                }
+            }
+        }
+        c
+    }
+}
+
+/// RAM's share of a warm-up, read in the background (rank order) while decoding runs: `start_many` takes what has
+/// arrived before each call.
+struct BgFill {
+    rx: std::sync::mpsc::Receiver<(usize, AlignedBuf)>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    /// keys still to arrive
+    left: std::collections::HashSet<usize>,
+    total: usize,
+    kept: usize,
+    dropped: usize,
+    bytes: u64,
+    t0: Instant,
+    /// when the last one arrived (ms after t0)
+    done_ms: Option<f64>,
+}
+
+/// What one `ExpertCache::warm` did and where its time went. Thread times are summed over the reading threads.
+#[derive(Clone, Debug, Default)]
+pub struct WarmStats {
+    /// experts into the device tier / RAM, bytes read
+    pub nd: usize,
+    pub nr: usize,
+    pub bytes: u64,
+    /// wall time
+    pub ms: f64,
+    pub direct: bool,
+    pub threads: usize,
+    pub pool: bool,
+    pub upthread: bool,
+    /// reading threads: in reads, allocating fresh buffers, blocked (pool buffer or full queue)
+    pub read_ms: f64,
+    pub alloc_ms: f64,
+    pub block_ms: f64,
+    /// device inserts (uploads)
+    pub up_ms: f64,
+    /// RAM experts left to the background fill
+    pub queued: usize,
+}
+
+impl WarmStats {
+    pub fn text(&self) -> String {
+        format!(
+            "experts warmed: {} into VRAM, {} into RAM{} ({:.1} GB {}, {:.1} GB/s) in {:.1} s [{} threads{}{}: thread time read {:.1} s, alloc {:.1} s, blocked {:.1} s; uploads {:.1} s]",
+            self.nd,
+            self.nr,
+            if self.queued > 0 { format!(", {} for RAM in the background", self.queued) } else { String::new() },
+            self.bytes as f64 / 1e9,
+            if self.direct { "unbuffered" } else { "buffered" },
+            self.bytes as f64 / 1e6 / self.ms.max(1e-3),
+            self.ms / 1e3,
+            self.threads,
+            if self.pool { ", reused VRAM buffers" } else { "" },
+            if self.upthread { ", upload thread" } else { "" },
+            self.read_ms / 1e3,
+            self.alloc_ms / 1e3,
+            self.block_ms / 1e3,
+            self.up_ms / 1e3
+        )
+    }
+}
+
 impl ExpertCache {
     pub fn new(v: &Vault, mo: &Moe, layers: usize, budget: f64, io: Io) -> ExpertCache {
         let nx = mo.n_experts_total(layers);
@@ -532,7 +662,15 @@ impl ExpertCache {
             hot: None,
             hot_hits: 0,
             hot_bad: 0,
+            warm_io: None,
+            bg: None,
         }
+    }
+
+    /// the reader `warm` uses (e.g. the engine's unbuffered vault reader)
+    pub fn with_warm_io(mut self, io: Io) -> Self {
+        self.warm_io = Some(io);
+        self
     }
 
     /// Read the experts the NVMe expert file holds from it from now on (same bytes, checked when it was opened).
@@ -634,6 +772,337 @@ impl ExpertCache {
         Ok(true)
     }
 
+    /// the decayed use frequency of every expert (by key): what RAM and the device tier keep
+    pub fn freq(&self) -> &[f32] {
+        &self.freq
+    }
+
+    /// Fill the device tier, then RAM, with the experts ranked by `score` (by key, highest first; ties: lowest key),
+    /// and take `score` as the use frequencies. For a cache whose prompt was not read through it (a ledger restore, a
+    /// GPU rebuild): otherwise the first decoded tokens fill RAM with whatever they meet and the device tier only gets
+    /// what RAM evicts later. The most used go to the device tier, where they are computed on the GPU (faster than the
+    /// CPU computes a RAM expert); RAM takes the next ones until its budget is full and drops the ones that rank lower
+    /// or sit in the device tier (RAM is looked up first). Both sets are read in one pass in file order (unbuffered
+    /// where the engine has such a reader), on worker threads that run ahead of the uploads. Returns (into the device,
+    /// into RAM, bytes read, ms, whether the reads were unbuffered).
+    pub fn warm(&mut self, score: &[f32]) -> Result<WarmStats> {
+        let t0 = Instant::now();
+        let n = self.entries.len();
+        anyhow::ensure!(score.len() == n, "warm: {} scores for {n} experts", score.len());
+        self.freq.copy_from_slice(score);
+        let mut order: Vec<usize> = (0..n).filter(|&k| score[k] > 0.0).collect();
+        order.sort_by(|&a, &b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        // the device tier: the top of the ranking, as many as it has slots (those it holds already stay)
+        let cap = self.dev.as_ref().map_or(0, |d| d.capacity());
+        let dev_set: std::collections::HashSet<usize> = order.iter().copied().take(cap).collect();
+        // RAM: the next ones until the budget is full
+        let mut fill = 0u64;
+        let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for &k in &order {
+            if dev_set.contains(&k) {
+                continue;
+            }
+            let sz = self.entries[k].padded;
+            if fill + sz > self.budget {
+                break;
+            }
+            fill += sz;
+            keep.insert(k);
+        }
+        let lower: Vec<usize> = self.map.keys().copied().filter(|k| !keep.contains(k)).collect();
+        for k in lower {
+            if let Some((b, _)) = self.map.remove(&k) {
+                self.used -= b.len() as u64;
+            }
+        }
+        // one pass over both sets in file order: (key, entry, for the device tier)
+        let mut items: Vec<(usize, StreamEntry, bool)> = Vec::new();
+        for &k in &order {
+            if dev_set.contains(&k) {
+                if !self.dev.as_ref().map_or(false, |d| d.contains(k)) {
+                    items.push((k, self.entries[k], true));
+                }
+            } else if keep.contains(&k) && !self.map.contains_key(&k) {
+                items.push((k, self.entries[k], false));
+            }
+        }
+        items.sort_by_key(|x| x.1.off);
+        let cfg = WarmCfg::from_env();
+        // a background fill of an earlier warm-up stops here
+        if let Some(b) = self.bg.take() {
+            b.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // RAM's share in the background (rank order: the most used arrive first); only the device tier's share now
+        let bg_items: Vec<(usize, StreamEntry)> = if cfg.bg {
+            let rank: HashMap<usize, usize> = order.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+            let mut v: Vec<(usize, StreamEntry)> = items.iter().filter(|x| !x.2).map(|x| (x.0, x.1)).collect();
+            v.sort_by_key(|x| rank[&x.0]);
+            items.retain(|x| x.2);
+            v
+        } else {
+            Vec::new()
+        };
+        let io = self.warm_io.clone().unwrap_or_else(|| self.io.clone());
+        // unbuffered only where every read can be (Io::read_into falls back to buffered for an unaligned stream)
+        let direct = io.is_direct() && items.iter().all(|x| x.1.off % ALIGN as u64 == 0 && x.1.padded as usize % ALIGN == 0);
+        let workers = cfg.threads.min(items.len().max(1));
+        let stamp = self.tick;
+        let maxsz = items.iter().map(|x| x.1.padded as usize).max().unwrap_or(0);
+        let mut st = WarmStats { direct, threads: workers, pool: cfg.pool, upthread: cfg.upthread, ..Default::default() };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // thread time in ns: reading, allocating fresh buffers, blocked (waiting for a pool buffer or a full queue), uploading
+        let (t_read, t_alloc, t_block) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+        let ns = |t: Instant| t.elapsed().as_nanos() as u64;
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let ExpertCache { dev, freq, map, used, budget, .. } = self;
+        let budget = *budget;
+        let freq: &Vec<f32> = freq;
+        enum ToMain {
+            /// a read for RAM (items index, its own buffer)
+            Ram(usize, AlignedBuf),
+            /// a read for the device tier (uploaded here when there is no upload thread)
+            Dev(usize, AlignedBuf),
+            /// refused by the device tier: RAM keeps it if there is room
+            Back(usize, AlignedBuf),
+        }
+        // reused buffers for the reads that only pass through on their way to VRAM (allocated once, faulted in once)
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<AlignedBuf>();
+        if cfg.pool {
+            for _ in 0..2 * workers {
+                let _ = free_tx.send(AlignedBuf::zeroed(maxsz));
+            }
+        }
+        let free_rx = std::sync::Mutex::new(free_rx);
+        // the device tier goes to the upload thread, or stays with the main loop
+        let (mut dev_up, mut dev_main) = if cfg.upthread { (Some(dev), None) } else { (None, Some(dev)) };
+        std::thread::scope(|sc| {
+            let (main_tx, main_rx) = std::sync::mpsc::sync_channel::<ToMain>(2 * workers);
+            let (dev_tx, dev_rx) = std::sync::mpsc::sync_channel::<(usize, AlignedBuf)>(2 * workers);
+            let (items, io, next, stop, t_read, t_alloc, t_block, first_err, free_rx) = (&items, &io, &next, &stop, &t_read, &t_alloc, &t_block, &first_err, &free_rx);
+            for _ in 0..workers {
+                let (main_tx, dev_tx) = (main_tx.clone(), dev_tx.clone());
+                let upthread = cfg.upthread;
+                let pool = cfg.pool;
+                sc.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= items.len() || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let (_, e, to_dev) = items[i];
+                        let mut buf = if to_dev && pool {
+                            let t = Instant::now();
+                            let got = free_rx.lock().ok().and_then(|r| r.recv().ok());
+                            t_block.fetch_add(ns(t), std::sync::atomic::Ordering::Relaxed);
+                            match got {
+                                Some(b) => b,
+                                None => break,
+                            }
+                        } else {
+                            let t = Instant::now();
+                            let mut b = AlignedBuf::new();
+                            b.resize(e.padded as usize);
+                            t_alloc.fetch_add(ns(t), std::sync::atomic::Ordering::Relaxed);
+                            b
+                        };
+                        let t = Instant::now();
+                        if let Err(err) = io.read_into(&e, 1, &mut buf) {
+                            first_err.lock().unwrap().get_or_insert(err);
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        t_read.fetch_add(ns(t), std::sync::atomic::Ordering::Relaxed);
+                        let t = Instant::now();
+                        let sent = if !to_dev {
+                            main_tx.send(ToMain::Ram(i, buf)).is_ok()
+                        } else if upthread {
+                            dev_tx.send((i, buf)).is_ok()
+                        } else {
+                            main_tx.send(ToMain::Dev(i, buf)).is_ok()
+                        };
+                        t_block.fetch_add(ns(t), std::sync::atomic::Ordering::Relaxed);
+                        if !sent {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(dev_tx);
+            // the upload thread: the device tier's inserts, apart from the reads and RAM's inserts
+            let up = cfg.upthread.then(|| {
+                let (main_tx, free_tx) = (main_tx.clone(), free_tx.clone());
+                let pool = cfg.pool;
+                let dev = dev_up.take().expect("device tier for the upload thread");
+                sc.spawn(move || -> (usize, u64, u64) {
+                    let (mut nd, mut bytes, mut t_up) = (0usize, 0u64, 0u64);
+                    for (i, b) in dev_rx.iter() {
+                        let k = items[i].0;
+                        bytes += b.len() as u64;
+                        let t = Instant::now();
+                        let took = match dev.as_mut().map(|d| d.insert_scored(k, &b, &|x| freq[x])) {
+                            Some(Ok(t)) => t,
+                            Some(Err(err)) => {
+                                first_err.lock().unwrap().get_or_insert(err);
+                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                            None => false,
+                        };
+                        t_up += ns(t);
+                        if took {
+                            nd += 1;
+                            if pool {
+                                let _ = free_tx.send(b);
+                            }
+                        } else if pool {
+                            // RAM keeps its own copy; the pool buffer goes back
+                            let mut own = AlignedBuf::new();
+                            own.resize(b.len());
+                            own.copy_from_slice(&b);
+                            let _ = free_tx.send(b);
+                            let _ = main_tx.send(ToMain::Back(i, own));
+                        } else {
+                            let _ = main_tx.send(ToMain::Back(i, b));
+                        }
+                    }
+                    (nd, bytes, t_up)
+                })
+            });
+            drop(main_tx);
+            // RAM's inserts (and the uploads when there is no upload thread)
+            {
+                let free_tx = free_tx;
+                let keep_ram = |i: usize, b: AlignedBuf, map: &mut HashMap<usize, (Blob, u64)>, used: &mut u64| {
+                    if *used + b.len() as u64 > budget {
+                        return false;
+                    }
+                    *used += b.len() as u64;
+                    map.insert(items[i].0, (Arc::new(b), stamp));
+                    true
+                };
+                for m in main_rx.iter() {
+                    match m {
+                        ToMain::Ram(i, b) => {
+                            st.bytes += b.len() as u64;
+                            st.nr += keep_ram(i, b, map, used) as usize;
+                        }
+                        ToMain::Back(i, b) => {
+                            st.nr += keep_ram(i, b, map, used) as usize;
+                        }
+                        ToMain::Dev(i, b) => {
+                            st.bytes += b.len() as u64;
+                            let t = Instant::now();
+                            let took = match dev_main.as_mut().and_then(|d| d.as_mut()).map(|d| d.insert_scored(items[i].0, &b, &|x| freq[x])) {
+                                Some(Ok(t)) => t,
+                                Some(Err(err)) => {
+                                    first_err.lock().unwrap().get_or_insert(err);
+                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                                None => false,
+                            };
+                            st.up_ms += t.elapsed().as_secs_f64() * 1e3;
+                            if took {
+                                st.nd += 1;
+                                if cfg.pool {
+                                    let _ = free_tx.send(b);
+                                }
+                            } else if cfg.pool {
+                                let mut own = AlignedBuf::new();
+                                own.resize(b.len());
+                                own.copy_from_slice(&b);
+                                let _ = free_tx.send(b);
+                                st.nr += keep_ram(i, own, map, used) as usize;
+                            } else {
+                                st.nr += keep_ram(i, b, map, used) as usize;
+                            }
+                        }
+                    }
+                }
+                // free_tx dropped here: a worker waiting for a pool buffer wakes up
+            }
+            if let Some(h) = up {
+                if let Ok((nd, bytes, t_up)) = h.join() {
+                    st.nd += nd;
+                    st.bytes += bytes;
+                    st.up_ms += t_up as f64 / 1e6;
+                }
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        if !bg_items.is_empty() {
+            st.queued = bg_items.len();
+            self.bg = Some(spawn_bg_fill(io, bg_items, cfg.threads));
+        }
+        st.ms = t0.elapsed().as_secs_f64() * 1e3;
+        st.read_ms = t_read.into_inner() as f64 / 1e6;
+        st.alloc_ms = t_alloc.into_inner() as f64 / 1e6;
+        st.block_ms = t_block.into_inner() as f64 / 1e6;
+        self.read_ms += st.ms;
+        Ok(st)
+    }
+
+    /// Keep what the background fill has read so far (all of it, waiting, when `wait`): into RAM where it still fits
+    /// (evicting less used experts, as a read would), dropped when held already or ranked below everything in RAM.
+    fn take_bg(&mut self, wait: bool) {
+        let Some(mut b) = self.bg.take() else { return };
+        if b.done_ms.is_some() {
+            self.bg = Some(b);
+            return;
+        }
+        let mut got: Vec<(usize, AlignedBuf)> = Vec::new();
+        if wait {
+            got.extend(b.rx.iter());
+        } else {
+            got.extend(b.rx.try_iter());
+        }
+        let stamp = self.tick;
+        for (k, buf) in got {
+            b.left.remove(&k);
+            b.bytes += buf.len() as u64;
+            let held = self.map.contains_key(&k) || self.dev.as_ref().map_or(false, |d| d.contains(k));
+            if held || !self.make_room(k, buf.len() as u64, stamp + 1).unwrap_or(false) {
+                b.dropped += 1;
+                continue;
+            }
+            self.used += buf.len() as u64;
+            self.map.insert(k, (Arc::new(buf), stamp));
+            b.kept += 1;
+        }
+        // finished: every key arrived, or the reader stopped (its channel closed)
+        let closed = matches!(b.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        if b.left.is_empty() || closed {
+            b.done_ms = Some(b.t0.elapsed().as_secs_f64() * 1e3);
+        }
+        self.bg = Some(b);
+    }
+
+    /// Wait for the background fill to finish and keep what it read (tests, checks).
+    pub fn warm_wait(&mut self) {
+        self.take_bg(true);
+    }
+
+    /// The background fill: "RAM fill: kept/total ... in X s" (None: no fill since the last warm-up).
+    pub fn warm_status(&self) -> Option<String> {
+        let b = self.bg.as_ref()?;
+        Some(match b.done_ms {
+            Some(ms) => format!("background RAM fill: {} of {} experts kept ({} dropped, {:.1} GB) in {:.1} s", b.kept, b.total, b.dropped, b.bytes as f64 / 1e9, ms / 1e3),
+            None => format!("background RAM fill: {} of {} experts so far", b.kept, b.total),
+        })
+    }
+
+    /// After `warm`: (device-held experts, RAM experts, held by both, device experts ranked below a RAM expert)
+    pub fn placement(&self) -> (usize, usize, usize, usize) {
+        let dev: Vec<usize> = (0..self.entries.len()).filter(|&k| self.dev.as_ref().map_or(false, |d| d.contains(k))).collect();
+        let both = self.map.keys().filter(|k| dev.contains(k)).count();
+        let top_ram = self.map.keys().map(|&k| self.freq[k]).fold(f32::MIN, f32::max);
+        let below = dev.iter().filter(|&&k| self.freq[k] < top_ram).count();
+        (dev.len(), self.map.len(), both, below)
+    }
+
     /// expert uses (frequency); every `half_every` calls all counts halve, so the cache follows what is used now
     fn count(&mut self, keys: &[usize]) {
         for &k in keys {
@@ -665,6 +1134,7 @@ impl ExpertCache {
     /// read in the background (file order) until `finish_many`; compute the others meanwhile. Experts used by this call
     /// are never evicted by it.
     pub fn start_many(&mut self, l: usize, ids: &[usize]) -> (Vec<Option<Option<Blob>>>, MissRead) {
+        self.take_bg(false);
         self.tick += 1;
         let stamp = self.tick;
         let keys: Vec<usize> = ids.iter().map(|&e| self.key(l, e)).collect();
