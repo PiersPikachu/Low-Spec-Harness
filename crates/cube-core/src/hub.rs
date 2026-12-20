@@ -15,6 +15,27 @@ const K_MOE_MXF: f64 = 0.065; // s per billion active parameters, MXFP4 experts
 const K_MOE_BF16: f64 = 0.136; // s per billion active parameters, huffman bf16 experts (CPU)
 const GPU_GBPS: f64 = 45e9;
 
+/// An NVFP4 / FP8 release the packer keeps as released: ModelOpt (`quant_algo` NVFP4, W4A16_NVFP4, FP8 or
+/// MIXED_PRECISION) or compressed-tensors (`nvfp4-pack-quantized`, `float-quantized`, `mixed-precision`). Some(description).
+/// Block-wise FP8 (`weight_block_size`) is not one: the packer refuses it.
+fn lowbit_release(q: &serde_json::Value) -> Option<String> {
+    let qm = q["quant_method"].as_str().unwrap_or("").to_lowercase();
+    if q["weight_block_size"].is_array() {
+        return None;
+    }
+    match qm.as_str() {
+        "modelopt" => {
+            let algo = q["quant_algo"].as_str().or_else(|| q["quantization"]["quant_algo"].as_str()).unwrap_or("").to_uppercase();
+            ["NVFP4", "W4A16_NVFP4", "FP8", "MIXED_PRECISION"].contains(&algo.as_str()).then(|| format!("ModelOpt {algo}"))
+        }
+        "compressed-tensors" => {
+            let f = q["format"].as_str().unwrap_or("").to_lowercase();
+            ["nvfp4-pack-quantized", "float-quantized", "mixed-precision"].contains(&f.as_str()).then(|| format!("compressed-tensors {f}"))
+        }
+        _ => None,
+    }
+}
+
 fn bytes_of(dt: &str) -> f64 {
     match dt {
         "BF16" | "F16" => 2.0,
@@ -205,16 +226,23 @@ pub fn assess(repo: &str, hw: &Hw) -> Assessment {
     let params: Vec<(String, f64)> = st["parameters"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(0.0))).collect()).unwrap_or_default();
     let total = st["total"].as_f64().unwrap_or_else(|| params.iter().map(|x| x.1).sum());
     let qm = q["quant_method"].as_str().unwrap_or("").to_lowercase();
-    if !qm.is_empty() && !(qm == "mxfp4" && kind == "gptoss") {
-        step(&mut r, "Weights format", format!("pre-quantized ({qm}): the packer needs bf16/fp16 (or gpt-oss MXFP4) weights - look for the original repo"), "bad");
+    let lowbit = lowbit_release(&q);
+    if !qm.is_empty() && !(qm == "mxfp4" && kind == "gptoss") && lowbit.is_none() {
+        step(&mut r, "Weights format", format!("pre-quantized ({qm}): the packer needs bf16/fp16, NVFP4 / FP8 (ModelOpt, compressed-tensors) or gpt-oss MXFP4 weights - look for the original repo"), "bad");
         r.verdict = "not compatible".into();
         return r;
     }
-    // Hugging Face counts gpt-oss MXFP4 tensors (U8) in weights, not bytes: 4.25 bits each on disk
-    let raw: f64 = params.iter().map(|(k, n)| n * if k == "U8" && kind == "gptoss" { 4.25 / 8.0 } else { bytes_of(k) }).sum();
+    // Hugging Face counts gpt-oss MXFP4 tensors (U8) in weights, not bytes: 4.25 bits each on disk; NVFP4 codes are
+    // U8 byte arrays (two weights each) and FP8 weights / scales one byte each
+    let raw: f64 = params.iter().map(|(k, n)| n * if k == "U8" && kind == "gptoss" && lowbit.is_none() { 4.25 / 8.0 } else { bytes_of(k) }).sum();
     step(&mut r, "Weights format", params.iter().map(|(k, n)| format!("{k} {:.2}B", n / 1e9)).collect::<Vec<_>>().join(", ") + &format!(" = {:.1} GB to download", raw / 1e9), "ok");
     let pget = |k: &str| params.iter().find(|x| x.0 == k).map_or(0.0, |x| x.1);
-    let vault = if kind == "gptoss" {
+    let vault = if let Some(what) = &lowbit {
+        let lb = pget("U8") + pget("F8_E4M3");
+        let v = (pget("BF16") + pget("F16")) * 2.0 * 0.67 + lb + pget("F32") * 4.0;
+        step(&mut r, "Compression", format!("{what}: low-bit matrices kept as released (codes and scales byte for byte, verify-source checks them), bf16 parts huffman4 (lossless, ~67%) -> vault ~{:.1} GB", v / 1e9), "ok");
+        v
+    } else if kind == "gptoss" {
         let v = pget("BF16") * 2.0 * 0.67 + pget("U8") * 4.25 / 8.0 * 0.965;
         step(&mut r, "Compression", format!("bf16 parts huffman4 (lossless, ~67%), MXFP4 experts MXF2 (exact to the release, ~96.5%) -> vault ~{:.1} GB", v / 1e9), "ok");
         v

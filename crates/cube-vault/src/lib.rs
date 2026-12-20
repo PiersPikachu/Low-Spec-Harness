@@ -12,6 +12,8 @@ pub mod huff4;
 pub mod legacy;
 pub mod meta;
 pub mod mlxa;
+pub mod nvf4;
+pub mod fp8;
 pub mod mxf;
 pub mod quant;
 pub mod rans4;

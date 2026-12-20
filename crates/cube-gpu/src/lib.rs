@@ -68,11 +68,12 @@ struct Kernels {
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
-const NAMES: [&str; 53] = [
+const NAMES: [&str; 66] = [
     "mvb_huff1", "mvb_huff4", "mvb_huff16", "embed_huff", "mvb_rans1", "mvb_rans4", "mvb_rans16", "embed_rans", "rms", "rope", "attn", "silu_mul", "mxf4", "act_gptoss", "add_bias", "patch_dot", "patch_axpy", "attn_list", "unpack_huff", "mvb_dense32", "mvb_tile", "tile64r32", "tile64r64", "tile32r64", "tile16r64",
     "kv_keel64_v2", "kv_keel64_v4", "kv_f16_64", "kv_reduce64", "kv_prefill64", "kv_keelp64_v2", "kv_keelp64_v4",
     "hgemm", "fa_prefill", "rms_h", "qkv_rope", "router_topk", "moe_count", "moe_place", "mx_dequant", "unpack_huff_n", "unpack_rans_n", "fa_prefill_x", "act_split",
     "hgemm_mx", "hgemv", "hgemv_mx", "fa_part", "fa_merge_k", "head16", "kv_keelb64_v2", "kv_keelb64_v4", "cp_i32",
+    "mvb_nvf1", "mvb_nvf4", "mvb_nvf16", "mvb_f8_1", "mvb_f8_4", "mvb_f8_16", "embed_nvf", "embed_f8", "unpack_nvf_n", "unpack_f8_n", "nvf_mv", "hgemm_nv", "hgemv_nv",
 ];
 
 /// tokens per product at which the matrix offload decodes a huffman4 matrix once into bf16 and multiplies all tokens
@@ -135,9 +136,14 @@ struct DMat {
     tab: u64,
     rows: i32,
     cols: i32,
-    /// rans4 rows per chain block (0 = huffman4)
+    /// rans4 rows per chain block (0 = huffman4); R_NVF / R_F8: an NVF4 / F8E4 blob kept as released (`es` = its address)
     r: i32,
 }
+
+/// `DMat::r` of an NVFP4 matrix (NVF4 blob: codes, FP8 block scales and the per-tensor scale, read in place)
+const R_NVF: i32 = -1;
+/// `DMat::r` of an FP8 matrix (F8E4 blob)
+const R_F8: i32 = -2;
 
 /// Owner of every device allocation of one model.
 struct Mem {
@@ -179,6 +185,18 @@ const TAB_MAX: u64 = 16384;
 
 /// One compressed matrix (sub-blob `b`, at device address `dev`): its device layout (`tab` left 0) and decode table bytes.
 fn mat_layout(b: &[u8], dev: u64, codec: Codec) -> Result<(DMat, Vec<u8>)> {
+    // as released (NVFP4 / FP8): the kernels read the blob itself; a 4-byte placeholder for the table
+    if cube_vault::nvf4::is_nvf4(b) || cube_vault::fp8::is_f8(b) {
+        let nv = cube_vault::nvf4::is_nvf4(b);
+        let (rows, cols) = if nv {
+            let m = cube_vault::nvf4::Nvf4::parse(b)?;
+            (m.rows, m.cols)
+        } else {
+            let m = cube_vault::fp8::F8::parse(b)?;
+            (m.rows, m.cols)
+        };
+        return Ok((DMat { es: dev, off: 0, sm: 0, tab: 0, rows: rows as i32, cols: cols as i32, r: if nv { R_NVF } else { R_F8 } }, vec![0u8; 4]));
+    }
     let rows = u32_at(b, 0) as usize;
     let cols = u32_at(b, 4) as usize;
     Ok(match codec {
@@ -317,7 +335,11 @@ fn launch_k(k: &Kernels, name: &str, grid: u32, block: u32, a: Vec<Box<dyn std::
 /// Y (n x rows) (+)= X (n x cols) W^T + bias, n <= NBMAX
 fn mvb_k(k: &Kernels, w: &DMat, x: u64, y: u64, bias: u64, acc: bool, n: usize) -> Result<()> {
     let nb = if n == 1 { 1 } else if n <= 4 { 4 } else { 16 };
-    if w.r > 0 {
+    if w.r == R_NVF {
+        launch_k(k, &format!("mvb_nvf{nb}"), (w.rows as u32).div_ceil(16), 64, args![w.es, w.rows, w.cols, x, y, bias, i32::from(acc), n as i32])
+    } else if w.r == R_F8 {
+        launch_k(k, &format!("mvb_f8_{nb}"), (w.rows as u32).div_ceil(16), 64, args![w.es, w.rows, w.cols, x, y, bias, i32::from(acc), n as i32])
+    } else if w.r > 0 {
         let chains = 4 * ((w.rows + w.r - 1) / w.r) as u32;
         launch_k(k, &format!("mvb_rans{nb}"), chains.div_ceil(128), 128, args![w.es, w.off, w.sm, w.tab, w.rows, w.cols, w.r, x, y, bias, i32::from(acc), n as i32])
     } else {
@@ -325,6 +347,29 @@ fn mvb_k(k: &Kernels, w: &DMat, x: u64, y: u64, bias: u64, acc: bool, n: usize) 
     }
 }
 
+
+/// The kernel that decodes matrix `d` into `dst` (natural layout, fp16 - inexact values counted in `bad` - or fp32 when
+/// `f32o`): (name, grid, block, arguments). NVF4 / F8E4 fold their per-tensor / row scale into every weight.
+pub(crate) fn unpack_launch(d: &DMat, dst: u64, f32o: i32, bad: u64) -> (&'static str, (u32, u32), u32, Vec<Box<dyn std::any::Any>>) {
+    let n = d.rows as u64 * d.cols as u64;
+    match d.r {
+        R_NVF => ("unpack_nvf_n", ((n / 16).div_ceil(256) as u32, 1), 256, args![d.es, d.rows, d.cols, dst, f32o, bad]),
+        R_F8 => ("unpack_f8_n", (n.div_ceil(256) as u32, 1), 256, args![d.es, d.rows, d.cols, dst, f32o, bad]),
+        r if r > 0 => {
+            let chains = 4 * ((d.rows + d.r - 1) / d.r) as u32;
+            ("unpack_rans_n", (chains.div_ceil(128), 1), 128, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, d.r, dst, f32o, bad])
+        }
+        _ => ("unpack_huff_n", ((d.rows as u32).div_ceil(16), 1), 64, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, dst, f32o, bad]),
+    }
+}
+
+/// Whether expert sub-blobs `g` (gate_up) and `d` (down) are gpt-oss expert matrices the GPU kernels take: MXFP4 / MXF2
+/// (as released) or NVFP4 (NVF4), both the same kind. Returns true for NVFP4.
+pub(crate) fn gptoss_expert_kind(g: &[u8], d: &[u8]) -> Result<bool> {
+    let nv = cube_vault::nvf4::is_nvf4(g);
+    ensure!((nv && cube_vault::nvf4::is_nvf4(d)) || (g.starts_with(b"MXF") && d.starts_with(b"MXF")), "not a gpt-oss MXFP4 / NVFP4 expert stream");
+    Ok(nv)
+}
 
 impl GpuDense {
     /// `layers`: None = the whole model (embedding, all layers, lm_head); Some(n) = only layers [0, n).
@@ -530,7 +575,11 @@ impl Backend for GpuDense {
                 let out = self.h + (t * hid * 4) as u64;
                 let x = tok[i + t] as i32;
                 ensure!((x as usize) < emb.rows as usize, "token id {x} out of range");
-                if emb.r > 0 {
+                if emb.r == R_NVF {
+                    self.launch("embed_nvf", 1, 128, args![emb.es, emb.cols, x, out])?;
+                } else if emb.r == R_F8 {
+                    self.launch("embed_f8", 1, 128, args![emb.es, emb.cols, x, out])?;
+                } else if emb.r > 0 {
                     self.launch("embed_rans", 1, 4, args![emb.es, emb.off, emb.sm, emb.tab, emb.cols, emb.r, x, out])?;
                 } else {
                     self.launch("embed_huff", 1, 4, args![emb.es, emb.off, emb.sm, emb.tab, emb.cols, x, out])?;
@@ -676,7 +725,8 @@ impl LayerPrefix for GpuDense {
 
 // ---------------------------------------------------------------- gpt-oss experts in VRAM
 
-/// gpt-oss experts held in VRAM (MXF4/MXF2 blobs exactly as in the vault) and computed there; the tier under the RAM cache.
+/// gpt-oss experts held in VRAM (MXF4/MXF2 or NVF4 blobs exactly as in the vault) and computed there; the tier under the
+/// RAM cache.
 pub struct GpuExperts {
     gpu: Arc<Gpu>,
     k: Arc<Kernels>,
@@ -684,6 +734,8 @@ pub struct GpuExperts {
     pool: u64,
     stride: u64,
     slots: Vec<Option<usize>>,
+    /// per slot: the experts are NVFP4 (else MXFP4 / MXF2)
+    nv: Vec<bool>,
     /// per slot: device addresses of gate_up MXF, gate_up bias, down MXF, down bias
     offs: Vec<[u64; 4]>,
     /// key -> (slot, last use)
@@ -713,7 +765,7 @@ impl GpuExperts {
         ensure!(m.arch == Arch::Gptoss, "the VRAM expert tier is for gpt-oss vaults");
         let mo = m.moe.as_ref().context("no MoE metadata")?;
         let go = m.gptoss.as_ref().context("no gpt-oss metadata")?;
-        ensure!(!go.bf16_experts, "the VRAM expert tier runs MXFP4 gpt-oss experts; this vault's experts are bf16");
+        ensure!(!go.bf16_experts, "the VRAM expert tier runs MXFP4 / NVFP4 gpt-oss experts; this vault's experts are bf16");
         let nx = mo.n_experts_total(m.layers);
         let xsz = (0..nx).map(|i| v.stream(mo.expert_stream0 + i).padded).max().unwrap_or(0);
         let stride = (xsz + 255) & !255;
@@ -734,6 +786,7 @@ impl GpuExperts {
             pool,
             stride,
             slots: vec![None; n],
+            nv: vec![false; n],
             offs: vec![[0; 4]; n],
             map: std::collections::HashMap::new(),
             protected: Vec::new(),
@@ -781,7 +834,8 @@ impl cube_engine::store::ExpertDevice for GpuExperts {
             return Ok(false);
         }
         let subs = cube_vault::stream::sub_blobs(blob)?;
-        ensure!(subs.len() == 4 && subs[0].starts_with(b"MXF") && subs[2].starts_with(b"MXF"), "not a gpt-oss expert stream");
+        ensure!(subs.len() == 4, "not a gpt-oss expert stream");
+        let nv = gptoss_expert_kind(subs[0], subs[2])?;
         ensure!(subs[1].starts_with(b"F32 ") && subs[3].starts_with(b"F32 "), "gpt-oss expert without F32 biases");
         let so = |i: usize| cube_vault::stream::sub_offset(blob, i);
         let slot = match self.slots.iter().position(|s| s.is_none()) {
@@ -800,6 +854,7 @@ impl cube_engine::store::ExpertDevice for GpuExperts {
         unsafe { cu::memcpy_htod_sync(self.pool + slot as u64 * self.stride, blob) }.map_err(|e| anyhow!("{e:?}"))?;
         let base = self.pool + slot as u64 * self.stride;
         self.offs[slot] = [base + so(0), base + so(1) + 8, base + so(2), base + so(3) + 8];
+        self.nv[slot] = nv;
         self.slots[slot] = Some(key);
         self.map.insert(key, (slot, self.clock));
         Ok(true)
@@ -808,15 +863,16 @@ impl cube_engine::store::ExpertDevice for GpuExperts {
         let (slot, _) = *self.map.get(&key).context("expert not in VRAM")?;
         self.gpu.ctx.bind_to_thread().map_err(|e| anyhow!("{e:?}"))?;
         let [gu, bgu, dn, bd] = self.offs[slot];
+        let mv = if self.nv[slot] { "nvf_mv" } else { "mxf4" };
         let (hid, inter) = (self.hid, self.inter);
         let mut t = 0;
         while t < m {
             let n = (m - t).min(self.mmax);
             unsafe { cu::memcpy_htod_sync(self.xb, &xs[t * hid..(t + n) * hid]) }.map_err(|e| anyhow!("{e:?}"))?;
             let rows_gu = 2 * inter;
-            self.launch("mxf4", (rows_gu as u32).div_ceil(8), 256, args![gu, rows_gu as i32, hid as i32, self.xb, self.gub, n as i32])?;
+            self.launch(mv, (rows_gu as u32).div_ceil(8), 256, args![gu, rows_gu as i32, hid as i32, self.xb, self.gub, n as i32])?;
             self.launch("act_gptoss", ((n * inter) as u32).div_ceil(256), 256, args![self.gub, bgu, self.ab, n as i32, inter as i32, self.lim, self.al])?;
-            self.launch("mxf4", (hid as u32).div_ceil(8), 256, args![dn, hid as i32, inter as i32, self.ab, self.db, n as i32])?;
+            self.launch(mv, (hid as u32).div_ceil(8), 256, args![dn, hid as i32, inter as i32, self.ab, self.db, n as i32])?;
             self.launch("add_bias", ((n * hid) as u32).div_ceil(256), 256, args![self.db, bd, n as i32, hid as i32])?;
             unsafe { cu::memcpy_dtoh_sync(&mut out[t * hid..(t + n) * hid], self.db) }.map_err(|e| anyhow!("{e:?}"))?;
             t += n;

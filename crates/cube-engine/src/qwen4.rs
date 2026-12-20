@@ -517,6 +517,16 @@ impl Qwen4Engine {
             }
             return Ok(());
         }
+        if blocks.first().map_or(false, |b| cube_vault::fp8::is_f8(b)) {
+            // FP8 table blocks (as released, one scale for the table)
+            let parsed: Vec<cube_vault::fp8::F8> = blocks.iter().map(|b| cube_vault::fp8::F8::parse(b)).collect::<Result<_>>()?;
+            for (i, (&id, w)) in ids.iter().zip(&want).enumerate() {
+                let m = &parsed[uniq.binary_search(w).unwrap()];
+                ensure!(m.cols == p.dim, "n-gram block of {} columns, table dim {}", m.cols, p.dim);
+                m.dequant_row((id % p.shard_rows) % p.block_rows, &mut out[i * p.dim..(i + 1) * p.dim]);
+            }
+            return Ok(());
+        }
         let parsed: Vec<Huff4> = blocks.iter().map(|b| Huff4::parse(b)).collect::<Result<_>>()?;
         let mut bits = vec![0u16; p.dim];
         for (i, (&id, w)) in ids.iter().zip(&want).enumerate() {

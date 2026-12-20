@@ -365,6 +365,10 @@ fn sub_kind(v: &Vault, b: &[u8]) -> &'static str {
         Some(m) if m == cube_vault::quant::MAGIC => "quant",
         Some(b"MXF4") | Some(b"MXF2") => "mxf",
         Some(b"F32 ") => "f32",
+        // kept as released (MLX affine, NVFP4, FP8): parsed, never re-encoded
+        Some(m) if m == cube_vault::mlxa::MAGIC => "mlxa",
+        Some(m) if m == cube_vault::nvf4::MAGIC => "nvf4",
+        Some(m) if m == cube_vault::fp8::MAGIC => "fp8",
         _ => match v.meta().codec {
             Codec::Huff4 => "huff4",
             Codec::Rans4 => "rans4",
@@ -401,6 +405,15 @@ fn check(dir: &str, decode: bool) -> Result<()> {
                     }
                     "mxf" => {
                         mxf::Mxf::parse(b)?.all_scales();
+                    }
+                    "mlxa" => {
+                        cube_vault::mlxa::MlxA::parse(b)?;
+                    }
+                    "nvf4" => {
+                        cube_vault::nvf4::Nvf4::parse(b)?.dequant();
+                    }
+                    "fp8" => {
+                        cube_vault::fp8::F8::parse(b)?.dequant();
                     }
                     _ => {
                         mxf::f32_view(b)?;
@@ -449,7 +462,7 @@ fn reencode(dir: &str) -> Result<()> {
         for b in subs.iter() {
             let nb = match sub_kind(&v, b) {
                 // lossy: the source is not in the vault, so there is nothing to re-encode from (copied as stored)
-                "quant" => b.to_vec(),
+                "quant" | "mlxa" | "nvf4" | "fp8" => b.to_vec(),
                 "huff4" => {
                     let h = Huff4::parse(b)?;
                     cube_vault::huff4::compress(&h.decode_bits(), h.rows, h.cols)?

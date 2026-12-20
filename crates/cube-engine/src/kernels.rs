@@ -11,6 +11,8 @@ use cube_vault::huff4::{Huff4, LMAX};
 use cube_vault::mxf::Mxf;
 use cube_vault::quant::Quant;
 use cube_vault::mlxa::MlxA;
+use cube_vault::fp8::F8;
+use cube_vault::nvf4::Nvf4;
 use cube_vault::rans4::Rans4;
 use cube_vault::Codec;
 use rayon::prelude::*;
@@ -323,6 +325,10 @@ pub enum Mat<'a> {
     Quant(Quant<'a>),
     /// MLX affine codes + bf16 scales / biases, exactly as released (MLXA)
     Mlx(MlxA<'a>),
+    /// NVFP4 codes + FP8 block scales + the per-tensor scale, exactly as released (NVF4)
+    Nvf(Nvf4<'a>),
+    /// FP8 E4M3 codes + no / one / per-row scale, exactly as released (F8E4)
+    F8(F8<'a>),
 }
 
 /// A sub-blob as a matrix: QNT1 / MXF4 / MXF2 are told by their magic, anything else is the vault's weight codec.
@@ -330,6 +336,8 @@ pub fn mat_of(codec: Codec, b: &[u8]) -> anyhow::Result<Mat<'_>> {
     Ok(match b.get(0..4) {
         Some(m) if m == cube_vault::quant::MAGIC => Mat::Quant(Quant::parse(b)?),
         Some(m) if m == cube_vault::mlxa::MAGIC => Mat::Mlx(MlxA::parse(b)?),
+        Some(m) if m == cube_vault::nvf4::MAGIC => Mat::Nvf(Nvf4::parse(b)?),
+        Some(m) if m == cube_vault::fp8::MAGIC => Mat::F8(F8::parse(b)?),
         Some(b"MXF4") | Some(b"MXF2") => Mat::Mxf(Mxf::parse(b)?),
         _ => match codec {
             Codec::Huff4 => Mat::Huff(Huff4::parse(b)?),
@@ -355,6 +363,8 @@ impl<'a> Mat<'a> {
             Mat::Mxf(m) => m.rows,
             Mat::Quant(q) => q.rows,
             Mat::Mlx(m) => m.rows,
+            Mat::Nvf(m) => m.rows,
+            Mat::F8(m) => m.rows,
         }
     }
     pub fn cols(&self) -> usize {
@@ -364,6 +374,8 @@ impl<'a> Mat<'a> {
             Mat::Mxf(m) => m.cols,
             Mat::Quant(q) => q.cols,
             Mat::Mlx(m) => m.cols,
+            Mat::Nvf(m) => m.cols,
+            Mat::F8(m) => m.cols,
         }
     }
 
@@ -471,6 +483,25 @@ impl<'a> Mat<'a> {
                 }
                 Mat::Mxf(m) => mxf_rows(m, x, out, n),
                 Mat::Mlx(m) => mlx_rows(m, x, out, n),
+                Mat::Nvf(m) => nvf_rows(m, x, out, n),
+                Mat::F8(m) => {
+                    // the row's FP8 values (exact in f32), the 8-lane dot product, times the row's scale
+                    out.par_chunks_mut(n).enumerate().with_min_len(16).for_each_init(
+                        || vec![0f32; cols],
+                        |w, (r, o)| {
+                            for (v, &c) in w.iter_mut().zip(m.row_codes(r)) {
+                                *v = cube_vault::nvf4::E4M3[c as usize];
+                            }
+                            dot8_n(w, x, cols, n, o);
+                            if m.mode != 0 {
+                                let s = m.scale(r);
+                                for v in o.iter_mut() {
+                                    *v *= s;
+                                }
+                            }
+                        },
+                    );
+                }
                 Mat::Quant(q) => {
                     // dequantize the row (value = code * scale, exactly what the vault stores) and take the same
                     // 8-lane dot product as the bf16 paths
@@ -489,6 +520,111 @@ impl<'a> Mat<'a> {
             scatter(&tmp, y, rows, n);
         }
     }
+}
+
+/// NVFP4 rows: per 16 weights `w = fp4 * s` (exact), `acc += w * x`; the row sum times (or over) the per-tensor scale.
+/// AVX2 + FMA + SSSE3: the 16 codes of a block expand to bytes (`unpacklo` of low / high nibbles), `pshufb` maps them
+/// to 2 x FP4 as int8, and two 8-lane FMAs per vector take the dot product (the scale carries the factor 0.5).
+pub fn nvf_rows(m: &Nvf4, x: &[f32], out: &mut [f32], n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            out.par_chunks_mut(n).enumerate().with_min_len(16).for_each_init(
+                || vec![0f32; 8 * n],
+                |acc, (r, o)| unsafe { nvf_row_avx2(m, r, x, n, acc, o) },
+            );
+            return;
+        }
+    }
+    nvf_rows_scalar(m, x, out, n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn nvf_row_avx2(m: &Nvf4, r: usize, x: &[f32], n: usize, acc: &mut [f32], o: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (c, sc) = (m.row_codes(r), m.row_scales(r));
+    let cols = m.cols;
+    let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    let nib = _mm_set1_epi8(0x0f);
+    let cp = c.as_ptr();
+    // the 16 weights of block b as 2 x FP4 (int8 -> f32), times s/2
+    let block = |b: usize| -> (__m256, __m256) {
+        let v = _mm_loadl_epi64(cp.add(8 * b) as *const __m128i);
+        let lo = _mm_and_si128(v, nib);
+        let hi = _mm_and_si128(_mm_srli_epi16(v, 4), nib);
+        let q = _mm_shuffle_epi8(lut, _mm_unpacklo_epi8(lo, hi));
+        let s = _mm256_set1_ps(0.5 * cube_vault::nvf4::E4M3[*sc.get_unchecked(b) as usize]);
+        let w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), s);
+        let w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8))), s);
+        (w0, w1)
+    };
+    let hsum = |a: __m256| -> f32 {
+        let h = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+        let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        _mm_cvtss_f32(_mm_add_ss(h, _mm_shuffle_ps(h, h, 1)))
+    };
+    if n == 1 {
+        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let xp = x.as_ptr();
+        for b in 0..m.nb {
+            let (w0, w1) = block(b);
+            a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(16 * b)), a0);
+            a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(16 * b + 8)), a1);
+        }
+        o[0] = m.apply_g(hsum(_mm256_add_ps(a0, a1)));
+        return;
+    }
+    for v in acc.iter_mut() {
+        *v = 0.0;
+    }
+    for b in 0..m.nb {
+        let (w0, w1) = block(b);
+        for t in 0..n {
+            let ap = acc.as_mut_ptr().add(8 * t);
+            let xp = x.as_ptr().add(t * cols + 16 * b);
+            let a = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp), _mm256_loadu_ps(ap));
+            _mm256_storeu_ps(ap, _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(8)), a));
+        }
+    }
+    for t in 0..n {
+        o[t] = m.apply_g(hsum(_mm256_loadu_ps(acc.as_ptr().add(8 * t))));
+    }
+}
+
+/// NVFP4 rows, portable: per block `s * sum(fp4 * x)` in 8 lanes, the row sum times (or over) the per-tensor scale.
+pub fn nvf_rows_scalar(m: &Nvf4, x: &[f32], out: &mut [f32], n: usize) {
+    let cols = m.cols;
+    out.par_chunks_mut(n).enumerate().with_min_len(16).for_each_init(
+        || vec![0f32; 16],
+        |q, (r, o)| {
+            let (c, sc) = (m.row_codes(r), m.row_scales(r));
+            for v in o.iter_mut() {
+                *v = 0.0;
+            }
+            for b in 0..m.nb {
+                for k in 0..8 {
+                    let byte = c[8 * b + k];
+                    q[2 * k] = cube_vault::nvf4::FP4[(byte & 15) as usize];
+                    q[2 * k + 1] = cube_vault::nvf4::FP4[(byte >> 4) as usize];
+                }
+                let s = cube_vault::nvf4::E4M3[sc[b] as usize];
+                for t in 0..n {
+                    let xb = &x[t * cols + 16 * b..t * cols + 16 * b + 16];
+                    let mut l = [0f32; 8];
+                    for j in 0..8 {
+                        l[j] = q[j].mul_add(xb[j], l[j]);
+                        l[j] = q[j + 8].mul_add(xb[j + 8], l[j]);
+                    }
+                    let d = ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]));
+                    o[t] = s.mul_add(d, o[t]);
+                }
+            }
+            for v in o.iter_mut() {
+                *v = m.apply_g(*v);
+            }
+        },
+    );
 }
 
 /// MLX affine rows. AVX2 + FMA + BMI2: `pdep` spreads 8 codes of any width into 8 bytes, then per 8 weights
@@ -834,6 +970,102 @@ mod dot8_n_tests {
                 for t in 0..n {
                     let one = dot8(&w, &x[t * cols..(t + 1) * cols]);
                     assert_eq!(out[t].to_bits(), one.to_bits(), "cols {cols} n {n} token {t}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod f8_tests {
+    use super::*;
+
+    #[test]
+    fn f8_rows_match_a_float64_reference() {
+        let (rows, cols) = (29, 72);
+        let mut seed = 3u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        // finite E4M3 codes (0x7f / 0xff are NaN)
+        let codes: Vec<u8> = (0..rows * cols).map(|_| (next() % 0x7f) as u8 | ((next() & 1) as u8) << 7).collect();
+        let rs: Vec<u8> = (0..rows).flat_map(|r| (0x3c00u16 + 7 * r as u16).to_le_bytes()).collect();
+        for (mode, sd, sc) in [(0u8, 0u8, vec![]), (1, 0, 0.037f32.to_le_bytes().to_vec()), (2, 1, rs.clone())] {
+            let b = cube_vault::fp8::blob(mode, sd, rows, cols, &codes, &sc).unwrap();
+            let m = F8::parse(&b).unwrap();
+            for n in [1usize, 3] {
+                let x: Vec<f32> = (0..n * cols).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+                let mut y = vec![0f32; n * rows];
+                Mat::F8(m).mv(&x, &mut y, n);
+                let (mut e, mut nn) = (0f64, 0f64);
+                for t in 0..n {
+                    for r in 0..rows {
+                        let s: f64 = (0..cols).map(|j| cube_vault::nvf4::E4M3[codes[r * cols + j] as usize] as f64 * x[t * cols + j] as f64).sum::<f64>() * m.scale(r) as f64;
+                        e += (y[t * rows + r] as f64 - s).powi(2);
+                        nn += s * s;
+                    }
+                }
+                assert!((e / nn).sqrt() < 1e-6, "mode {mode} n {n}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod nvf_tests {
+    use super::*;
+
+    fn lcg(s: &mut u64) -> u64 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *s >> 33
+    }
+
+    #[test]
+    fn nvf_rows_match_a_float64_reference() {
+        let (rows, cols) = (37, 160);
+        let mut seed = 7u64;
+        let codes: Vec<u8> = (0..rows * cols / 2).map(|_| lcg(&mut seed) as u8).collect();
+        // scales in the normal E4M3 range (no NaN codes), padded table (12 columns for 10 blocks)
+        let scales: Vec<u8> = (0..rows * 12).map(|_| (0x08 + lcg(&mut seed) % 0x70) as u8).collect();
+        for (kind, g) in [(0u8, 0.0123f32), (1u8, 81.25f32)] {
+            let b = cube_vault::nvf4::blob(kind, 0, rows, cols, &codes, &scales, rows, 12, &g.to_le_bytes()).unwrap();
+            let m = Nvf4::parse(&b).unwrap();
+            let w = m.dequant();
+            for n in [1usize, 5] {
+                let x: Vec<f32> = (0..n * cols).map(|_| (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+                let mut want = vec![0f64; n * rows];
+                for t in 0..n {
+                    for r in 0..rows {
+                        // exact fp4 * s, then the per-tensor scale, in f64
+                        let mut s = 0f64;
+                        for j in 0..cols {
+                            let byte = codes[r * cols / 2 + j / 2];
+                            let q = cube_vault::nvf4::FP4[if j % 2 == 0 { byte & 15 } else { byte >> 4 } as usize] as f64;
+                            s += q * cube_vault::nvf4::E4M3[scales[r * 12 + j / 16] as usize] as f64 * x[t * cols + j] as f64;
+                        }
+                        want[t * rows + r] = if kind == 1 { s / g as f64 } else { s * g as f64 };
+                        // the dequantized row agrees with the reference to f32 rounding
+                        let dq: f64 = (0..cols).map(|j| w[r * cols + j] as f64 * x[t * cols + j] as f64).sum();
+                        assert!((dq - want[t * rows + r]).abs() <= 1e-5 * (1.0 + want[t * rows + r].abs()));
+                    }
+                }
+                for path in 0..2 {
+                    let mut y = vec![0f32; n * rows];
+                    if path == 0 {
+                        Mat::Nvf(m).mv(&x, &mut y, n);
+                    } else {
+                        let mut tmp = vec![0f32; rows * n];
+                        nvf_rows_scalar(&m, &x, &mut tmp, n);
+                        scatter(&tmp, &mut y, rows, n);
+                    }
+                    let (mut e, mut nn) = (0f64, 0f64);
+                    for i in 0..n * rows {
+                        e += (y[i] as f64 - want[i]).powi(2);
+                        nn += want[i].powi(2);
+                    }
+                    let rel = (e / nn).sqrt();
+                    assert!(rel < 1e-6, "kind {kind} n {n} path {path}: relL2 {rel}");
                 }
             }
         }

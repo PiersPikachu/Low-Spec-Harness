@@ -79,6 +79,8 @@ pub(crate) struct Embed {
     quant: Option<(u32, u64)>,
     /// Some((bits, group size, absolute offset of the MLXA blob)): MLX affine codes as released
     mlx: Option<(u32, usize, u64)>,
+    /// Some((the NVF4 blob's header, its absolute offset)): NVFP4 codes as released
+    nvf: Option<([u8; 32], u64)>,
     codec: Codec,
     rows: usize,
     cols: usize,
@@ -1946,12 +1948,27 @@ impl Embed {
         if &q[0..4] == cube_vault::quant::MAGIC {
             let rows = u32::from_le_bytes(q[8..12].try_into()?) as usize;
             let cols = u32::from_le_bytes(q[12..16].try_into()?) as usize;
-            return Ok(Embed { quant: Some((q[4] as u32, sub)), mlx: None, codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
+            return Ok(Embed { quant: Some((q[4] as u32, sub)), mlx: None, nvf: None, codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
+        }
+        if &q[0..4] == cube_vault::fp8::MAGIC {
+            // FP8 as released: the 16-byte header (first half of `nvf`'s), told apart from NVF4 by its magic
+            let mut h = [0u8; 32];
+            h[..16].copy_from_slice(&q);
+            let rows = u32::from_le_bytes(h[4..8].try_into()?) as usize;
+            let cols = u32::from_le_bytes(h[8..12].try_into()?) as usize;
+            return Ok(Embed { quant: None, mlx: None, nvf: Some((h, sub)), codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
+        }
+        if &q[0..4] == cube_vault::nvf4::MAGIC {
+            let mut h = [0u8; 32];
+            v.read_at(sub, &mut h)?;
+            let rows = u32::from_le_bytes(h[4..8].try_into()?) as usize;
+            let cols = u32::from_le_bytes(h[8..12].try_into()?) as usize;
+            return Ok(Embed { quant: None, mlx: None, nvf: Some((h, sub)), codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
         }
         if &q[0..4] == cube_vault::mlxa::MAGIC {
             let rows = u32::from_le_bytes(q[8..12].try_into()?) as usize;
             let cols = u32::from_le_bytes(q[12..16].try_into()?) as usize;
-            return Ok(Embed { quant: None, mlx: Some((q[4] as u32, 1usize << q[5], sub)), codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
+            return Ok(Embed { quant: None, mlx: Some((q[4] as u32, 1usize << q[5], sub)), nvf: None, codec: m.codec, rows, cols, es0: 0, sm0: 0, off: vec![], lut: vec![], r: 0, freq: [0; 256] });
         }
         match m.codec {
             Codec::Huff4 => {
@@ -1967,7 +1984,7 @@ impl Embed {
                 len.copy_from_slice(&hdr[8..264]);
                 let es0 = sub + 264 + 4 * no4 as u64;
                 let sm0 = es0 + off[4 * rows] as u64 + 8;
-                Ok(Embed { quant: None, mlx: None, codec: Codec::Huff4, rows, cols, es0, sm0, off, lut: build_lut(&len), r: 0, freq: [0; 256] })
+                Ok(Embed { quant: None, mlx: None, nvf: None, codec: Codec::Huff4, rows, cols, es0, sm0, off, lut: build_lut(&len), r: 0, freq: [0; 256] })
             }
             Codec::Rans4 => {
                 let mut hdr = vec![0u8; 524];
@@ -1987,7 +2004,7 @@ impl Embed {
                 }
                 let es0 = sub + 524 + 4 * no as u64;
                 let sm0 = es0 + off[4 * nblk] as u64 + 8;
-                Ok(Embed { quant: None, mlx: None, codec: Codec::Rans4, rows, cols, es0, sm0, off, lut: vec![], r, freq })
+                Ok(Embed { quant: None, mlx: None, nvf: None, codec: Codec::Rans4, rows, cols, es0, sm0, off, lut: vec![], r, freq })
             }
         }
     }
@@ -1997,6 +2014,22 @@ impl Embed {
             bail!("token id {tok} out of range ({} rows)", self.rows);
         }
         let cols = self.cols;
+        if let Some((h, sub)) = self.nvf.filter(|x| &x.0[0..4] == cube_vault::fp8::MAGIC) {
+            let (co, cl, so, sl) = cube_vault::fp8::row_offsets(&h, tok);
+            let (mut c, mut sc) = (vec![0u8; cl], vec![0u8; sl]);
+            v.read_at(sub + co as u64, &mut c)?;
+            v.read_at(sub + so as u64, &mut sc)?;
+            cube_vault::fp8::dequant_parts(&h, &c, &sc, &mut out[..cols]);
+            return Ok(());
+        }
+        if let Some((h, sub)) = self.nvf {
+            let (co, cl, so, sl) = cube_vault::nvf4::row_offsets(&h, tok);
+            let (mut c, mut sc) = (vec![0u8; cl], vec![0u8; sl]);
+            v.read_at(sub + co as u64, &mut c)?;
+            v.read_at(sub + so as u64, &mut sc)?;
+            cube_vault::nvf4::dequant_parts(&h, &c, &sc, &mut out[..cols]);
+            return Ok(());
+        }
         if let Some((bits, gs, sub)) = self.mlx {
             let (co, cl, so, bo, sl) = cube_vault::mlxa::row_offsets(self.rows, cols, bits, gs, tok);
             let (mut c, mut sc, mut bi) = (vec![0u8; cl], vec![0u8; sl], vec![0u8; sl]);

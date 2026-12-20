@@ -306,8 +306,16 @@ pub fn rebuild(e: &mut Engine, toks: &[u32], o: &RebuildOpts) -> Result<RebuildR
     let m = e.m.clone();
     ensure!(m.arch == Arch::Gptoss, "rebuild: gpt-oss vaults only (this one: {:?})", m.arch);
     let g = m.gptoss.clone().context("gpt-oss metadata")?;
-    ensure!(!g.bf16_experts, "rebuild: MXFP4 experts only (this vault stores bf16 experts)");
+    ensure!(!g.bf16_experts, "rebuild: MXFP4 / NVFP4 experts only (this vault stores bf16 experts)");
     let mo = m.moe.clone().context("gpt-oss without experts")?;
+    // NVFP4 experts: the GEMMs read the NVF4 blobs in place (hgemm_nv: the per-tensor scale goes on the sums), MXFP4 is
+    // expanded to fp16 first (mx_dequant + hgemm)
+    let nvx = {
+        let b = e.vault.read_stream(mo.expert_stream0)?;
+        let sb = stream::sub_blobs(&b)?;
+        ensure!(sb.len() == 4, "rebuild: not a gpt-oss expert stream");
+        gptoss_expert_kind(sb[0], sb[2])?
+    };
     let (hid, hd, nh, nkv, nl) = (m.hidden, m.head_dim, m.heads, m.kv_heads, m.layers);
     let (qd, kvd, inter, ne, kk) = (nh * hd, nkv * hd, mo.inter, mo.experts, mo.top_k);
     let qkvd = qd + 2 * kvd;
@@ -504,7 +512,7 @@ pub fn rebuild(e: &mut Engine, toks: &[u32], o: &RebuildOpts) -> Result<RebuildR
                     for &(p, n) in lay.iter() {
                         let blob = &xbuf[p as usize..(p + n) as usize];
                         let sb = stream::sub_blobs(blob)?;
-                        ensure!(sb.len() == 4 && sb[0].starts_with(b"MXF") && sb[2].starts_with(b"MXF"), "layer {l}: not a gpt-oss MXFP4 expert stream");
+                        ensure!(sb.len() == 4 && gptoss_expert_kind(sb[0], sb[2])? == nvx, "layer {l}: not a gpt-oss expert stream of this vault's kind");
                         ensure!(sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 "), "layer {l}: expert without F32 biases");
                         let so = |i: usize| xd[slot] + p + stream::sub_offset(blob, i);
                         exs.push([so(0), so(1) + 8, so(2), so(3) + 8]);
@@ -569,12 +577,8 @@ pub fn rebuild(e: &mut Engine, toks: &[u32], o: &RebuildOpts) -> Result<RebuildR
                 let outs: [(u64, i32); 5] = [(wqkv, 0), (wqkv + (qd * hid * 2) as u64, 0), (wqkv + ((qd + kvd) * hid * 2) as u64, 0), (wo, 0), (wr, 1)];
                 for (i, d) in rd.dm.iter().enumerate() {
                     let (dst, f32o) = outs[i];
-                    if d.r > 0 {
-                        let chains = 4 * ((d.rows + d.r - 1) / d.r) as u32;
-                        run(0, "unpack_rans_n", (chains.div_ceil(128), 1), 128, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, d.r, dst, f32o, bad], &mut marks, &mut pi)?;
-                    } else {
-                        run(0, "unpack_huff_n", ((d.rows as u32).div_ceil(16), 1), 64, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, dst, f32o, bad], &mut marks, &mut pi)?;
-                    }
+                    let (name, grid, block, a) = unpack_launch(d, dst, f32o, bad);
+                    run(0, name, grid, block, a, &mut marks, &mut pi)?;
                 }
                 ce(unsafe { cu::event::record(df[l].0, s) })?;
                 // attention block
@@ -635,22 +639,26 @@ pub fn rebuild(e: &mut Engine, toks: &[u32], o: &RebuildOpts) -> Result<RebuildR
                     let [gu, bgu, dn, bd] = rd.ex[ei];
                     let rows_e = rows + (off * 4) as u64;
                     let rw_e = rw + (off * 4) as u64;
-                    run(8, "mx_dequant", (((2 * inter * hid / 8) as u32).div_ceil(256), 1), 256, args![gu, (2 * inter) as i32, hid as i32, wgu, bad], &mut marks, &mut pi)?;
-                    run(8, "mx_dequant", (((hid * inter / 8) as u32).div_ceil(256), 1), 256, args![dn, hid as i32, inter as i32, wdn, bad], &mut marks, &mut pi)?;
+                    // the B operand: the fp16 expansion (MXFP4) or the NVF4 blob itself (hgemm_nv)
+                    let (gk, wg, wd) = if nvx { ("hgemm_nv", gu, dn) } else { ("hgemm", wgu, wdn) };
+                    if !nvx {
+                        run(8, "mx_dequant", (((2 * inter * hid / 8) as u32).div_ceil(256), 1), 256, args![gu, (2 * inter) as i32, hid as i32, wgu, bad], &mut marks, &mut pi)?;
+                        run(8, "mx_dequant", (((hid * inter / 8) as u32).div_ceil(256), 1), 256, args![dn, hid as i32, inter as i32, wdn, bad], &mut marks, &mut pi)?;
+                    }
                     if !precise {
-                        run(9, "hgemm", gemm(n, 2 * inter), 256, args![xn, hid as i32, rows_e, wgu, hid as i32, n as i32, (2 * inter) as i32, hid as i32, 0u64, 0i32, bgu, 2i32, 0u64, 0u64, act, inter as i32, lim, al], &mut marks, &mut pi)?;
-                        run(10, "hgemm", gemm(n, hid), 256, args![act, inter as i32, 0u64, wdn, inter as i32, n as i32, hid as i32, inter as i32, h, hid as i32, bd, 3i32, rows_e, rw_e, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
+                        run(9, gk, gemm(n, 2 * inter), 256, args![xn, hid as i32, rows_e, wg, hid as i32, n as i32, (2 * inter) as i32, hid as i32, 0u64, 0i32, bgu, 2i32, 0u64, 0u64, act, inter as i32, lim, al], &mut marks, &mut pi)?;
+                        run(10, gk, gemm(n, hid), 256, args![act, inter as i32, 0u64, wd, inter as i32, n as i32, hid as i32, inter as i32, h, hid as i32, bd, 3i32, rows_e, rw_e, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
                     } else {
                         // hi + lo passes into fp32 gate/up, SwiGLU split again, down hi + lo into the residual; `ch` rows at a time
                         let mut r0 = 0usize;
                         while r0 < n {
                             let nc = ch.min(n - r0);
                             let (rc, wc) = (rows_e + (r0 * 4) as u64, rw_e + (r0 * 4) as u64);
-                            run(9, "hgemm", gemm(nc, 2 * inter), 256, args![xn, hid as i32, rc, wgu, hid as i32, nc as i32, (2 * inter) as i32, hid as i32, gu32, (2 * inter) as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
-                            run(9, "hgemm", gemm(nc, 2 * inter), 256, args![xnl, hid as i32, rc, wgu, hid as i32, nc as i32, (2 * inter) as i32, hid as i32, gu32, (2 * inter) as i32, 0u64, 1i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
+                            run(9, gk, gemm(nc, 2 * inter), 256, args![xn, hid as i32, rc, wg, hid as i32, nc as i32, (2 * inter) as i32, hid as i32, gu32, (2 * inter) as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
+                            run(9, gk, gemm(nc, 2 * inter), 256, args![xnl, hid as i32, rc, wg, hid as i32, nc as i32, (2 * inter) as i32, hid as i32, gu32, (2 * inter) as i32, 0u64, 1i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
                             run(9, "act_split", (((nc * inter) as u32).div_ceil(256), 1), 256, args![gu32, bgu, act, actl, nc as i32, inter as i32, lim, al], &mut marks, &mut pi)?;
-                            run(10, "hgemm", gemm(nc, hid), 256, args![act, inter as i32, 0u64, wdn, inter as i32, nc as i32, hid as i32, inter as i32, h, hid as i32, bd, 3i32, rc, wc, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
-                            run(10, "hgemm", gemm(nc, hid), 256, args![actl, inter as i32, 0u64, wdn, inter as i32, nc as i32, hid as i32, inter as i32, h, hid as i32, 0u64, 3i32, rc, wc, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
+                            run(10, gk, gemm(nc, hid), 256, args![act, inter as i32, 0u64, wd, inter as i32, nc as i32, hid as i32, inter as i32, h, hid as i32, bd, 3i32, rc, wc, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
+                            run(10, gk, gemm(nc, hid), 256, args![actl, inter as i32, 0u64, wd, inter as i32, nc as i32, hid as i32, inter as i32, h, hid as i32, 0u64, 3i32, rc, wc, 0u64, 0i32, 0f32, 0f32], &mut marks, &mut pi)?;
                             r0 += nc;
                         }
                     }
@@ -782,12 +790,8 @@ pub fn rebuild_kernel_check(v: &Vault, l: usize, n: usize) -> Result<String> {
         let mut yref = vec![0f32; n * rows];
         ce(unsafe { cu::memcpy_dtoh_sync(&mut yref[..], yd) })?;
         let w16 = mem.alloc(rows * cols * 2)?;
-        if d.r > 0 {
-            let chains = 4 * ((d.rows + d.r - 1) / d.r) as u32;
-            launch_s(&k, stream, "unpack_rans_n", (chains.div_ceil(128), 1), 128, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, d.r, w16, 0i32, bad])?;
-        } else {
-            launch_s(&k, stream, "unpack_huff_n", ((d.rows as u32).div_ceil(16), 1), 64, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, w16, 0i32, bad])?;
-        }
+        let (un, ug, ub, ua) = unpack_launch(&d, w16, 0, bad);
+        launch_s(&k, stream, un, ug, ub, ua)?;
         let xhd = mem.upload(&xh)?;
         let y2 = mem.alloc(n * rows * 4)?;
         launch_s(&k, stream, "hgemm", ((n as u32).div_ceil(128), (rows as u32).div_ceil(128)), 256, args![xhd, cols as i32, 0u64, w16, cols as i32, n as i32, rows as i32, cols as i32, y2, rows as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32])?;
@@ -795,7 +799,7 @@ pub fn rebuild_kernel_check(v: &Vault, l: usize, n: usize) -> Result<String> {
         ce(unsafe { cu::memcpy_dtoh_sync(&mut y[..], y2) })?;
         out += &format!("kernel check layer {l} {name} ({rows}x{cols}): fp16 decode + hgemm vs mvb fp32, rel err {:.2e}\n", rel(&y, &yref));
     }
-    // expert 0 gate_up: mxf4 (fp32) vs mx_dequant + hgemm
+    // expert 0 gate_up: mxf4 (fp32) vs mx_dequant + hgemm (NVFP4: nvf_mv fp32 vs hgemm_nv)
     {
         let mo = m.moe.as_ref().context("experts")?;
         let si = mo.expert_stream0 + mo.slot(l).context("slot")? * mo.experts;
@@ -808,17 +812,23 @@ pub fn rebuild_kernel_check(v: &Vault, l: usize, n: usize) -> Result<String> {
         let xh: Vec<u16> = x.iter().map(|&a| cube_engine::kernels::f32_to_f16(a)).collect();
         let xd = mem.upload(&xr)?;
         let yd = mem.alloc(n * rows * 4)?;
-        launch_k(&k, "mxf4", (rows as u32).div_ceil(8), 256, args![gu, rows as i32, cols as i32, xd, yd, n as i32])?;
+        let nvx = cube_vault::nvf4::is_nvf4(stream::sub_blobs(&blob)?[0]);
+        launch_k(&k, if nvx { "nvf_mv" } else { "mxf4" }, (rows as u32).div_ceil(8), 256, args![gu, rows as i32, cols as i32, xd, yd, n as i32])?;
         let mut yref = vec![0f32; n * rows];
         ce(unsafe { cu::memcpy_dtoh_sync(&mut yref[..], yd) })?;
         let w16 = mem.alloc(rows * cols * 2)?;
-        launch_s(&k, stream, "mx_dequant", (((rows * cols / 8) as u32).div_ceil(256), 1), 256, args![gu, rows as i32, cols as i32, w16, bad])?;
         let xhd = mem.upload(&xh)?;
         let y2 = mem.alloc(n * rows * 4)?;
-        launch_s(&k, stream, "hgemm", ((n as u32).div_ceil(128), (rows as u32).div_ceil(128)), 256, args![xhd, cols as i32, 0u64, w16, cols as i32, n as i32, rows as i32, cols as i32, y2, rows as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32])?;
+        if nvx {
+            launch_s(&k, stream, "hgemm_nv", ((n as u32).div_ceil(128), (rows as u32).div_ceil(128)), 256, args![xhd, cols as i32, 0u64, gu, cols as i32, n as i32, rows as i32, cols as i32, y2, rows as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32])?;
+        } else {
+            launch_s(&k, stream, "mx_dequant", (((rows * cols / 8) as u32).div_ceil(256), 1), 256, args![gu, rows as i32, cols as i32, w16, bad])?;
+            launch_s(&k, stream, "hgemm", ((n as u32).div_ceil(128), (rows as u32).div_ceil(128)), 256, args![xhd, cols as i32, 0u64, w16, cols as i32, n as i32, rows as i32, cols as i32, y2, rows as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, 0f32, 0f32])?;
+        }
         let mut y = vec![0f32; n * rows];
         ce(unsafe { cu::memcpy_dtoh_sync(&mut y[..], y2) })?;
-        out += &format!("kernel check layer {l} expert 0 gate_up ({rows}x{cols}): mx_dequant + hgemm vs mxf4 fp32, rel err {:.2e}\n", rel(&y, &yref));
+        let what = if nvx { "hgemm_nv vs nvf_mv fp32" } else { "mx_dequant + hgemm vs mxf4 fp32" };
+        out += &format!("kernel check layer {l} expert 0 gate_up ({rows}x{cols}): {what}, rel err {:.2e}\n", rel(&y, &yref));
     }
     let mut b = [0i32; 1];
     ce(unsafe { cu::memcpy_dtoh_sync(&mut b, bad) })?;

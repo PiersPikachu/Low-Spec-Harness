@@ -6,6 +6,7 @@
 
 pub mod graph;
 pub mod mlx;
+pub mod nvfp4;
 pub mod qwen4;
 pub mod safetensors;
 
@@ -422,7 +423,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
             let h = streams[hi].mats[0].clone();
             if let Some(e) = streams.iter().find(|s| s.kind == "embed").map(|s| s.mats[0].clone()) {
                 let (th, te) = (ck.get(&h)?, ck.get(&e)?);
-                if th.shape == te.shape && th.dtype == te.dtype && ck.bytes(th) == ck.bytes(te) {
+                if th.shape == te.shape && th.dtype == te.dtype && !ck.is_lowbit(th) && ck.bytes(th) == ck.bytes(te) {
                     streams.remove(hi);
                     log(&format!("tie_word_embeddings: {h} is byte-identical to {e}; stored once"));
                     aliases.push((h, e));
@@ -478,14 +479,18 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
     let total = streams.len();
     for (si, s) in streams.iter().enumerate() {
         let infos: Vec<&TensorInfo> = s.mats.iter().map(|n| ck.get(n)).collect::<Result<_>>()?;
-        lossy |= infos.iter().any(|t| t.dtype != "BF16");
-        let qb: Vec<Option<u32>> = (0..infos.len()).map(|k| level_bits_for(level, s.kind, s.stems.get(k).map(|x| x.as_str()))).collect();
+        lossy |= infos.iter().any(|t| t.dtype != "BF16" && !ck.is_lowbit(t));
+        // NVFP4 / FP8 matrices stay as released (no size level on top)
+        let qb: Vec<Option<u32>> = (0..infos.len()).map(|k| if ck.is_lowbit(infos[k]) { None } else { level_bits_for(level, s.kind, s.stems.get(k).map(|x| x.as_str())) }).collect();
         let enc: Vec<(Vec<u8>, Option<QuantRef>)> = infos
             .par_iter()
             .zip(qb.par_iter())
             .map(|(t, q)| {
-                let bits = ck.bf16_bits(t, opt.convert)?;
                 let (r, c) = t.matrix();
+                if ck.is_lowbit(t) {
+                    return Ok((ck.lowbit_blob(t, 0, r)?, None));
+                }
+                let bits = ck.bf16_bits(t, opt.convert)?;
                 Ok(match q {
                     Some(b) => {
                         let (blob, st) = cube_vault::quant::encode(&bits, r, c, *b)?;
@@ -504,6 +509,7 @@ pub fn pack(model: &Path, out: &Path, opt: &Options, log: &dyn Fn(&str)) -> Resu
                 shape: t.shape.clone(),
                 src_dtype: t.dtype.clone(),
                 store: match (&qr, opt.codec) {
+                    _ if ck.is_lowbit(t) => ck.lowbit_store(t).into(),
                     (Some(q), _) => format!("q{}", q.bits),
                     (None, Codec::Huff4) => "huff4".into(),
                     (None, Codec::Rans4) => "rans4".into(),
@@ -626,18 +632,43 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
     let (hid, nh, nkv, hd, inter) = (g("hidden_size")?, g("num_attention_heads")?, g("num_key_value_heads")?, g("head_dim")?, g("intermediate_size")?);
     let mut w = Writer::new(&out.join(cube_vault::DATA))?;
     let mut resident: Vec<f32> = Vec::new();
+    // NVFP4 / FP8 releases: the tensor table lets verify-source compare every matrix with the release
+    let lowbit = ck.tensors.values().any(|t| ck.is_lowbit(t));
+    let mut tensors: Vec<TensorRef> = Vec::new();
+    let mut lossy = false;
+    let cstore = if opt.codec == Codec::Huff4 { "huff4" } else { "rans4" };
+    let tref = |t: &TensorInfo, store: &str, si: usize, sub: usize, part: Option<[usize; 3]>| TensorRef {
+        name: t.name.clone(),
+        shape: t.shape.clone(),
+        src_dtype: t.dtype.clone(),
+        store: store.into(),
+        stream: Some(si),
+        sub: Some(sub),
+        resident: None,
+        alias_of: None,
+        quant: None,
+        part,
+    };
+    // a whole matrix: as released (NVFP4 / FP8) or bf16 in the weight codec (F16 / F32 only with `convert`: lossy)
     let huff = |name: &str| -> Result<(Vec<u8>, u64)> {
         let t = ck.get(name)?;
-        ensure!(t.dtype == "BF16", "{name} is {}, expected BF16", t.dtype);
         let (r, cc) = t.matrix();
-        Ok((encode(&ck.bf16_bits(t, false)?, r, cc, opt.codec)?, 2 * t.numel() as u64))
+        if ck.is_lowbit(t) {
+            return Ok((ck.lowbit_blob(t, 0, r)?, 2 * t.numel() as u64));
+        }
+        ensure!(t.dtype == "BF16" || opt.convert, "{name} is {}, expected BF16 (convert: round it to bf16, lossy)", t.dtype);
+        Ok((encode(&ck.bf16_bits(t, opt.convert)?, r, cc, opt.codec)?, 2 * t.numel() as u64))
     };
+    let store_of = |t: &TensorInfo| if ck.is_lowbit(t) { ck.lowbit_store(t) } else { cstore };
     for l in 0..nl {
         let p = format!("model.layers.{l}.");
-        let parts: Vec<(Vec<u8>, u64)> = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.router"]
-            .par_iter()
-            .map(|m| huff(&format!("{p}{m}.weight")))
-            .collect::<Result<_>>()?;
+        let names: Vec<String> = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.router"].iter().map(|m| format!("{p}{m}.weight")).collect();
+        let parts: Vec<(Vec<u8>, u64)> = names.par_iter().map(|n| huff(n)).collect::<Result<_>>()?;
+        for (k, n) in names.iter().enumerate() {
+            let t = ck.get(n)?;
+            lossy |= t.dtype != "BF16" && !ck.is_lowbit(t);
+            tensors.push(tref(t, store_of(t), w.streams.len(), k, None));
+        }
         let raw = parts.iter().map(|x| x.1).sum();
         w.put(&parts.into_iter().map(|x| x.0).collect::<Vec<_>>(), raw, Role::Layer, Some(l), None)?;
         for n in ["input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_proj.bias", "self_attn.k_proj.bias", "self_attn.v_proj.bias", "self_attn.o_proj.bias", "self_attn.sinks", "mlp.router.bias"] {
@@ -656,19 +687,52 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         log("tie_word_embeddings: no lm_head.weight, the embedding is the output layer");
     }
     for (n, role) in outs {
+        let t = ck.get(n)?;
+        lossy |= t.dtype != "BF16" && !ck.is_lowbit(t);
+        tensors.push(tref(t, store_of(t), w.streams.len(), 0, None));
         let (b, r) = huff(n)?;
         w.put(&[b], r, role, None, None)?;
     }
     let e0 = w.streams.len();
     // experts as released (MXFP4: *_blocks / *_scales, U8) or dequantized (bf16 gate_up_proj [E, hid, 2*inter] and
     // down_proj [E, inter, hid]); bf16 matrices are stored transposed to output-major, like the MXFP4 blocks
-    let bf16_experts = !ck.tensors.contains_key("model.layers.0.mlp.experts.gate_up_proj_blocks") && ck.tensors.contains_key("model.layers.0.mlp.experts.gate_up_proj");
+    let gu0 = ck.tensors.get("model.layers.0.mlp.experts.gate_up_proj");
+    let nvf_experts = gu0.map_or(false, |t| t.dtype == "NVFP4");
+    let bf16_experts = !ck.tensors.contains_key("model.layers.0.mlp.experts.gate_up_proj_blocks") && gu0.is_some() && !nvf_experts;
     if bf16_experts {
         log("gpt-oss experts are bf16 (dequantized checkpoint): stored losslessly with the weight codec");
+    }
+    if nvf_experts {
+        log("gpt-oss experts are NVFP4: stored as released (FP4 codes, FP8 block scales, per-tensor scale)");
     }
     for l in 0..nl {
         let p = format!("model.layers.{l}.mlp.experts.");
         let t = |s: &str| ck.get(&format!("{p}{s}"));
+        if nvf_experts {
+            // stacked NVFP4 gate_up_proj [E, 2I, H] (rows interleaved gate/up, as the bf16 layout's columns) and
+            // down_proj [E, H, I], output-major; expert e = rows e*out..(e+1)*out of each stack
+            let (gu, gbi, dn, dbi) = (t("gate_up_proj")?, t("gate_up_proj_bias")?, t("down_proj")?, t("down_proj_bias")?);
+            ensure!(gu.dtype == "NVFP4" && dn.dtype == "NVFP4", "NVFP4 experts expected, found {} / {}", gu.dtype, dn.dtype);
+            ensure!(gu.shape == [ne, 2 * inter, hid] && dn.shape == [ne, hid, inter], "NVFP4 expert shapes {:?} / {:?}, expected [{ne}, {}, {hid}] / [{ne}, {hid}, {inter}]", gu.shape, dn.shape, 2 * inter);
+            let (gbias, dbias) = (ck.f32(gbi)?, ck.f32(dbi)?);
+            let per = |e: usize| -> Result<(Vec<Vec<u8>>, u64)> {
+                let subs = vec![
+                    ck.lowbit_blob(gu, e * 2 * inter, 2 * inter)?,
+                    mxf::f32_blob(&gbias[e * 2 * inter..(e + 1) * 2 * inter]),
+                    ck.lowbit_blob(dn, e * hid, hid)?,
+                    mxf::f32_blob(&dbias[e * hid..(e + 1) * hid]),
+                ];
+                Ok((subs, (2 * 2 * 2 * inter * hid) as u64))
+            };
+            let all: Vec<(Vec<Vec<u8>>, u64)> = (0..ne).into_par_iter().map(per).collect::<Result<_>>()?;
+            for (e, (subs, raw)) in all.into_iter().enumerate() {
+                tensors.push(tref(gu, "nvf4", w.streams.len(), 0, Some([e, 0, 2 * inter])));
+                tensors.push(tref(dn, "nvf4", w.streams.len(), 2, Some([e, 0, hid])));
+                w.put(&subs, raw, Role::Expert, Some(l), Some(e))?;
+            }
+            log(&format!("expert layers {}/{nl}", l + 1));
+            continue;
+        }
         if bf16_experts {
             let (gu, gbi, dn, dbi) = (t("gate_up_proj")?, t("gate_up_proj_bias")?, t("down_proj")?, t("down_proj_bias")?);
             ensure!(gu.dtype == "BF16" && dn.dtype == "BF16", "bf16 expert tensors expected, found {} / {}", gu.dtype, dn.dtype);
@@ -788,16 +852,16 @@ fn pack_gptoss(ck: &Checkpoint, out: &Path, opt: &Options, log: &dyn Fn(&str)) -
         graph: None,
         embed_stream: nl,
         lm_head_stream: if has_head { nl + 1 } else { nl },
-        lossy: false,
+        lossy,
         level: None,
         precision: None,
         source: Source { repo: opt.repo.clone(), packer: format!("cube-pack {}", env!("CARGO_PKG_VERSION")), converted_from: None },
-        tensors: vec![],
+        tensors: if lowbit { tensors } else { vec![] },
     };
     ensure!(resident.len() == meta.resident_len(), "gpt-oss resident: {} values, layout needs {}", resident.len(), meta.resident_len());
     let m = Manifest { flags: 0, meta, streams: sinfo, resident, rope_inv, files: copy_files(&ck.dir), data: None };
     m.write(&out.join(MANIFEST))?;
-    Ok(Report { streams: m.streams.len(), raw, stored, lossy: false, arch: Arch::Gptoss })
+    Ok(Report { streams: m.streams.len(), raw, stored, lossy, arch: Arch::Gptoss })
 }
 
 /// Compare every tensor of a vault with the source checkpoint (decoded bits vs source bits; resident f32 vs source).
@@ -901,6 +965,41 @@ fn check_one(vault: &cube_vault::Vault, m: &ModelMeta, ck: &Checkpoint, t: &Tens
                 }
                 let (wc, ws, wz) = mx.parts(&q, 0, q.rows)?;
                 rows == q.rows && c == wc && s == ws && z == wz
+            }
+            "table" if cube_vault::fp8::is_f8(stream::sub_blobs(buf.context("stream")?)?[0]) => {
+                // FP8 n-gram table shard: its blocks' codes in order = the release's, each with the release's scale
+                let p = ck.nvf.f8.get(&t.name).context("not an FP8 tensor")?;
+                let want_s = p.scale.as_ref().map_or(vec![], |x| ck.bytes(x).to_vec());
+                let mut c = Vec::new();
+                let mut ok = true;
+                for b in stream::sub_blobs(buf.context("stream")?)? {
+                    let f = cube_vault::fp8::F8::parse(b)?;
+                    let (a, sc) = f.parts();
+                    ok &= f.cols == p.cols && f.mode == p.mode && f.s_dtype == p.s_dtype && (p.mode != 1 || sc == &want_s[..]);
+                    c.extend_from_slice(a);
+                }
+                ok && p.mode != 2 && c == ck.bytes(src)
+            }
+            "nvf4" | "fp8" => {
+                // as released: codes, block scales and per-tensor scale (NVFP4) / codes and scale (FP8) byte for byte
+                let subs = stream::sub_blobs(buf.context("stream")?)?;
+                let blob = subs[t.sub.context("sub")?];
+                let k = src.shape.len();
+                let (r0, n) = match t.part {
+                    Some([e, a, b]) => (e * src.shape[k.saturating_sub(2)] + a, b - a),
+                    None => (0, src.shape[..k - 1].iter().product()),
+                };
+                if t.store == "fp8" {
+                    // a sub-blob slice runs on to the next 64-byte boundary: compare what the headers describe
+                    let want = ck.lowbit_blob(src, r0, n)?;
+                    let (a, b) = (cube_vault::fp8::F8::parse(blob)?, cube_vault::fp8::F8::parse(&want)?);
+                    (a.rows, a.cols, a.mode, a.s_dtype) == (b.rows, b.cols, b.mode, b.s_dtype) && a.parts() == b.parts()
+                } else {
+                    let v = cube_vault::nvf4::Nvf4::parse(blob)?;
+                    let (c, sc, g, p) = ck.nvf4_parts(&src.name, r0, n)?;
+                    let (vc, vs, vg) = v.parts();
+                    v.rows == n && v.cols == p.inn && v.kind == p.kind && vc == &c[..] && vs == &sc[..] && vg == g
+                }
             }
             "table" => {
                 // Qwen4 n-gram table shard: its blocks in order

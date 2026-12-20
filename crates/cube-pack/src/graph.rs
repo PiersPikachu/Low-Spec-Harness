@@ -187,16 +187,20 @@ pub fn pack_graph(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, arch
     let total_dense = nl + 1 + usize::from(head_own);
     let put = |w: &mut Writer, names: &[String], role: Role, layer: Option<usize>, si: usize, tensors: &mut Vec<TensorRef>, lossy: &mut bool| -> Result<()> {
         let infos: Vec<&TensorInfo> = names.iter().map(|n| ck.get(n)).collect::<Result<_>>()?;
-        *lossy |= infos.iter().any(|t| t.dtype != "BF16");
+        *lossy |= infos.iter().any(|t| t.dtype != "BF16" && !ck.is_lowbit(t));
         let blobs: Vec<Vec<u8>> = infos
             .par_iter()
             .map(|t| {
                 let (r, c) = t.matrix();
+                if ck.is_lowbit(t) {
+                    return ck.lowbit_blob(t, 0, r);
+                }
                 encode(&ck.bf16_bits(t, opt.convert)?, r, c, opt.codec)
             })
             .collect::<Result<_>>()?;
         for (k, t) in infos.iter().enumerate() {
-            tensors.push(TensorRef { name: t.name.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: cstore.into(), stream: Some(si), sub: Some(k), resident: None, alias_of: None, quant: None, part: None });
+            let store = if ck.is_lowbit(t) { ck.lowbit_store(t) } else { cstore };
+            tensors.push(TensorRef { name: t.name.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: store.into(), stream: Some(si), sub: Some(k), resident: None, alias_of: None, quant: None, part: None });
         }
         w.put(&blobs, infos.iter().map(|t| 2 * t.numel() as u64).sum(), role, layer, None)
     };
@@ -252,6 +256,18 @@ pub fn pack_graph(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, arch
                 let mut rows0 = 0;
                 for (k, (n, part)) in e.iter().enumerate() {
                     let t = ck.get(n)?;
+                    if ck.is_lowbit(t) {
+                        let (r0, r) = match part {
+                            Some([ei, r0, r1]) => (ei * t.shape[1] + r0, r1 - r0),
+                            None => (0, t.matrix().0),
+                        };
+                        if k == 0 {
+                            rows0 = r;
+                        }
+                        raw += 2 * (r * t.shape[t.shape.len() - 1]) as u64;
+                        blobs.push(ck.lowbit_blob(t, r0, r)?);
+                        continue;
+                    }
                     let (bits, r, c) = match part {
                         Some([ei, r0, r1]) => {
                             let cols = t.shape[2];
@@ -275,8 +291,9 @@ pub fn pack_graph(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, arch
             inter = i0;
             for (k, (n, part)) in names.iter().enumerate() {
                 let t = ck.get(n)?;
-                lossy |= t.dtype != "BF16";
-                tensors.push(TensorRef { name: n.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: cstore.into(), stream: Some(si), sub: Some(k), resident: None, alias_of: None, quant: None, part: *part });
+                lossy |= t.dtype != "BF16" && !ck.is_lowbit(t);
+                let store = if ck.is_lowbit(t) { ck.lowbit_store(t) } else { cstore };
+                tensors.push(TensorRef { name: n.clone(), shape: t.shape.clone(), src_dtype: t.dtype.clone(), store: store.into(), stream: Some(si), sub: Some(k), resident: None, alias_of: None, quant: None, part: *part });
             }
             w.put(&blobs, raw, Role::Expert, Some(l), Some(e))?;
             si += 1;

@@ -39,7 +39,7 @@ enum Kind {
     Switch(usize),
 }
 
-/// expert code flag: MLX switch_mlp slice `SW + 3 e + w`
+/// expert code flag: MLX switch_mlp slice `SW + 3 e + w` (`usize::MAX`, a per-expert tensor, is above it: test both)
 const SW: usize = 1 << 40;
 
 fn i64_vec(v: Option<&Value>) -> Vec<usize> {
@@ -399,11 +399,15 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
     let mut w = Writer::new(&out.join(cube_vault::DATA))?;
     let put_mats = |w: &mut Writer, items: &[Item], role: Role, layer: Option<usize>, si: usize, tensors: &mut Vec<TensorRef>, lossy: &mut bool| -> Result<()> {
         let infos: Vec<&TensorInfo> = items.iter().map(|it| ck.get(&it.src)).collect::<Result<_>>()?;
-        *lossy |= infos.iter().any(|t| t.dtype != "BF16" && !mx.is_quant(&t.name));
+        *lossy |= infos.iter().any(|t| t.dtype != "BF16" && !mx.is_quant(&t.name) && !ck.is_lowbit(t));
         let blobs: Vec<Vec<u8>> = infos
             .par_iter()
             .zip(items.par_iter())
             .map(|(t, it)| {
+                if ck.is_lowbit(t) {
+                    let (r0, n) = it.rows.unwrap_or((0, t.matrix().0));
+                    return ck.lowbit_blob(t, r0, n);
+                }
                 if mx.is_quant(&t.name) {
                     let q = mx.qmat(&t.name)?;
                     let (r0, n) = it.rows.unwrap_or((0, q.rows));
@@ -417,7 +421,8 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         let mut raw = 0u64;
         for (k, (t, it)) in infos.iter().zip(items).enumerate() {
             let q = mx.is_quant(&t.name);
-            let mut tr = tref(t, if q { "mlxa" } else { cstore }, si, Some(k), it.rows.map(|(a, n)| [0, a, a + n]));
+            let store = if ck.is_lowbit(t) { ck.lowbit_store(t) } else if q { "mlxa" } else { cstore };
+            let mut tr = tref(t, store, si, Some(k), it.rows.map(|(a, n)| [0, a, a + n]));
             if it.name != it.src {
                 // a row slice of a fused release tensor under the name the engine reads; alias_of = its source
                 tr.name = it.name.clone();
@@ -465,7 +470,9 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         for (k, n) in sh.iter().enumerate() {
             let t = ck.get(n)?;
             let qm = if mx.is_quant(n) { Some(mx.qmat(n)?) } else { None };
-            ensure!(qm.is_some() || t.dtype == "BF16", "{n} is {}: the n-gram table must be BF16 (or MLX-quantized)", t.dtype);
+            let f8 = t.dtype == "FP8";
+            ensure!(qm.is_some() || f8 || t.dtype == "BF16", "{n} is {}: the n-gram table must be BF16, FP8 or MLX-quantized", t.dtype);
+            ensure!(!f8 || ck.nvf.f8[n].mode != 2, "{n}: an FP8 n-gram table with per-row scales is not supported");
             let rows = mx.shape(t)?[0];
             let nb = rows.div_ceil(p.block_rows);
             let blobs: Vec<Vec<u8>> = (0..nb)
@@ -475,6 +482,8 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
                     let r = p.block_rows.min(rows - r0);
                     match &qm {
                         Some(q) => mx.blob(q, r0, r),
+                        // FP8 (NVIDIA's NVFP4 release): the release's bytes, each block with the table's one scale
+                        None if f8 => ck.lowbit_blob(t, r0, r),
                         None => huff4::compress(&ck.bf16_range(t, r0 * p.dim, r * p.dim)?, r, p.dim),
                     }
                 })
@@ -485,6 +494,7 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
         }
     }
     for l in 0..nl {
+        let e_of = |c: usize| c / 3;
         let parts: Vec<(Vec<Vec<u8>>, u64)> = experts[l]
             .par_iter()
             .map(|ex| {
@@ -492,13 +502,25 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
                 let mut raw = 0u64;
                 for (n, code) in ex {
                     let t = ck.get(n)?;
-                    if *code >= SW {
+                    if *code >= SW && *code != usize::MAX {
                         // MLX switch_mlp: expert e's rows of the stacked [E, rows, cols] tensor, as released
                         let (e, wk) = ((code - SW) / 3, (code - SW) % 3);
                         let q = mx.qmat(n)?;
                         let r = if wk == 2 { hid } else { inter };
                         raw += 2 * (r * q.cols) as u64;
                         blobs.push(mx.blob(&q, e * r, r)?);
+                        continue;
+                    }
+                    if ck.is_lowbit(t) {
+                        // as released; a fused stack [E, 2I, H] / [E, H, I] gives expert e's rows
+                        let (r0, r) = match (*code == usize::MAX, code % 3) {
+                            (true, _) => (0, t.matrix().0),
+                            (false, 0) => (e_of(*code) * 2 * inter, inter),
+                            (false, 1) => (e_of(*code) * 2 * inter + inter, inter),
+                            _ => (e_of(*code) * hid, hid),
+                        };
+                        raw += 2 * (r * t.shape[t.shape.len() - 1]) as u64;
+                        blobs.push(ck.lowbit_blob(t, r0, r)?);
                         continue;
                     }
                     let (bits, r, c) = if *code == usize::MAX {
@@ -524,18 +546,18 @@ pub fn pack_qwen4(ck: &Checkpoint, model: &Path, out: &Path, opt: &Options, log:
             let si = expert_stream0 + l * ne + e;
             for (k, (n, code)) in ex.iter().enumerate() {
                 let t = ck.get(n)?;
-                if *code >= SW {
+                if *code >= SW && *code != usize::MAX {
                     let r = if (code - SW) % 3 == 2 { hid } else { inter };
                     tensors.push(tref(t, "mlxa", si, Some(k), Some([e, 0, r])));
                     continue;
                 }
-                lossy |= t.dtype != "BF16";
+                lossy |= t.dtype != "BF16" && !ck.is_lowbit(t);
                 let part = (*code != usize::MAX).then(|| match code % 3 {
                     0 => [e, 0, inter],
                     1 => [e, inter, 2 * inter],
                     _ => [e, 0, hid],
                 });
-                tensors.push(tref(t, cstore, si, Some(k), part));
+                tensors.push(tref(t, if ck.is_lowbit(t) { ck.lowbit_store(t) } else { cstore }, si, Some(k), part));
             }
             w.put(&blobs, raw, Role::Expert, Some(l), Some(e))?;
         }

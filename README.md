@@ -5,20 +5,28 @@ streaming weights from the SSD, with a native window (egui) for chat, tools, art
 
 ## Install (fresh download)
 
-1. Windows 10/11. Install Rust from https://rustup.rs (it asks for the Visual Studio C++ build tools: say yes).
-   Optional: Python 3.10+ (python.org) for the Optimizer and Skill compressor tabs; an NVIDIA driver for the GPU.
-2. Clone or unzip this repository anywhere, e.g. `git clone -b rust https://github.com/PiersPikachu/Low-Spec-Harness.git`.
-3. Double-click **first_time_setup.bat**. It checks the tools, builds (several minutes the first time), creates `data\`
-   and makes every setting fit the folder it is in. Moved or copied the folder later? Run it again - the window also
-   does it by itself when it starts in a new place (settings that pointed inside the old folder are moved to the new
-   one; ones that point at things that do not exist here go back to their defaults; nothing outside the folder is
-   written).
+1. Windows 10/11. What each tool is for:
+
+   | Tool | Needed for | Without it |
+   |---|---|---|
+   | Rust (https://rustup.rs; say yes to the Visual Studio C++ build tools it asks for) | building the harness | nothing runs |
+   | NVIDIA driver + CUDA 12 toolkit (https://developer.nvidia.com/cuda-downloads; it puts NVRTC, `nvrtc64_120_0.dll`, on PATH) | the GPU: experts and the output layer in VRAM, decode attention on the GPU, fast reload, GPU engines for dense models | models run on the CPU |
+   | Python 3.10+ (https://python.org) | plugins (the web tool, plugins the model writes), MCP-enabled artifacts, the Optimizer and Skill compressor tabs | those features are off |
+   | WSL (optional) | your own SearXNG search engine, the artifact sandbox | web search uses keyless pages; artifact code runs on this PC |
+
+2. Clone or unzip this repository anywhere: `git clone https://github.com/PiersPikachu/Low-Spec-Harness.git`.
+3. Double-click **first_time_setup.bat**. It checks the tools (and says what is missing and what that turns off),
+   builds (several minutes the first time), creates `data\` and makes every setting fit the folder it is in. After a
+   `git pull` run it again: it rebuilds when the source changed since the last build (`build.bat` records the commit it
+   built in `data\build_rev.txt`). Moved or copied the folder later? Run it again - the window also does it by itself
+   when it starts in a new place (settings that pointed inside the old folder are moved to the new one; ones that point
+   at things that do not exist here go back to their defaults; nothing outside the folder is written).
 4. **run.bat** starts the window. Models tab: find a model and install it (converted into a lossless vault in
-   `data\vaults`). Models, conversations, skills, artifacts and logs live in `data\`, which is never in git.
+   `data\vaults`). Models, conversations, chat ledgers, skills, artifacts and logs live in `data\`, which is never in git.
 
 ```
-first_time_setup.bat       once after downloading or moving the folder (checks, build, `cube setup`) (log: data\logs\first_time_setup_log.txt)
-build.bat                  build everything (cargo) + unit tests        (log: data\logs\build_log.txt)
+first_time_setup.bat       after downloading, pulling or moving the folder (checks, build if needed, `cube setup`) (log: data\logs\first_time_setup_log.txt)
+build.bat                  build everything (cargo) + unit tests        (log: data\logs\build_log.txt); CUBE_NVCC=1: GPU kernels by nvcc (no fast reload)
 run.bat                    start the window (target\release\cube-harness.exe)
 target\release\cube.exe     command line (below)
 scripts\searxng\           your own SearXNG search engine in WSL for the web plugin: searxng_setup / _start / _stop /
@@ -45,8 +53,15 @@ scripts\checks\            checks you run on your machine, each writing data\log
   qwen4_verify_cost.bat [V]  Qwen4: cost of checking a block of 8 drafted tokens vs one token (speculative decoding)
   adapter_check.bat [CK] [V] [A] an architecture file on a real model: pack --arch, verify-source, vs the native vault
   adapter_gates.bat [TYPE]   parity gates of the architecture files against transformers (needs .venv)
+  keel_recall.bat [V [HD [N]]]  KEEL's query-hidden recall test on real vaults (gpt-oss-20b, Qwen4-35B-A3B)
+  kv_bench.bat [V [CTXS]]    the KV device (decode attention on the GPU, fp16 rows or KEEL codes) vs the CPU
+  qwen4_mlx_check.bat        Qwen4 MLX affine releases (MLXA) on the tiny fixture: pack, byte-exact, engine vs float64
+  qwen4_serve_check.bat [V] [N]  N greedy tokens from a packed Qwen4 vault over the serve protocol, then through chat
+  qwen4_ctx_bench.bat [V]    the same Qwen4 chat at context 50000 / 16384 / 4096: KV RAM vs expert-cache RAM
+scripts\qwen4_mlx_get.bat  Qwen4-35B-A3B as unsloth's MLX 4-bit release: download, pack (byte-exact), verify, 64 tokens
 scripts\adapter\           venv_setup.bat: .venv with torch (CPU) + transformers 5.26.0 for the parity gates (~1 GB)
-tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h
+tools\                     developer tools: parity_vs_c.py (bit-exact against the C engine), win_shim.h; keel\ (KEEL
+                           recall and KV benches), qwen4\ (fixtures and reference generators)
 crates\  docs\             the source and the vault format spec
 data\                      everything the harness writes (created on first run; not in git): settings, vaults,
                            conversations, skills, plugins, artifacts, logs\ (app and script logs), searxng\saved\
@@ -60,8 +75,8 @@ harness folder first. Set `CUBE_NOPAUSE=1` to skip the final pause (the app does
 |---|---|
 | `cube-vault` | the vault format: v8 manifest (`vault.cv8`, spec in `docs/VAULT_V8.md`) + `vault.bin`; reads v3–v7 vaults (`vault.idx`) directly and converts them in place without touching the weights; huffman4 / rans4 / MXF4 / MXF2 codecs |
 | `cube-pack` | lossless packer for Hugging Face checkpoints (dense Qwen2/3, Llama, Mistral; Qwen3-MoE; Qwen4-MoE; gpt-oss with MXF2 experts) |
-| `cube-engine` | CPU engine: streaming with pinned-RAM budget and one-ahead prefetch, MoE expert cache (keeps the most-used experts), fp32/fp16 KV, sliding-window rings; AVX2/FMA kernels; the `nvme_engine_u` serve protocol |
-| `cube-gpu` | CUDA engine (cudarc): weights stay compressed in VRAM; GPU-resident mode and split mode (first N layers on the GPU) |
+| `cube-engine` | CPU engine: streaming with pinned-RAM budget and one-ahead prefetch, MoE expert cache (keeps the most-used experts), fp32/fp16 KV, sliding-window rings, the KEEL KV codec, the conversation ledger; AVX2/FMA kernels; the `nvme_engine_u` serve protocol |
+| `cube-gpu` | CUDA engine (cudarc, kernels compiled by NVRTC): weights stay compressed in VRAM; GPU-resident mode and split mode (first N layers on the GPU); VRAM expert tiers; the KV device (decode attention on the GPU); the layer-major rebuild (a whole gpt-oss prompt on the GPU) |
 | `cube-core` | tokenizer + chat templates, reply parsing (harmony / `<think>` / `<tool_call>`), tools, skills, conversations, the reply loop, Hugging Face hub, model folders |
 | `cube-cli` | `cube.exe` |
 | `cube-app` | `cube-harness.exe`, the window |
@@ -74,10 +89,59 @@ cube convert --single <vault> <out.cv8>  one-file vault (streams copied byte for
 cube pack <model_dir> <vault> [--rans4] [--mxf4]
 cube verify-source <vault> <model_dir>   every tensor of a vault vs its source checkpoint
 cube serve <vault> [--ctx N] [--kv16] [--gpu | --gpu-layers N] ...   nvme_engine_u protocol on stdin/stdout
-cube chat <vault> [--prompt TEXT] [--tools a,b] [--think]
+cube chat <vault> [--prompt TEXT] [--tools a,b] [--think] [--ctx N] [--max-new N] [--continues N] [--conv ID]
+          [--fast-reload auto|off] [--keel auto|off|LK,LV[,S,W][,post]] [--kv-dev auto|on|off] [--greedy on|off|auto]
 cube bench <vault> [--prompt N] [--tokens N]
 cube gpu-check <vault>
+cube ledger-check <vault> [--keel SPEC] [--kv16] [--n N] [--corrupt] [--expert-mb MB] [--dev-experts-cpu N]
+                                         save -> reset -> load the KV cache: next-token logits bit-identical, warm-up placement
+cube memory-check <vault>                conversation memory on a small context: a summary replaces the oldest batch
+cube rebuild <vault> [--tokens 4096,32768] [--check N]   the GPU layer-major rebuild (gpt-oss): speed, logits vs the CPU
 ```
+
+## Long conversations: KV cache, ledger, memory
+
+In Settings (Config keys in brackets; most are under *Memory & KV cache*). Numbers: gpt-oss-20b on an RTX 3060 Laptop (6 GB), 16K
+context, a 3,226-token prompt, 48 greedy tokens, unless said otherwise.
+
+* **Decode attention on the GPU** (`kv_dev`, default `auto`): the full-attention layers' KV rows in VRAM, fp16. `auto`
+  turns it on with a CUDA device when it takes at most a third of the VRAM (gpt-oss-20b on 6 GB: up to about 64K
+  tokens of context). Measured with a 3,397-token prompt: 5.81 tok/s and 147 s to read the prompt, against 3.69 tok/s
+  and 246 s with attention on the CPU, the same answer word for word. At 64K context (2,055 MB of VRAM, 149 instead of
+  309 VRAM expert slots) still 4.07 against 3.65 tok/s.
+* **KEEL KV codec** (`keel`, default `auto` = off): K and V coded with Lloyd-Max levels (`LK,LV[,S,W][,post]`, e.g.
+  `8,3,post` for gpt-oss: post-RoPE keys), decode attention from the codes on the GPU. Off by default: with
+  `8,3,post` decode was 5.62 / 4.91 tok/s and the answers changed between runs, while fp16 attention is as fast and
+  exact; the KV device takes the same VRAM either way.
+* **Chat ledger** (`kv_ledger` on, `ledger_mb` 20000): after every reply the chat's KV cache is saved to
+  `data\kv_ledger\<chat>` in batches of 32,000 tokens (only changed batches are rewritten; KEEL-coded rows stored coded,
+  5.8x smaller). On the chat's next prompt - after a restart, a model reload or another chat - it is loaded instead of
+  read again: the 3,226-token prompt in 0.1-0.2 s, the whole 48-token turn in 9.0 s instead of 148-152 s, the same
+  answer word for word. Restores are bit-identical (`cube ledger-check`); sliding-window layers and KEEL rows come back
+  at the restore points saved at the end of each prompt. The oldest chats' ledgers go first past `ledger_mb`.
+* **Expert warm-up** after a ledger load or fast reload (MoE): the experts this chat uses most go into VRAM first
+  (3.4 GB in 1.4 s), RAM's share is read in the background, most-used first, while decoding starts (3.2-3.3 s). A
+  restored chat decoded at 6.8-6.9 tok/s (6.55 tok/s after reading the prompt on the CPU at the end of the same run), with 79-80%
+  of expert uses in VRAM. The drive sets the pace (2.4 GB/s here, 8 or 16 reading threads alike). `CUBE_WARM=bg=0`
+  fills RAM before decoding instead (7.69 tok/s, but the turn took 10.4 s instead of 9.0 s).
+* **Fast reload** (`fast_reload`, default `auto`): more than 512 new prompt tokens on gpt-oss are read by the GPU
+  layer-major rebuild: 3,225 tokens in 5.3-6.0 s instead of 139-162 s. It rounds activations to fp16, so the answer
+  can be worded differently from a CPU read (a ledger restore is exact).
+* **Conversation memory** (`memory_batch` 32000, `memory_tokens` 1200): when a chat outgrows the context, the model
+  summarises its oldest batch of up to 32,000 tokens into a running summary that rides in the system prompt; batches
+  are summarised one after another, the messages stay in the chat below a divider, the full text is archived.
+  Checked on a tiny model (`cube memory-check`), not yet on a real one.
+* **Auto-continue** (`max_continues`, default 3): a reply cut at the token limit continues by itself up to N times.
+  32 tokens + 2 continues gave exactly the same text as one 96-token reply.
+
+## Plugins the model writes, MCP-enabled artifacts
+
+* `harness_dev write_plugin` (a Python module with NAME, DESCRIPTION, PARAMETERS and `run(**args)`) follows
+  *Model may run artifact code* (`artifact_run_by_model`): `ask` shows the code in an approval card, `auto` installs it,
+  `off` saves it for review in the Plugins tab. An allowed plugin can be called in the same reply and stays on.
+* An artifact whose main file is an MCP server (Python: `from cube_mcp import tool, serve`) becomes a set of tools:
+  `artifact(action='mcp_enable')` declares and starts it; its tools are `mcp__art-<artifact>__<tool>`, called one after
+  another. A skill with `artifact: <name>` in its front matter starts the server whenever the skill is used.
 
 ## What is verified
 
@@ -321,6 +385,40 @@ if still downloaded, stays and can be compressed again. Both ask first (path, si
 (no Recycle Bin), unload the chat model first (Windows cannot delete files the engine holds open), and clear Config's
 chat model when it was the deleted vault. They refuse anything that is not one model inside a folder: a model folder
 itself, the harness folder, `data`, a drive root, a vault given as a checkpoint or the reverse.
+
+## NVFP4 and FP8 checkpoints
+
+`cube pack` takes NVFP4 releases as they are, for every built-in model type (dense, Qwen3-MoE, Qwen4-MoE, gpt-oss;
+the architecture-file packer takes them too, not checked yet):
+* **NVIDIA ModelOpt** (`quant_algo` NVFP4, W4A16_NVFP4, MIXED_PRECISION): `weight` (two FP4 codes per byte),
+  `weight_scale` (FP8 E4M3 per 16 weights), `weight_scale_2` (per tensor). gpt-oss stacks: `gate_up_proj` +
+  `.weight_scale` (+ `.nvfp4_layout`), or input-major `gate_up_proj_weight_scale`.
+* **compressed-tensors** (`nvfp4-pack-quantized`, `mixed-precision`): `weight_packed`, `weight_scale`, `weight_global_scale`.
+* **FP8 E4M3 weights** next to them (NVIDIA's Qwen4 n-gram tables, RedHatAI's Qwen4 DeltaNet / shared-expert / indexer
+  projections, ModelOpt FP8, compressed-tensors `float-quantized`): one scale per tensor or per output row.
+  Block-wise FP8 (`weight_scale_inv`) is refused.
+* Codes and scales go into the vault byte for byte (`NVF4` / `F8E4` blobs); `verify-source` compares every byte. Activation
+  and KV-cache scales are dropped (the engine computes in f32 and keeps its own KV cache).
+* Kernels: CPU (AVX2 + FMA, and portable), GPU matvec / embedding / matrix offload / output layer / Qwen expert tier,
+  the gpt-oss VRAM expert tier (`nvf_mv`) and the device forward and KV rebuild (`hgemm_nv` / `hgemv_nv`: tensor-core
+  GEMMs that read the NVF4 blob in place; the per-tensor scale goes on the sums).
+* Refused: exports whose 16-weight blocks run along the output axis (shanjiaz/gpt-oss-20b-nvfp4-modelopt).
+
+Checked here:
+* Headers of 11 public releases: 10 normalize (Llama-3.1-8B, Qwen3-8B, Qwen3-30B-A3B, Qwen4-35B-A3B from NVIDIA and
+  RedHatAI, gpt-oss-20b / 120b stacks), 1 refused (output-axis blocks).
+* Tiny fixtures in each layout (ModelOpt, compressed-tensors, both gpt-oss stacks, NVIDIA- and RedHatAI-style Qwen4),
+  each with a bf16 twin holding exactly the dequantized weights: engine logits relL2 1.4e-7 to 1.9e-6 against the twin,
+  greedy tokens identical; against transformers f32 on the twin 1.4e-6 (dense), 3.1e-7 / 2.6e-7 (Qwen4); verify-source
+  0 mismatches; the expert-tier stand-in (`--dev-experts-cpu`) bit-identical on NVFP4 experts.
+* GPU kernels: every new kernel run in a CPU emulator against float64 references (relL2 ≤ 1.2e-7; embedding and
+  unpack bit-exact); a wrong block scale makes it FAIL.
+* On the RTX 3060 Laptop (`scripts\checks\nvfp4_check.bat`, low-bit vault on the GPU path vs its bf16 twin on the CPU,
+  48-token prompt, 24 greedy tokens): GPU-resident dense 4.7e-6 / 1.8e-6, split mode 4.8e-6, matrix offload 1.9e-6,
+  Qwen3-MoE expert tier 3.8e-7, gpt-oss expert tier (`nvf_mv`) 2.3e-7 for both stacks, NVFP4 attention 2.5e-7, Qwen4
+  VRAM tiers 1.6e-7 (both layouts), all greedy tokens identical; gpt-oss device forward (fp16 activations) 3.3e-4,
+  tokens identical; KV rebuild vs a CPU prefill: logits 3.3e-4 fast / 1.8e-4 precise, K/V rows ≤ 5.9e-4, 0 routing
+  flips; kernel check `hgemm_nv` vs `nvf_mv` fp32 8.2e-8. Windows pack + verify-source: 0 mismatches on all 8.
 
 ## Qwen4-MoE (Qwen4-35B-A3B, text)
 

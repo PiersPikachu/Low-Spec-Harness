@@ -98,7 +98,8 @@ fn read_into(v: &Vault, direct: Option<&cube_vault::Direct>, si: usize, dst: &mu
 /// [gate_up, bias, down, bias] device addresses of an expert stream `b` copied to `addr`
 fn expert_addrs(b: &[u8], addr: u64, l: usize) -> Result<[u64; 4]> {
     let sb = stream::sub_blobs(b)?;
-    ensure!(sb.len() == 4 && sb[0].starts_with(b"MXF") && sb[2].starts_with(b"MXF") && sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 "), "layer {l}: not a gpt-oss MXFP4 expert stream");
+    ensure!(sb.len() == 4 && sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 "), "layer {l}: not a gpt-oss expert stream");
+    gptoss_expert_kind(sb[0], sb[2]).with_context(|| format!("layer {l}"))?;
     Ok([addr + stream::sub_offset(b, 0), addr + stream::sub_offset(b, 1) + 8, addr + stream::sub_offset(b, 2), addr + stream::sub_offset(b, 3) + 8])
 }
 
@@ -322,6 +323,8 @@ pub struct GpuLm {
     // diagnostics: rows at or below `small` take the decode kernels (CUBE_LM_SMALL); trace the first `trace` small calls
     // (CUBE_LM_TRACE); the last large pass's final attention sub-chunk (q0, rows) for `selfcheck`
     small: usize,
+    /// NVFP4 experts (hgemm_nv / hgemv_nv), else MXFP4 (hgemm_mx / hgemv_mx)
+    nv: bool,
     trace: usize,
     traced: usize,
     tracing: bool,
@@ -439,12 +442,8 @@ fn stream_mats(mem: &mut Mem, v: &Vault, si: usize, codec: Codec) -> Result<Vec<
 
 /// Decode matrix `d` (huffman4 / rans4) into `dst` (fp16, or fp32 when `f32o`) on stream `s`.
 fn unpack_on(k: &Kernels, s: CUstream, d: &DMat, dst: u64, f32o: i32, bad: u64) -> Result<()> {
-    if d.r > 0 {
-        let chains = 4 * ((d.rows + d.r - 1) / d.r) as u32;
-        launch_s(k, s, "unpack_rans_n", (chains.div_ceil(128), 1), 128, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, d.r, dst, f32o, bad])
-    } else {
-        launch_s(k, s, "unpack_huff_n", ((d.rows as u32).div_ceil(16), 1), 64, args![d.es, d.off, d.sm, d.tab, d.rows, d.cols, dst, f32o, bad])
-    }
+    let (name, grid, block, a) = unpack_launch(d, dst, f32o, bad);
+    launch_s(k, s, name, grid, block, a)
 }
 
 impl GpuLm {
@@ -457,13 +456,20 @@ impl GpuLm {
         let m = e.m.clone();
         ensure!(m.arch == Arch::Gptoss, "the device forward runs gpt-oss only");
         let g = m.gptoss.clone().context("gpt-oss metadata")?;
-        ensure!(!g.bf16_experts, "MXFP4 experts only");
+        ensure!(!g.bf16_experts, "MXFP4 / NVFP4 experts only");
         let mo = m.moe.clone().context("experts")?;
         let (hid, hd, nh, nkv, nl) = (m.hidden, m.head_dim, m.heads, m.kv_heads, m.layers);
         let (qd, kvd, inter, ne, kk) = (nh * hd, nkv * hd, mo.inter, mo.experts, mo.top_k);
         ensure!(hd == 64 && nh == 8 * nkv && hid % 32 == 0 && inter % 32 == 0 && hid <= 4096 && ne <= 128 && kk <= 8, "unsupported shapes");
         ensure!(m.layer_resident.q_norm.is_none() && m.layer_resident.router_bias.is_some(), "unsupported layer layout");
         ensure!(matches!(m.codec, Codec::Huff4 | Codec::Rans4), "huffman4 / rans4 dense matrices only");
+        // experts as released: MXFP4 / MXF2 or NVFP4 (one kind per vault)
+        let nv = {
+            let b = e.vault.read_stream(mo.expert_stream0)?;
+            let sb = stream::sub_blobs(&b)?;
+            ensure!(sb.len() == 4, "not a gpt-oss expert stream");
+            gptoss_expert_kind(sb[0], sb[2])?
+        };
         let gpu_ = gpu().context("no CUDA device")?;
         ensure!(gpu_.cc.0 >= 8 && PTX_BUILT.trim().is_empty(), "needs an sm_80+ GPU with NVRTC-compiled kernels");
         ce(gpu_.ctx.bind_to_thread())?;
@@ -759,6 +765,7 @@ impl GpuLm {
             direct: mdirect,
             dscratch,
             small: envn("CUBE_LM_SMALL", SMALL),
+            nv,
             trace: envn("CUBE_LM_TRACE", 0),
             traced: 0,
             tracing: false,
@@ -791,14 +798,16 @@ impl GpuLm {
     }
 
     /// C (+)= A (M rows, fp16; row r = A[arow[r]] when arow != 0) . B^T, B fp16 [N][K] (`mx` = false) or an MXFP4 / MXF2
-    /// sub-blob; the M <= 16 kernels for decode rows (same bits as the tiled kernel)
+    /// / NVF4 sub-blob (the vault's expert kind); the M <= 16 kernels for decode rows (same bits as the tiled kernel)
     #[allow(clippy::too_many_arguments)]
     fn gemm(&self, mx: bool, a: u64, lda: usize, arow: u64, b: u64, m_: usize, n_: usize, k_: usize, c: u64, ldc: usize, bias: u64, mode: i32, crow: u64, cw: u64, hh: u64, ldh: usize) -> Result<()> {
         let small = m_ <= self.small.min(SMALL);
         let name = match (mx, small) {
             (false, false) => "hgemm",
+            (true, false) if self.nv => "hgemm_nv",
             (true, false) => "hgemm_mx",
             (false, true) => "hgemv",
+            (true, true) if self.nv => "hgemv_nv",
             (true, true) => "hgemv_mx",
         };
         let grid = if small { ((n_ as u32).div_ceil(32), 1) } else { ((m_ as u32).div_ceil(128), (n_ as u32).div_ceil(128)) };
@@ -1206,7 +1215,7 @@ impl GpuLm {
                     ce(unsafe { cu::memcpy_htod_sync(self.slots[slot], b) })?;
                     self.st_up[kind][1] += b.len() as u64;
                     let sb = stream::sub_blobs(b)?;
-                    ensure!(sb.len() == 4 && sb[0].starts_with(b"MXF") && sb[2].starts_with(b"MXF") && sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 "), "layer {l}: not a gpt-oss MXFP4 expert stream");
+                    ensure!(sb.len() == 4 && sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 ") && gptoss_expert_kind(sb[0], sb[2])? == self.nv, "layer {l}: not a gpt-oss expert stream of this vault's kind");
                     let sbase = self.slots[slot];
                     let a = [sbase + stream::sub_offset(b, 0), sbase + stream::sub_offset(b, 1) + 8, sbase + stream::sub_offset(b, 2), sbase + stream::sub_offset(b, 3) + 8];
                     self.owner[slot] = Some((l, need[i]));
@@ -1262,7 +1271,7 @@ impl GpuLm {
                 self.st_scopy += b.len() as u64;
                 self.st_up[kind][1] += b.len() as u64;
                 let sb = stream::sub_blobs(&b)?;
-                ensure!(sb.len() == 4 && sb[0].starts_with(b"MXF") && sb[2].starts_with(b"MXF") && sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 "), "layer {l}: not a gpt-oss MXFP4 expert stream");
+                ensure!(sb.len() == 4 && sb[1].starts_with(b"F32 ") && sb[3].starts_with(b"F32 ") && gptoss_expert_kind(sb[0], sb[2])? == self.nv, "layer {l}: not a gpt-oss expert stream of this vault's kind");
                 let base = self.slots[slot];
                 let a = [base + stream::sub_offset(&b, 0), base + stream::sub_offset(&b, 1) + 8, base + stream::sub_offset(&b, 2), base + stream::sub_offset(&b, 3) + 8];
                 self.owner[slot] = Some((l, need[i]));
@@ -1511,13 +1520,34 @@ impl GpuLm {
             let n_ = 2 * inter;
             let (c1, c2, c3) = (tmp.alloc(m_ * n_ * 4)?, tmp.alloc(m_ * n_ * 4)?, tmp.alloc(m_ * n_ * 4)?);
             let w16 = tmp.alloc(n_ * hid * 2)?;
-            self.run("hgemm_mx", (1, (n_ as u32).div_ceil(128)), 256, args![self.xn, hid as i32, 0u64, a[0], hid as i32, m_ as i32, n_ as i32, hid as i32, c1, n_ as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, self.lim, self.al])?;
-            self.run("hgemv_mx", ((n_ as u32).div_ceil(32), 1), 128, args![self.xn, hid as i32, 0u64, a[0], hid as i32, m_ as i32, n_ as i32, hid as i32, c2, n_ as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, self.lim, self.al])?;
-            self.run("mx_dequant", (((n_ * hid / 8) as u32).div_ceil(256), 1), 256, args![a[0], n_ as i32, hid as i32, w16, self.bad])?;
-            self.run("hgemm", (1, (n_ as u32).div_ceil(128)), 256, args![self.xn, hid as i32, 0u64, w16, hid as i32, m_ as i32, n_ as i32, hid as i32, c3, n_ as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, self.lim, self.al])?;
-            ce(unsafe { cu::stream::synchronize(self.s) })?;
-            out += &line(&format!("expert ({le},{ee}) gate_up, 16 rows: hgemm_mx vs mx_dequant + hgemm"), cmp32(c1, c3, m_ * n_)?);
-            out += &line(&format!("expert ({le},{ee}) gate_up, 16 rows: hgemv_mx vs mx_dequant + hgemm"), cmp32(c2, c3, m_ * n_)?);
+            let (gm, gv) = if self.nv { ("hgemm_nv", "hgemv_nv") } else { ("hgemm_mx", "hgemv_mx") };
+            self.run(gm, (1, (n_ as u32).div_ceil(128)), 256, args![self.xn, hid as i32, 0u64, a[0], hid as i32, m_ as i32, n_ as i32, hid as i32, c1, n_ as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, self.lim, self.al])?;
+            self.run(gv, ((n_ as u32).div_ceil(32), 1), 128, args![self.xn, hid as i32, 0u64, a[0], hid as i32, m_ as i32, n_ as i32, hid as i32, c2, n_ as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, self.lim, self.al])?;
+            if self.nv {
+                // NVFP4: the per-tensor scale is applied to the sums, so a dequantized fp16 copy is not the reference;
+                // the reference is the fp32 kernel of the VRAM expert tier on the same fp16 inputs widened to fp32
+                let xs = tmp.alloc(m_ * hid * 4)?;
+                let mut h16 = vec![0u16; m_ * hid];
+                ce(unsafe { cu::memcpy_dtoh_sync(&mut h16[..], self.xn) })?;
+                let xf: Vec<f32> = h16.iter().map(|&x| cube_engine::kernels::f16_to_f32(x)).collect();
+                ce(unsafe { cu::memcpy_htod_sync(xs, &xf[..]) })?;
+                self.run("nvf_mv", ((n_ as u32).div_ceil(8), 1), 256, args![a[0], n_ as i32, hid as i32, xs, c3, m_ as i32])?;
+                ce(unsafe { cu::stream::synchronize(self.s) })?;
+                out += &line(&format!("expert ({le},{ee}) gate_up NVFP4, 16 rows: hgemv_nv vs hgemm_nv"), cmp32(c2, c1, m_ * n_)?);
+                // fp32 sums in another order: a relative error, not bits
+                let (mut x, mut y) = (vec![0f32; m_ * n_], vec![0f32; m_ * n_]);
+                ce(unsafe { cu::memcpy_dtoh_sync(&mut x[..], c1) })?;
+                ce(unsafe { cu::memcpy_dtoh_sync(&mut y[..], c3) })?;
+                let (e2, n2) = x.iter().zip(&y).fold((0f64, 0f64), |a, (p, q)| (a.0 + ((p - q) as f64).powi(2), a.1 + (*q as f64).powi(2)));
+                let rel = (e2 / n2.max(1e-30)).sqrt();
+                out += &format!("SELFCHECK expert ({le},{ee}) gate_up NVFP4, 16 rows: hgemm_nv vs fp32 nvf_mv: rel L2 {rel:.2e} -> {}\n", if rel < 1e-5 { "close" } else { "FAR" });
+            } else {
+                self.run("mx_dequant", (((n_ * hid / 8) as u32).div_ceil(256), 1), 256, args![a[0], n_ as i32, hid as i32, w16, self.bad])?;
+                self.run("hgemm", (1, (n_ as u32).div_ceil(128)), 256, args![self.xn, hid as i32, 0u64, w16, hid as i32, m_ as i32, n_ as i32, hid as i32, c3, n_ as i32, 0u64, 0i32, 0u64, 0u64, 0u64, 0i32, self.lim, self.al])?;
+                ce(unsafe { cu::stream::synchronize(self.s) })?;
+                out += &line(&format!("expert ({le},{ee}) gate_up, 16 rows: hgemm_mx vs mx_dequant + hgemm"), cmp32(c1, c3, m_ * n_)?);
+                out += &line(&format!("expert ({le},{ee}) gate_up, 16 rows: hgemv_mx vs mx_dequant + hgemm"), cmp32(c2, c3, m_ * n_)?);
+            }
         }
         // attention: q16 holds the last layer's Q of the last large pass's final sub-chunk (positions q0..q0+nc)
         let (q0, nc) = self.last_chunk;

@@ -1079,6 +1079,45 @@ __device__ __forceinline__ u32 mx_pair(u32 byte, float sc, const float *lut) {
 }
 #define MXF4_LUT {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f}
 
+// NVF4 / F8E4 headers (see the NVFP4 section at the end)
+__device__ __forceinline__ float e4m3f(u32 b) {
+    const u32 e = (b >> 3) & 15u, m = b & 7u;
+    float v;
+    if (e == 0u) v = ldexpf((float)m, -9);
+    else if (e == 15u && m == 7u) v = __int_as_float(0x7fc00000);
+    else v = ldexpf((float)(8u + m), (int)e - 10);
+    return (b & 0x80u) ? -v : v;
+}
+__constant__ float NV_FP4[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+struct NvH { const u8 *c; const u8 *s; int scols; float g; int kind; };
+__device__ __forceinline__ NvH nv_hdr(const u8 *sub) {
+    NvH h;
+    const u32 rows = ld4(sub + 4), cols = ld4(sub + 8), graw = ld4(sub + 24);
+    h.kind = sub[12];
+    h.g = sub[13] ? __uint_as_float((graw & 0xffffu) << 16) : __uint_as_float(graw);
+    h.scols = (int)ld4(sub + 20);
+    h.c = sub + 32;
+    h.s = sub + 32 + (u64)rows * (cols / 2);
+    return h;
+}
+__device__ __forceinline__ float nv_g(const NvH &h, float v) { return h.kind ? __fdiv_rn(v, h.g) : __fmul_rn(v, h.g); }
+struct F8H { const u8 *c; const u8 *s; int mode, sbf; };
+__device__ __forceinline__ F8H f8_hdr(const u8 *sub) {
+    F8H h;
+    const u32 rows = ld4(sub + 4);
+    h.mode = sub[12];
+    h.sbf = sub[13];
+    const u32 w = h.sbf ? 2u : 4u, n = h.mode == 0 ? 0u : h.mode == 1 ? 1u : rows;
+    h.s = sub + 16;
+    h.c = sub + 16 + ((n * w + 3u) & ~3u);
+    return h;
+}
+__device__ __forceinline__ float f8_scale(const F8H &h, int r) {
+    if (h.mode == 0) return 1.0f;
+    const int i = h.mode == 1 ? 0 : r;
+    return h.sbf ? __uint_as_float((u32)(h.s[2 * i] | (h.s[2 * i + 1] << 8)) << 16) : __uint_as_float(ld4(h.s + 4 * i));
+}
+
 // MX = 1: B is an MXFP4 / MXF2 sub-blob (N rows x K), decoded into the B tile (one 32-weight block per row and k-tile);
 // the fp16 values are mx_dequant's, so the products are hgemm-on-mx_dequant's bit for bit.
 template <int MX>
@@ -1106,17 +1145,26 @@ __device__ __forceinline__ void hg_body(const u16 *__restrict__ A, int lda, cons
         bb[i] = gn < N ? 16 : 0;
         so[i] = r * HG_S + kc;
     }
-    // MX: thread = (B row tid / 2, half of the 32-weight block)
+    // MX: thread = (B row tid / 2, half of the 32-weight block); MX = 2 (NVF4): the half is one 16-weight block
     const int mrow = tid >> 1, mh = tid & 1, mgn = n0 + mrow;
     MxR mr;
+    NvH nh;
+    const u32 *nw = nullptr;
+    const u8 *ns = nullptr;
     u32 mw0 = 0, mw1 = 0;
     float msc = 0.f;
     if (MX) {
         if (tid < 16) { const float F[16] = MXF4_LUT; mlut[tid] = F[tid]; }
-        if (mgn < N) mr = mx_row((const u8 *)Bv, N, K, mgn);
+        if (MX == 2) {
+            nh = nv_hdr((const u8 *)Bv);
+            if (mgn < N) { nw = (const u32 *)(nh.c + (u64)mgn * (K >> 1)); ns = nh.s + (u64)mgn * nh.scols; }
+        } else if (mgn < N) mr = mx_row((const u8 *)Bv, N, K, mgn);
     }
     auto mx_load = [&](int kt) {
-        if (mgn < N) { mw0 = mr.w[kt * 4 + mh * 2]; mw1 = mr.w[kt * 4 + mh * 2 + 1]; msc = ldexpf(1.0f, mx_e8(mr, kt) - 127); }
+        if (mgn < N) {
+            if (MX == 2) { mw0 = nw[kt * 4 + mh * 2]; mw1 = nw[kt * 4 + mh * 2 + 1]; msc = e4m3f(ns[kt * 2 + mh]); }
+            else { mw0 = mr.w[kt * 4 + mh * 2]; mw1 = mr.w[kt * 4 + mh * 2 + 1]; msc = ldexpf(1.0f, mx_e8(mr, kt) - 127); }
+        }
     };
     auto mx_store = [&](u16 *bs) {
         uint4 q0, q1;
@@ -1184,7 +1232,11 @@ __device__ __forceinline__ void hg_body(const u16 *__restrict__ A, int lda, cons
 #pragma unroll
                 for (int ni = 0; ni < 4; ni++) {
                     const int c = n0 + wn + ni * 8 + 2 * t;
-                    if (c < N) hg_out(mode, acc[mi][ni][2 * hf], acc[mi][ni][2 * hf + 1], bias, c, C, ldc, r, crow, cw, H, ldh, lim, al);
+                    if (c < N) {
+                        float v0 = acc[mi][ni][2 * hf], v1 = acc[mi][ni][2 * hf + 1];
+                        if (MX == 2) { v0 = nv_g(nh, v0); v1 = nv_g(nh, v1); }
+                        hg_out(mode, v0, v1, bias, c, C, ldc, r, crow, cw, H, ldh, lim, al);
+                    }
                 }
             }
         }
@@ -1196,6 +1248,7 @@ __device__ __forceinline__ void hg_body(const u16 *__restrict__ A, int lda, cons
 #define HG_PASS A, lda, arow, B, ldb, M, N, K, C, ldc, bias, mode, crow, cw, H, ldh, lim, al
 extern "C" __global__ void __launch_bounds__(256) hgemm(HG_ARGS) { hg_body<0>(HG_PASS); }
 extern "C" __global__ void __launch_bounds__(256) hgemm_mx(HG_ARGS) { hg_body<1>(HG_PASS); }
+extern "C" __global__ void __launch_bounds__(256) hgemm_nv(HG_ARGS) { hg_body<2>(HG_PASS); }
 
 // The same products for M <= 16 rows (decode): a warp per 8 output columns walks all of K in k16 steps from 0, the
 // order hgemm accumulates each element in (fragments straight from global memory); same epilogue, same bits.
@@ -1212,7 +1265,30 @@ __device__ __forceinline__ void hv_body(HG_ARGS) {
     const u16 *a0 = g < M ? A + (u64)(arow ? arow[g] : g) * lda : nullptr;
     const u16 *a1 = g + 8 < M ? A + (u64)(arow ? arow[g + 8] : g + 8) * lda : nullptr;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    if (MX) {
+    NvH nh;
+    if (MX == 2) {
+        // NVF4: the 32 weights of k-block kb are FP8 blocks 2kb (words 0, 1) and 2kb + 1 (words 2, 3)
+        nh = nv_hdr((const u8 *)B);
+        const u32 *cwd = (const u32 *)(nh.c + (u64)nb * (K >> 1));
+        const u8 *sr = nh.s + (u64)nb * nh.scols;
+        const int sh = 8 * t;
+#pragma unroll 2
+        for (int kb = 0; kb < K / 32; kb++) {
+            const u32 w0 = cwd[kb * 4], w1 = cwd[kb * 4 + 1], w2 = cwd[kb * 4 + 2], w3 = cwd[kb * 4 + 3];
+            const float s0 = e4m3f(sr[2 * kb]), s1 = e4m3f(sr[2 * kb + 1]);
+            const int k = kb * 32 + 2 * t;
+            u32 af[4], bf[2];
+            af[0] = a0 ? *(const u32 *)(a0 + k) : 0u; af[1] = a1 ? *(const u32 *)(a1 + k) : 0u;
+            af[2] = a0 ? *(const u32 *)(a0 + k + 8) : 0u; af[3] = a1 ? *(const u32 *)(a1 + k + 8) : 0u;
+            bf[0] = mx_pair((w0 >> sh) & 255u, s0, mlut); bf[1] = mx_pair((w1 >> sh) & 255u, s0, mlut);
+            mma16816(acc, af, bf);
+            af[0] = a0 ? *(const u32 *)(a0 + k + 16) : 0u; af[1] = a1 ? *(const u32 *)(a1 + k + 16) : 0u;
+            af[2] = a0 ? *(const u32 *)(a0 + k + 24) : 0u; af[3] = a1 ? *(const u32 *)(a1 + k + 24) : 0u;
+            bf[0] = mx_pair((w2 >> sh) & 255u, s1, mlut); bf[1] = mx_pair((w3 >> sh) & 255u, s1, mlut);
+            mma16816(acc, af, bf);
+        }
+        acc[0] = nv_g(nh, acc[0]); acc[1] = nv_g(nh, acc[1]); acc[2] = nv_g(nh, acc[2]); acc[3] = nv_g(nh, acc[3]);
+    } else if (MX) {
         const MxR R = mx_row((const u8 *)B, N, K, nb);
         const int sh = 8 * t;
 #pragma unroll 2
@@ -1250,6 +1326,7 @@ __device__ __forceinline__ void hv_body(HG_ARGS) {
 }
 extern "C" __global__ void __launch_bounds__(128) hgemv(HG_ARGS) { hv_body<0>(HG_PASS); }
 extern "C" __global__ void __launch_bounds__(128) hgemv_mx(HG_ARGS) { hv_body<1>(HG_PASS); }
+extern "C" __global__ void __launch_bounds__(128) hgemv_nv(HG_ARGS) { hv_body<2>(HG_PASS); }
 
 // Causal attention over a layer's K / V (fp16 [T][nkv][64]) on tensor cores (flash attention): a block = 16 query
 // positions x one KV head; warp w = query head kvh * 8 + w (the GQA group of 8 shares each K / V tile); keys in tiles of 64
@@ -1768,6 +1845,153 @@ extern "C" __global__ void __launch_bounds__(128) unpack_rans_n(const u8 *cs, co
         for (int j = k; j < cols; j += 4) {
             u32 e; RANS_STEP(xs, p, tab, e)
             rb_store(W, (u64)(r0 + i) * cols + j, bf(smr[j], e), f32out, bad);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- NVFP4 (NVF4) and FP8 (F8E4) matrices, as released
+// NVF4 sub-blob: 32-byte header ("NVF4", u32 rows, u32 cols, u8 kind, u8 g_dtype, u16, u32 scale_rows, u32 scale_cols,
+// g[4], u32), codes [rows][cols/2] (two FP4 E2M1 per byte, low nibble first), FP8 E4M3 block scales
+// [scale_rows][scale_cols] (one per 16 weights of a row). Value = fp4 * s * g (kind 0) or fp4 * s / g (kind 1);
+// fp4 * s is exact in fp16 and f32, g is applied once to a row sum (as the CPU engine does).
+// F8E4 sub-blob: 16-byte header ("F8E4", u32 rows, u32 cols, u8 mode (0 none, 1 per tensor, 2 per row), u8 s_dtype
+// (0 f32, 1 bf16), u16), scales (padded to 4 bytes), codes [rows][cols]. Value = fp8 * scale.
+// Y[t][r] (+)= bias[r] + g * sum_b s_b * sum_j fp4_j X[t][j]: 4 threads per row, thread k takes blocks k, k + 4, ...
+template <int NB> __device__ void mvb_nvf(const u8 *sub, int rows, int cols, const float *__restrict__ x, float *__restrict__ y, const float *__restrict__ bias, int acc, int n) {
+    const NvH h = nv_hdr(sub);
+    const int r = blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2), k = threadIdx.x & 3, nb = cols >> 4;
+    const bool live = r < rows;
+    float s[NB];
+#pragma unroll
+    for (int t = 0; t < NB; t++) s[t] = 0.f;
+    if (live) {
+        const u8 *cr = h.c + (u64)r * (cols >> 1), *sr = h.s + (u64)r * h.scols;
+        for (int b = k; b < nb; b += 4) {
+            const uint2 q = *(const uint2 *)(cr + 8 * b);
+            float w[16];
+#pragma unroll
+            for (int i = 0; i < 8; i++) { const u32 by = ((i < 4 ? q.x : q.y) >> (8 * (i & 3))) & 255u; w[2 * i] = NV_FP4[by & 15u]; w[2 * i + 1] = NV_FP4[by >> 4]; }
+            const float sc = e4m3f(sr[b]);
+#pragma unroll
+            for (int t = 0; t < NB; t++) {
+                if (t < n) {
+                    const float *xb = x + (u64)t * cols + 16 * b;
+                    float d = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 16; i++) d = fmaf(w[i], xb[i], d);
+                    s[t] = fmaf(sc, d, s[t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        float v = s[t]; v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (live && k == 0 && t < n) { float o = nv_g(h, v) + (bias ? bias[r] : 0.f); u64 yi = (u64)t * rows + r; if (acc) y[yi] += o; else y[yi] = o; }
+    }
+}
+extern "C" __global__ void __launch_bounds__(64) mvb_nvf1(const u8 *sub, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_nvf<1>(sub, rows, cols, x, y, bias, acc, n); }
+extern "C" __global__ void __launch_bounds__(64) mvb_nvf4(const u8 *sub, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_nvf<4>(sub, rows, cols, x, y, bias, acc, n); }
+extern "C" __global__ void __launch_bounds__(64) mvb_nvf16(const u8 *sub, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_nvf<NBMAX>(sub, rows, cols, x, y, bias, acc, n); }
+
+// Y[t][r] (+)= bias[r] + scale_r * sum_j fp8_j X[t][j]: 4 threads per row (interleaved columns)
+template <int NB> __device__ void mvb_f8(const u8 *sub, int rows, int cols, const float *__restrict__ x, float *__restrict__ y, const float *__restrict__ bias, int acc, int n) {
+    const F8H h = f8_hdr(sub);
+    const int r = blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2), k = threadIdx.x & 3;
+    const bool live = r < rows;
+    float s[NB];
+#pragma unroll
+    for (int t = 0; t < NB; t++) s[t] = 0.f;
+    if (live) {
+        const u8 *cr = h.c + (u64)r * cols;
+        for (int j = k; j < cols; j += 4) {
+            const float w = e4m3f(cr[j]);
+#pragma unroll
+            for (int t = 0; t < NB; t++) if (t < n) s[t] = fmaf(w, x[(u64)t * cols + j], s[t]);
+        }
+    }
+    const float sc = live ? f8_scale(h, r) : 0.f;
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        float v = s[t]; v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (live && k == 0 && t < n) { float o = (h.mode ? __fmul_rn(v, sc) : v) + (bias ? bias[r] : 0.f); u64 yi = (u64)t * rows + r; if (acc) y[yi] += o; else y[yi] = o; }
+    }
+}
+extern "C" __global__ void __launch_bounds__(64) mvb_f8_1(const u8 *sub, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_f8<1>(sub, rows, cols, x, y, bias, acc, n); }
+extern "C" __global__ void __launch_bounds__(64) mvb_f8_4(const u8 *sub, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_f8<4>(sub, rows, cols, x, y, bias, acc, n); }
+extern "C" __global__ void __launch_bounds__(64) mvb_f8_16(const u8 *sub, int rows, int cols, const float *x, float *y, const float *bias, int acc, int n) { mvb_f8<NBMAX>(sub, rows, cols, x, y, bias, acc, n); }
+
+// one row (token) of an NVF4 / F8E4 embedding, dequantized as the CPU engine does
+extern "C" __global__ void embed_nvf(const u8 *sub, int cols, int tok, float *out) {
+    const NvH h = nv_hdr(sub);
+    const u8 *cr = h.c + (u64)tok * (cols >> 1), *sr = h.s + (u64)tok * h.scols;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        const u32 by = cr[j >> 1];
+        out[j] = nv_g(h, __fmul_rn(NV_FP4[(j & 1) ? by >> 4 : by & 15u], e4m3f(sr[j >> 4])));
+    }
+}
+extern "C" __global__ void embed_f8(const u8 *sub, int cols, int tok, float *out) {
+    const F8H h = f8_hdr(sub);
+    const float sc = f8_scale(h, tok);
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        const float w = e4m3f(h.c[(u64)tok * cols + j]);
+        out[j] = h.mode ? __fmul_rn(w, sc) : w;
+    }
+}
+
+// NVF4 / F8E4 -> natural layout W[row][col], fp16 (counting inexact values in `bad`) or fp32: the per-tensor / row scale
+// is folded into every weight (one rounding; fp16 may not hold the result exactly - counted)
+extern "C" __global__ void __launch_bounds__(256) unpack_nvf_n(const u8 *sub, int rows, int cols, void *W, int f32out, int *bad) {
+    const NvH h = nv_hdr(sub);
+    const int nb = cols >> 4;
+    const u64 gi = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (gi >= (u64)rows * nb) return;
+    const int r = (int)(gi / nb), b = (int)(gi % nb);
+    const u8 *cr = h.c + (u64)r * (cols >> 1) + 8 * b;
+    const float sc = e4m3f(h.s[(u64)r * h.scols + b]);
+    for (int i = 0; i < 16; i++) {
+        const u32 by = cr[i >> 1];
+        rb_store(W, (u64)r * cols + 16 * b + i, nv_g(h, __fmul_rn(NV_FP4[(i & 1) ? by >> 4 : by & 15u], sc)), f32out, bad);
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) unpack_f8_n(const u8 *sub, int rows, int cols, void *W, int f32out, int *bad) {
+    const F8H h = f8_hdr(sub);
+    const u64 gi = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (gi >= (u64)rows * cols) return;
+    const int r = (int)(gi / cols);
+    const float w = e4m3f(h.c[gi]);
+    rb_store(W, gi, h.mode ? __fmul_rn(w, f8_scale(h, r)) : w, f32out, bad);
+}
+
+// gpt-oss VRAM expert tier, NVF4 experts: Y[t][row] = g * sum_b s_b * sum_j fp4_j X[t][j] (fp32), one warp per row,
+// the same arguments as mxf4
+extern "C" __global__ void nvf_mv(const u8 *sub, int rows, int cols, const float *__restrict__ X, float *__restrict__ Y, int m) {
+    const NvH h = nv_hdr(sub);
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const int nb = cols >> 4;
+    const u8 *cr = h.c + (u64)row * (cols >> 1), *sr = h.s + (u64)row * h.scols;
+    for (int t0 = 0; t0 < m; t0 += 8) {
+        const int tn = m - t0 < 8 ? m - t0 : 8;
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int b = lane; b < nb; b += 32) {
+            const uint2 q = *(const uint2 *)(cr + 8 * b);
+            float w[16];
+#pragma unroll
+            for (int i = 0; i < 8; i++) { const u32 by = ((i < 4 ? q.x : q.y) >> (8 * (i & 3))) & 255u; w[2 * i] = NV_FP4[by & 15u]; w[2 * i + 1] = NV_FP4[by >> 4]; }
+            const float sc = e4m3f(sr[b]);
+            for (int t = 0; t < tn; t++) {
+                const float *xb = X + (u64)(t0 + t) * cols + 16 * b;
+                float d = 0.f;
+#pragma unroll
+                for (int i = 0; i < 16; i++) d = fmaf(w[i], xb[i], d);
+                acc[t] = fmaf(sc, d, acc[t]);
+            }
+        }
+        for (int t = 0; t < tn; t++) {
+            float v = acc[t];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+            if (lane == 0) Y[(u64)(t0 + t) * rows + row] = nv_g(h, v);
         }
     }
 }

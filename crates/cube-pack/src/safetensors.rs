@@ -32,6 +32,8 @@ pub struct Checkpoint {
     maps: Vec<Mmap>,
     pub tensors: BTreeMap<String, TensorInfo>,
     pub config: serde_json::Value,
+    /// NVFP4 matrices (logical name -> parts) and the tensors folded into them or dropped (`crate::nvfp4`)
+    pub nvf: crate::nvfp4::Found,
 }
 
 impl Checkpoint {
@@ -96,7 +98,55 @@ impl Checkpoint {
             files.push(p);
             maps.push(m);
         }
-        Ok(Checkpoint { dir: dir.to_path_buf(), files, maps, tensors, config })
+        let nvf = crate::nvfp4::normalize(&mut tensors)?;
+        let ck = Checkpoint { dir: dir.to_path_buf(), files, maps, tensors, config, nvf };
+        // a gpt-oss stack's `nvfp4_layout` ([E, out, in]) must agree with the shapes read from the codes and scales
+        for (n, p) in &ck.nvf.parts {
+            if let Some(l) = ck.nvf.side.get(&format!("{n}.nvfp4_layout")) {
+                let v: Vec<i32> = ck.bytes(l).chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+                ensure!(v == [p.lead as i32, p.out as i32, p.inn as i32], "{n}: nvfp4_layout {v:?}, but the codes say [{}, {}, {}]", p.lead, p.out, p.inn);
+            }
+        }
+        Ok(ck)
+    }
+
+    /// Is this logical tensor an NVFP4 matrix (or stack)?
+    /// NVFP4 or FP8: a matrix kept as released (an `NVF4` / `F8E4` blob)
+    pub fn is_lowbit(&self, t: &TensorInfo) -> bool {
+        t.dtype == "NVFP4" || t.dtype == "FP8"
+    }
+    /// The vault store name of a kept-as-released matrix
+    pub fn lowbit_store(&self, t: &TensorInfo) -> &'static str {
+        if t.dtype == "FP8" {
+            "fp8"
+        } else {
+            "nvf4"
+        }
+    }
+    /// Blob of rows [r0, r0 + n) of an NVFP4 / FP8 matrix (rows over the whole stack for a stacked tensor)
+    pub fn lowbit_blob(&self, t: &TensorInfo, r0: usize, n: usize) -> Result<Vec<u8>> {
+        if t.dtype == "FP8" {
+            let p = self.nvf.f8.get(&t.name).with_context(|| format!("{}: not an FP8 tensor", t.name))?;
+            let sc = p.scale.as_ref().map_or(&[][..], |s| self.bytes(s));
+            return crate::nvfp4::f8_blob(p, self.bytes(t), sc, r0, n);
+        }
+        self.nvf4_blob(t, r0, n)
+    }
+    pub fn is_nvf4(&self, t: &TensorInfo) -> bool {
+        t.dtype == "NVFP4"
+    }
+
+    /// An NVF4 blob of rows [r0, r0 + n) of an NVFP4 tensor (rows over all leading axes, output-major)
+    pub fn nvf4_blob(&self, t: &TensorInfo, r0: usize, n: usize) -> Result<Vec<u8>> {
+        let p = self.nvf.parts.get(&t.name).with_context(|| format!("{}: not an NVFP4 tensor", t.name))?;
+        crate::nvfp4::blob(p, self.bytes(&p.codes), self.bytes(&p.scale), self.bytes(&p.global), r0, n)
+    }
+
+    /// The release's bytes of rows [r0, r0 + n) of an NVFP4 tensor: (codes, scales, per-tensor scale), for verify-source
+    pub fn nvf4_parts(&self, name: &str, r0: usize, n: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, &crate::nvfp4::NvfPart)> {
+        let p = self.nvf.parts.get(name).with_context(|| format!("{name}: not an NVFP4 tensor"))?;
+        let (c, s) = crate::nvfp4::row_bytes(p, self.bytes(&p.codes), self.bytes(&p.scale), r0, n)?;
+        Ok((c, s, crate::nvfp4::global_bytes(p, self.bytes(&p.global), r0 / p.out.max(1))?, p))
     }
 
     pub fn get(&self, name: &str) -> Result<&TensorInfo> {
@@ -112,6 +162,7 @@ impl Checkpoint {
         match t.dtype.as_str() {
             "BF16" => Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()),
             "F16" | "F32" if convert => Ok(self.f32(t)?.into_iter().map(f32_to_bf16).collect()),
+            "NVFP4" => bail!("{} is NVFP4: this part of the packer has no NVFP4 path for it", t.name),
             d => bail!("{} is {d}: matrices must be BF16 to stay lossless (convert = rounding to bf16, lossy)", t.name),
         }
     }
