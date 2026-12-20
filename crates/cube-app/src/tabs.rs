@@ -1347,7 +1347,7 @@ const FIELDS: [(&str, &str, &str); 40] = [
     ("kv_dev", "Decode attention on the GPU (auto = with CUDA when the fp16 KV cache takes at most a third of the VRAM, always with KEEL; on; off)", "str"),
     ("max_tool_rounds", "Max tool calls per reply", "int"),
     ("max_continues", "Auto-continue a reply cut at the token limit (times; 0 = off)", "int"),
-    ("kv_ledger", "Keep each chat's KV cache on disk (ledger, 32K-token batches) so it reloads instead of being read again", "bool"),
+    ("kv_ledger", "Keep each chat's KV cache on disk (ledger, 32,000-token batches) so it reloads instead of being read again", "bool"),
     ("ledger_mb", "Disk space for chat ledgers, MB (oldest chats go first; 0 = no limit)", "int"),
     ("memory_batch", "Conversation memory: tokens summarised at a time when a chat outgrows the context (0 = off: oldest messages are only archived)", "int"),
     ("memory_tokens", "Conversation memory: longest summary, tokens", "int"),
